@@ -1,0 +1,206 @@
+"""End-to-end tests: drive the hook entry points the way each agent does (JSON on stdin)."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "ticket_tracker.py"
+
+
+def assistant_line(msg_id, model, inp, out, read=0, write_1h=0, request="req1", sidechain=False):
+    return json.dumps({
+        "type": "assistant", "isSidechain": sidechain, "requestId": request,
+        "message": {"id": msg_id, "model": model, "usage": {
+            "input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write_1h,
+            "cache_creation": {"ephemeral_1h_input_tokens": write_1h, "ephemeral_5m_input_tokens": 0}}},
+    }) + "\n"
+
+
+class TrackerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = {**os.environ, "TICKET_TRACKER_HOME": str(self.home), "TICKET_TRACKER_REPORT_EVERY": "2"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args, stdin=None):
+        proc = subprocess.run([sys.executable, str(SCRIPT), *args], input=(stdin or "").encode(),
+                              capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        self.assertFalse((self.home / "errors.log").exists(),
+                         (self.home / "errors.log").read_text() if (self.home / "errors.log").exists() else "")
+        return proc.stdout.decode("utf-8")
+
+    def hook(self, agent, **payload):
+        out = self.run_cli("hook", "--agent", agent, stdin=json.dumps(payload))
+        return json.loads(out) if out.strip() else {}
+
+    def opencode(self, kind, **payload):
+        return json.loads(self.run_cli("opencode-event", kind, stdin=json.dumps(payload)))
+
+    # ------------------------------------------------------------------ Claude Code
+
+    def test_claude_flow(self):
+        transcript = self.home / "s1.jsonl"
+        transcript.write_text("")
+        base = {"session_id": "s1", "transcript_path": str(transcript), "cwd": "/repo", "model": "claude-opus-5-5"}
+
+        out = self.hook("claude", hook_event_name="SessionStart", source="startup", **base)
+        self.assertIn("Which ticket", out["systemMessage"])
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="fix the login bug", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Which ticket", out["reason"])
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="proj-42", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("PROJ-42", out["reason"])
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget $1", **base)
+        self.assertIn("$1.00", out["reason"])
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="fix the login bug", **base)
+        self.assertEqual(out, {})  # passes through to the model
+
+        # Same message streamed as two lines (one per content block) must count once.
+        line = assistant_line("m1", "claude-opus-5-5", 1000, 2000, read=10_000, write_1h=5000)
+        sub_dir = self.home / "s1" / "subagents"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / "agent-a.jsonl").write_text(assistant_line("m2", "claude-haiku-5-5", 500, 100))
+        transcript.write_text(line + line)
+
+        out = self.hook("claude", hook_event_name="Stop", stop_hook_active=False, **base)
+        self.assertEqual(out, {})  # turn 1: no periodic update yet, 1% of budget
+
+        # Expected opus cost: 1000*4 + 2000*20 + 10000*0.2 + 5000*8 (1h write = 2x) = 86,000 / 1M
+        # Haiku: 500*0.1 + 100*0.5 = 100 / 1M
+        report = self.run_cli("report", "--ticket", "PROJ-42")
+        self.assertIn("$0.0861", report)
+        self.assertIn("claude-opus-5-5", report)
+        self.assertIn("claude-haiku-5-5", report)
+
+        transcript.write_text(line + line + assistant_line("m3", "claude-opus-5-5", 0, 50_000, request="r2"))
+        out = self.hook("claude", hook_event_name="Stop", stop_hook_active=False, **base)
+        # 0.0861 + 50k*20/1M = 1.0861 -> crossed 100% of the $1 budget, and turn 2 is periodic
+        self.assertIn("OVER BUDGET", out["systemMessage"])
+        self.assertIn("crossed 100%", out["systemMessage"])
+        self.assertIn("model claude-opus-5-5", out["systemMessage"])
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="continue", **base)
+        self.assertIn("additionalContext", out["hookSpecificOutput"])
+
+        # A /clear starts a new session id: offer to reuse the previous ticket.
+        base2 = {**base, "session_id": "s2", "transcript_path": str(self.home / "s2.jsonl")}
+        out = self.hook("claude", hook_event_name="SessionStart", source="clear", **base2)
+        self.assertIn("same", out["systemMessage"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="same", **base2)
+        self.assertIn("PROJ-42", out["reason"])
+
+    def test_slash_command_forms(self):
+        base = {"session_id": "s9", "transcript_path": "", "cwd": "/r"}
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="/ticket-tracker:ticket abc-7", **base)
+        self.assertIn("ABC-7", out["reason"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="/budget 2M tokens", **base)
+        self.assertIn("2.00M tokens", out["reason"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="/ticket-tracker:usage-report", **base)
+        self.assertEqual(out, {})  # not mistaken for a ticket command
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="ticket status", **base)
+        self.assertIn("ABC-7", out["reason"])
+
+    # ------------------------------------------------------------------ Codex
+
+    def test_codex_post_model_request(self):
+        base = {"session_id": "c1", "transcript_path": "", "cwd": "/repo", "model": "gpt-5.5-codex"}
+        self.hook("codex", hook_event_name="SessionStart", source="startup", **base)
+        self.hook("codex", hook_event_name="UserPromptSubmit", prompt="OPS-9", turn_id="t1", **base)
+        self.hook("codex", hook_event_name="PostModelRequest", status="completed", turn_id="t1",
+                  token_usage={"input_tokens": 12_000, "cached_input_tokens": 10_000,
+                               "output_tokens": 3000, "reasoning_output_tokens": 1000}, **base)
+        report = self.run_cli("report", "--ticket", "OPS-9")
+        # 2000*5 + 10000*0.5 + 3000*30 = 105,000 / 1M
+        self.assertIn("$0.1050", report)
+        self.assertIn("gpt-5.5-codex", report)
+
+    def test_codex_rollout_fallback(self):
+        rollout = self.home / "rollout.jsonl"
+        events = [
+            {"type": "turn_context", "payload": {"model": "gpt-5.5"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 100},
+                "total_token_usage": {"total_tokens": 1100}}}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {  # duplicate emission
+                "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 100},
+                "total_token_usage": {"total_tokens": 1100}}}},
+        ]
+        rollout.write_text("".join(json.dumps(e) + "\n" for e in events))
+        base = {"session_id": "c2", "transcript_path": str(rollout), "cwd": "/repo"}
+        self.hook("codex", hook_event_name="UserPromptSubmit", prompt="none", **base)
+        self.hook("codex", hook_event_name="Stop", stop_hook_active=False, **base)
+        report = self.run_cli("report", "--ticket", "UNTRACKED")
+        self.assertIn("calls 1", report)
+        self.assertIn("$0.0080", report)  # 1000*5 + 100*30
+
+    # ------------------------------------------------------------------ OpenCode
+
+    def test_opencode_subagent_inherits_ticket(self):
+        self.opencode("session", sessionID="p1", directory="/repo")
+        self.opencode("prompt", sessionID="p1", text="WEB-7", directory="/repo")
+        state = self.opencode("session", sessionID="c1", parentID="p1", directory="/repo")
+        self.assertEqual(state["ticket"], "WEB-7")
+        self.assertTrue(state["child"])
+        self.assertTrue(state["new"])
+        res = self.opencode("prompt", sessionID="c1", text="search the codebase for the parser", directory="/repo")
+        self.assertEqual(res["action"], "pass")
+        self.opencode("usage", id="evt-c1", sessionID="c1", directory="/repo", model="anthropic/claude-haiku-5-5",
+                      tokens={"input": 10, "output": 5}, cost=0.001)
+        self.assertIsNone(self.opencode("turn", sessionID="c1", directory="/repo")["message"])
+        conn = sqlite3.connect(self.home / "usage.db")
+        row = conn.execute("SELECT ticket, is_subagent FROM usage WHERE usage_id='opencode:evt-c1'").fetchone()
+        conn.close()
+        self.assertEqual(row, ("WEB-7", 1))
+
+    def test_opencode_subagent_before_parent_ticket(self):
+        # The parent's first prompt goes through with an "ask" and the model spawns a subagent anyway:
+        # the child is never asked, and its usage moves to the ticket the parent picks later.
+        self.opencode("prompt", sessionID="p2", text="refactor the parser", directory="/repo")
+        self.opencode("session", sessionID="c2", parentID="p2", directory="/repo")
+        res = self.opencode("prompt", sessionID="c2", text="read parser.py", directory="/repo")
+        self.assertEqual(res["action"], "pass")
+        self.assertIsNone(res["ticket"])
+        self.opencode("usage", id="evt-c2", sessionID="c2", directory="/repo", model="anthropic/claude-haiku-5-5",
+                      tokens={"input": 10, "output": 5}, cost=0.001)
+        self.opencode("prompt", sessionID="p2", text="WEB-8", directory="/repo")
+        self.assertEqual(self.opencode("session", sessionID="c2", directory="/repo")["ticket"], "WEB-8")
+        self.assertIn("$0.0010", self.run_cli("report", "--ticket", "WEB-8"))
+
+    def test_opencode_bridge(self):
+        state = self.opencode("session", sessionID="o1", directory="/repo")
+        self.assertIsNone(state["ticket"])
+        res = self.opencode("prompt", sessionID="o1", text="refactor the parser", directory="/repo")
+        self.assertEqual(res["action"], "ask")
+        usage = {"sessionID": "o1", "directory": "/repo", "model": "anthropic/claude-sonnet-5-5",
+                 "tokens": {"input": 100, "output": 50, "reasoning": 10, "cache": {"read": 1000, "write": 0}},
+                 "cost": 0.0123}
+        self.opencode("usage", id="evt1", **usage)
+        self.opencode("usage", id="evt1", **usage)  # same event delivered twice
+        res = self.opencode("prompt", sessionID="o1", text="WEB-5", directory="/repo")
+        self.assertEqual(res["action"], "consume")
+        self.assertEqual(res["ticket"], "WEB-5")
+        self.opencode("prompt", sessionID="o1", text="budget 0.02", directory="/repo")
+        res = self.opencode("turn", sessionID="o1", directory="/repo")
+        self.assertIn("crossed 50%", res["message"])  # 0.0123 / 0.02 = 61%
+        report = self.run_cli("report", "--ticket", "WEB-5")
+        self.assertIn("$0.0123", report)  # agent-reported cost, counted once, back-filled to the ticket
+        self.assertIn("claude-sonnet-5-5", report)
+
+
+if __name__ == "__main__":
+    unittest.main()

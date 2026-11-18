@@ -1,0 +1,11 @@
+{
+  "name": "ticket-tracker",
+  "owner": { "name": "Akif Kamal" },
+  "plugins": [
+    {
+      "name": "ticket-tracker",
+      "source": "./",
+      "description": "Per-ticket token, model and budget tracking for Claude Code sessions."
+    }
+  ]
+}

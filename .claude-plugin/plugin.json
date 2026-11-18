@@ -1,0 +1,8 @@
+{
+  "name": "ticket-tracker",
+  "version": "0.1.0",
+  "description": "Asks for a ticket at session start and tracks input/output tokens, model and cost per ticket in SQLite, with regular budget updates.",
+  "author": { "name": "Akif Kamal" },
+  "license": "MIT",
+  "keywords": ["budget", "tokens", "cost", "ticket", "tracking"]
+}

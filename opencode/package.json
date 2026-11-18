@@ -1,0 +1,11 @@
+{
+  "name": "opencode-ticket-tracker",
+  "version": "0.1.0",
+  "description": "Per-ticket token, model and budget tracking for OpenCode (shares its SQLite database with the Claude Code and Codex plugins).",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./server.js",
+    "./tui": "./tui.js"
+  }
+}
