@@ -148,6 +148,69 @@ class TrackerTest(unittest.TestCase):
         self.assertIn("calls 1", report)
         self.assertIn("$0.0080", report)  # 1000*5 + 100*30
 
+    def _budgeted_claude_session(self, sid):
+        transcript = self.home / f"{sid}.jsonl"
+        transcript.write_text("")
+        base = {"session_id": sid, "transcript_path": str(transcript), "cwd": "/repo", "model": "claude-haiku-5-5"}
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="WEB-1", **base)
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget 1000 tokens", **base)
+        return transcript, base
+
+    def test_budget_guidance(self):
+        transcript, base = self._budgeted_claude_session("g1")
+        lines = assistant_line("m1", "claude-haiku-5-5", 400, 0)
+        transcript.write_text(lines)
+        self.assertEqual(self.hook("claude", hook_event_name="PostToolUse", **base), {})  # 40%: nothing yet
+
+        lines += assistant_line("m2", "claude-haiku-5-5", 200, 0, request="r2")
+        transcript.write_text(lines)
+        out = self.hook("claude", hook_event_name="PostToolUse", **base)  # 60%: told mid-turn, once
+        self.assertIn("used 60%", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("400 of 1.0K tokens left", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("economically", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.hook("claude", hook_event_name="PostToolUse", **base), {})
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next step", **base)
+        self.assertIn("economically", out["hookSpecificOutput"]["additionalContext"])  # every prompt from 50%
+
+        lines += assistant_line("m3", "claude-haiku-5-5", 200, 0, request="r3")
+        transcript.write_text(lines)
+        out = self.hook("claude", hook_event_name="PostToolUse", **base)  # 80%
+        self.assertIn("ask the user to confirm", out["hookSpecificOutput"]["additionalContext"])
+
+        lines += assistant_line("m4", "claude-haiku-5-5", 300, 0, request="r4")
+        transcript.write_text(lines)
+        out = self.hook("claude", hook_event_name="PostToolUse", **base)  # 110%, no hard stop configured
+        self.assertNotIn("continue", out)
+        self.assertIn("summarise what was done", out["hookSpecificOutput"]["additionalContext"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="keep going", **base)
+        self.assertNotIn("decision", out)
+        self.assertIn("OVER BUDGET", out["systemMessage"])
+
+    def test_hard_budget(self):
+        self.env["TICKET_TRACKER_HARD_BUDGET"] = "1"
+        transcript, base = self._budgeted_claude_session("h1")
+        transcript.write_text(assistant_line("m1", "claude-haiku-5-5", 1100, 0))
+        out = self.hook("claude", hook_event_name="PostToolUse", **base)
+        self.assertIs(out["continue"], False)
+        self.assertIn("work is paused", out["stopReason"])
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next task", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("continue anyway", out["reason"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="Continue anyway", **base)
+        self.assertIn("Continuing over budget", out["reason"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next task", **base)
+        self.assertNotIn("decision", out)
+        self.assertIn("chose to continue over budget", out["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("continue", self.hook("claude", hook_event_name="PostToolUse", **base))
+
+        # A new budget drops the override; raising it enough lifts the pause.
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget 1000 tokens", **base)
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next task", **base)
+        self.assertEqual(out["decision"], "block")
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget 5000 tokens", **base)
+        self.assertNotIn("decision", self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next", **base))
+
     # ------------------------------------------------------------------ OpenCode
 
     def test_opencode_subagent_inherits_ticket(self):
@@ -180,6 +243,28 @@ class TrackerTest(unittest.TestCase):
         self.opencode("prompt", sessionID="p2", text="WEB-8", directory="/repo")
         self.assertEqual(self.opencode("session", sessionID="c2", directory="/repo")["ticket"], "WEB-8")
         self.assertIn("$0.0010", self.run_cli("report", "--ticket", "WEB-8"))
+
+    def test_opencode_budget(self):
+        self.env["TICKET_TRACKER_HARD_BUDGET"] = "1"
+        self.opencode("prompt", sessionID="p3", text="WEB-9", directory="/repo")
+        self.opencode("prompt", sessionID="p3", text="budget 0.01", directory="/repo")
+        self.opencode("session", sessionID="c3", parentID="p3", directory="/repo")
+        spend = {"directory": "/repo", "model": "anthropic/claude-haiku-5-5", "tokens": {"input": 10, "output": 5}}
+        res = self.opencode("usage", id="b1", sessionID="p3", cost=0.006, **spend)
+        self.assertIn("used 60%", res["guidance"])
+        self.assertIsNone(res["stop"])
+        res = self.opencode("usage", id="b2", sessionID="c3", cost=0.005, **spend)  # the subagent tips it over
+        self.assertIn("work is paused", res["stop"])
+        self.assertEqual(res["root"], "p3")
+        res = self.opencode("prompt", sessionID="p3", text="next task", directory="/repo")
+        self.assertEqual(res["action"], "consume")
+        self.assertIn("continue anyway", res["message"])
+        res = self.opencode("prompt", sessionID="c3", text="keep searching", directory="/repo")
+        self.assertEqual(res["action"], "consume")
+        self.opencode("prompt", sessionID="p3", text="continue anyway", directory="/repo")
+        res = self.opencode("prompt", sessionID="p3", text="next task", directory="/repo")
+        self.assertEqual(res["action"], "pass")
+        self.assertIn("chose to continue over budget", res["guidance"])
 
     def test_opencode_bridge(self):
         state = self.opencode("session", sessionID="o1", directory="/repo")

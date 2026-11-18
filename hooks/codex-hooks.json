@@ -9,6 +9,9 @@
     "PostModelRequest": [
       { "hooks": [{ "type": "command", "command": "sh \"$PLUGIN_ROOT/scripts/run.sh\" hook --agent codex", "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\ticket_tracker.py\" hook --agent codex", "timeout": 15 }] }
     ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "sh \"$PLUGIN_ROOT/scripts/run.sh\" hook --agent codex", "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\ticket_tracker.py\" hook --agent codex", "timeout": 15 }] }
+    ],
     "Stop": [
       { "hooks": [{ "type": "command", "command": "sh \"$PLUGIN_ROOT/scripts/run.sh\" hook --agent codex", "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\ticket_tracker.py\" hook --agent codex", "timeout": 15 }] }
     ],

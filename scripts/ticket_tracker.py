@@ -39,6 +39,13 @@ DEFAULT_CONFIG = {
     "report_every_turns": 3,
     # Always show an update when a ticket's consumption first crosses one of these percentages.
     "alert_thresholds": [50, 75, 90, 100],
+    # From this share of the budget on, every model request is told how much is left and asked to work economically.
+    "budget_guidance_pct": 50,
+    # From this share on, the model must confirm large pieces of work with the user before starting them.
+    "budget_confirm_pct": 75,
+    # At 100%, block new prompts and stop the agent mid-turn until the budget is raised or the user types
+    # "continue anyway". Without it, the model is only told to wrap up.
+    "hard_budget": False,
 }
 
 
@@ -66,6 +73,9 @@ def load_config() -> dict:
         "TICKET_TRACKER_DEFAULT_BUDGET_TOKENS": ("default_budget_tokens", int),
         "TICKET_TRACKER_REPORT_EVERY": ("report_every_turns", int),
         "TICKET_TRACKER_THRESHOLDS": ("alert_thresholds", lambda v: [int(x) for x in v.split(",") if x.strip()]),
+        "TICKET_TRACKER_GUIDANCE_PCT": ("budget_guidance_pct", int),
+        "TICKET_TRACKER_CONFIRM_PCT": ("budget_confirm_pct", int),
+        "TICKET_TRACKER_HARD_BUDGET": ("hard_budget", lambda v: v.lower() not in ("0", "false", "no")),
     }
     for env, (key, conv) in env_map.items():
         if os.environ.get(env):
@@ -280,6 +290,8 @@ def set_budget(conn, ticket, usd=None, tokens=None, cfg=None):
         conn.execute("UPDATE tickets SET budget_usd=?, last_alert_pct=0 WHERE ticket=?", (usd, ticket))
     if tokens is not None:
         conn.execute("UPDATE tickets SET budget_tokens=?, last_alert_pct=0 WHERE ticket=?", (tokens, ticket))
+    # "continue anyway" was for the old budget.
+    conn.execute("DELETE FROM kv WHERE key=?", (_override_key(ticket),))
 
 
 # --------------------------------------------------------------------------- usage recording
@@ -532,6 +544,90 @@ def turn_update(conn, session_id, cfg, count_turn=True):
     return msg
 
 
+def _override_key(ticket):
+    return f"budget-override:{ticket}"
+
+
+def _budget(conn, session_id):
+    """(ticket, ticket row, totals, pct) for the session's ticket; pct is None without a budget."""
+    sess = get_session(conn, session_id)
+    if not sess or not sess["ticket"]:
+        return None, None, None, None
+    ticket = sess["ticket"]
+    trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (ticket,)).fetchone()
+    totals = ticket_totals(conn, ticket)
+    return ticket, trow, totals, budget_pct(trow, totals)
+
+
+def over_budget_allowed(conn, ticket) -> bool:
+    return bool(conn.execute("SELECT 1 FROM kv WHERE key=?", (_override_key(ticket),)).fetchone())
+
+
+def budget_guidance(conn, session_id, cfg):
+    """(level, text) telling the model where its ticket's budget stands, or (0, None) below budget_guidance_pct.
+       level is the threshold reached (budget_guidance_pct, budget_confirm_pct or 100)."""
+    ticket, trow, t, pct = _budget(conn, session_id)
+    if pct is None or pct < cfg["budget_guidance_pct"]:
+        return 0, None
+    left = []
+    if trow["budget_usd"]:
+        left.append(f"${max(trow['budget_usd'] - t['cost'], 0):.2f} of ${trow['budget_usd']:.2f}")
+    if trow["budget_tokens"]:
+        left.append(f"{fmt_tokens(max(trow['budget_tokens'] - t['tokens'], 0))} of "
+                    f"{fmt_tokens(trow['budget_tokens'])} tokens")
+    head = f"{TAG} Ticket {ticket} has used {pct:.0f}% of its budget ({' and '.join(left)} left)."
+    if pct >= 100 and over_budget_allowed(conn, ticket):
+        return 100, (f"{head} The user chose to continue over budget. Do only what the current request needs, "
+                     "and report progress briefly.")
+    if pct >= 100:
+        return 100, (f"{head} The budget is used up. Do not start new work. Finish only the step in progress, "
+                     "then stop: summarise what was done and what remains, and tell the user they can raise the "
+                     "budget (for example 'budget 20') to continue.")
+    if pct >= cfg["budget_confirm_pct"]:
+        return cfg["budget_confirm_pct"], (
+            f"{head} Before any large piece of work (editing many files, broad searches, long-running commands, "
+            "spawning subagents), describe the plan in a sentence or two and ask the user to confirm. "
+            "Prefer the cheapest approach that does the job.")
+    return cfg["budget_guidance_pct"], (
+        f"{head} Work economically: read only what you need, avoid broad searches and long outputs, "
+        "and use subagents sparingly.")
+
+
+def guidance_due(conn, session_id, cfg, always):
+    """Budget guidance to give the model now: on every prompt (always=True), and mid-turn only when
+       a higher threshold was crossed since the model was last told."""
+    level, text = budget_guidance(conn, session_id, cfg)
+    key = f"budget-told:{session_id}"
+    row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+    told = int(row["value"]) if row else 0
+    if level != told:  # also lowers it after a budget increase, so later crossings are reported again
+        conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, str(level)))
+    return text if text and (always or level > told) else None
+
+
+def hard_stop_message(conn, session_id, cfg):
+    """With hard_budget, the message that stops work on an over-budget ticket; otherwise None."""
+    if not cfg.get("hard_budget"):
+        return None
+    ticket, _, _, pct = _budget(conn, session_id)
+    if pct is None or pct < 100 or over_budget_allowed(conn, ticket):
+        return None
+    return (f"{TAG} Ticket {ticket} is over budget ({pct:.0f}%), so work is paused. Raise the budget "
+            "(for example 'budget 20') or type 'continue anyway' to keep going.")
+
+
+def root_session(conn, session_id):
+    """The top-level session a subagent session belongs to (itself if it has no parent)."""
+    seen = set()
+    while session_id not in seen:
+        seen.add(session_id)
+        sess = get_session(conn, session_id)
+        if not sess or not sess["parent_id"]:
+            break
+        session_id = sess["parent_id"]
+    return session_id
+
+
 def full_report(conn, ticket=None) -> str:
     tickets = [ticket] if ticket else [r["ticket"] for r in conn.execute(
         "SELECT DISTINCT ticket FROM usage WHERE ticket IS NOT NULL UNION SELECT ticket FROM tickets ORDER BY 1")]
@@ -565,6 +661,7 @@ def full_report(conn, ticket=None) -> str:
 
 TICKET_CMD = re.compile(r"^/?(?:[\w-]+:)?ticket(?=[\s:]|$)[:\s]*(.*)$", re.I | re.S)
 BUDGET_CMD = re.compile(r"^/?(?:[\w-]+:)?budget(?=[\s:]|$)[:\s]*(.*)$", re.I | re.S)
+OVERRIDE_CMD = re.compile(r"^(?:continue anyway|continue over budget)[.!]?$", re.I)
 REUSE_WORDS = {"same", "last", "previous", "."}
 SKIP_WORDS = {"none", "skip", "no", "n/a", "na"}
 
@@ -577,7 +674,8 @@ def handle_prompt(conn, agent, session_id, prompt, cwd, cfg):
     has_ticket = bool(sess and sess["ticket"])
     if sess and sess["parent_id"]:
         # Subagent: its usage follows the parent's ticket, now or once the parent gets one.
-        return "pass", None
+        stop = hard_stop_message(conn, session_id, cfg)
+        return ("consume", stop) if stop else ("pass", None)
 
     m = TICKET_CMD.match(text)
     if m and len(text) < 80:
@@ -601,7 +699,13 @@ def handle_prompt(conn, agent, session_id, prompt, cwd, cfg):
         return "consume", f"{TAG} Budget updated. " + status_line(conn, session_id)
 
     if has_ticket:
-        return "pass", None
+        ticket, _, _, pct = _budget(conn, session_id)
+        if OVERRIDE_CMD.match(text) and pct is not None and pct >= 100:
+            conn.execute("INSERT OR REPLACE INTO kv VALUES (?, '1')", (_override_key(ticket),))
+            return "consume", (f"{TAG} Continuing over budget on {ticket} until its budget changes. "
+                               "Send your request again.")
+        stop = hard_stop_message(conn, session_id, cfg)
+        return ("consume", stop) if stop else ("pass", None)
 
     # No ticket yet: treat a short answer as the ticket.
     if len(text) < 60 and (re.match(cfg["ticket_pattern"], text) or text.lower() in REUSE_WORDS | SKIP_WORDS):
@@ -674,14 +778,22 @@ def run_hook(agent: str):
             if action in ("consume", "ask"):
                 out = {"decision": "block", "reason": msg, "systemMessage": msg}
             else:
-                sess = get_session(conn, session_id)
-                trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (sess["ticket"],)).fetchone()
-                pct = budget_pct(trow, ticket_totals(conn, sess["ticket"]))
-                if pct is not None and pct >= 100:
-                    out = {"systemMessage": status_line(conn, session_id),
-                           "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext":
-                               f"Note: ticket {sess['ticket']} has used {pct:.0f}% of its budget. "
-                               "Work efficiently and mention this to the user if the task is large."}}
+                guidance = guidance_due(conn, session_id, cfg, always=True)
+                if guidance:
+                    out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": guidance}}
+                    if _budget(conn, session_id)[3] >= 100:
+                        out["systemMessage"] = status_line(conn, session_id)
+
+        elif event == "PostToolUse":
+            # Mid-turn budget check: long autonomous runs can cross thresholds without a new prompt.
+            ingest(conn, agent, session_id, transcript)
+            stop = hard_stop_message(conn, session_id, cfg)
+            if stop:
+                out = {"continue": False, "stopReason": stop, "systemMessage": stop}
+            else:
+                guidance = guidance_due(conn, session_id, cfg, always=False)
+                if guidance:
+                    out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": guidance}}
 
         elif event == "PostModelRequest":  # Codex only
             if payload.get("status", "completed") == "completed":
@@ -729,13 +841,15 @@ def run_opencode_event(kind: str):
             is_child = bool(sess["parent_id"])
         if kind == "session":
             result = {"ticket": sess["ticket"], "child": is_child, "new": _is_new_session(sess),
+                      "guidance": budget_guidance(conn, session_id, cfg)[1],
                       "message": status_line(conn, session_id) if sess["ticket"]
                       else ask_message(conn, "opencode", session_id, p.get("directory")),
                       "previous": previous_ticket(conn, "opencode", p.get("directory"), session_id)}
         elif kind == "prompt":
             action, msg = handle_prompt(conn, "opencode", session_id, p.get("text"), p.get("directory"), cfg)
             result = {"action": action, "message": msg, "ticket": get_session(conn, session_id)["ticket"],
-                      "child": is_child, "new": _is_new_session(sess)}
+                      "child": is_child, "new": _is_new_session(sess),
+                      "guidance": budget_guidance(conn, session_id, cfg)[1]}
         elif kind == "set-ticket":
             action, msg = _choose_ticket(conn, "opencode", session_id, p.get("ticket", ""), p.get("directory"),
                                          cfg, explicit=True)
@@ -750,6 +864,9 @@ def run_opencode_event(kind: str):
                          int(cache.get("read") or 0), int(cache.get("write") or 0), reasoning,
                          float(cost) if cost is not None else None, "agent" if cost is not None else None,
                          is_subagent=is_child)
+            # The server adds the guidance to each later model request, and interrupts on "stop".
+            result = {"guidance": budget_guidance(conn, session_id, cfg)[1],
+                      "stop": hard_stop_message(conn, session_id, cfg), "root": root_session(conn, session_id)}
         elif kind == "turn":
             # A subagent's turns are part of its parent's turn, which reports the budget.
             result = {"message": None if is_child else turn_update(conn, session_id, cfg)}

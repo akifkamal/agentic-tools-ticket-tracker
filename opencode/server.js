@@ -16,6 +16,27 @@ export default {
     const sessionModels = new Map() // sessionID -> last model used
     const needsTicket = new Set() // sessions whose next model call should ask for a ticket
     const created = new Set() // recent sessions whose session.created has been recorded
+    const guidance = new Map() // sessionID -> budget note added to each model request, from 50% of the budget
+    const consumed = new Set() // sessions whose current prompt was rewritten into a one-line reply
+
+    const noteBudget = (sessionID, result) =>
+      result.guidance ? guidance.set(sessionID, result.guidance) : guidance.delete(sessionID)
+
+    // hard_budget: a step that took the ticket over budget stops the session and, for a subagent, its parent.
+    // A rewritten reply (e.g. the "work is paused" line itself) is left to finish.
+    function recordUsage(payload) {
+      const result = bridge("usage", payload)
+      // The note is per ticket, so a subagent's spending also updates its parent's.
+      const sessions = new Set([payload.sessionID, result.root ?? payload.sessionID])
+      for (const sessionID of sessions) noteBudget(sessionID, result)
+      if (!result.stop) return
+      for (const sessionID of sessions) {
+        if (consumed.has(sessionID)) continue
+        Promise.resolve()
+          .then(() => ctx.session.interrupt({ sessionID }))
+          .catch((error) => console.error("[ticket-tracker] interrupt failed", error))
+      }
+    }
 
     const modelName = (model) => (model ? `${model.providerID}/${model.id}` : undefined)
 
@@ -35,7 +56,7 @@ export default {
           break
         }
         case "session.step.ended":
-          bridge("usage", {
+          recordUsage({
             id: event.id,
             sessionID: data.sessionID,
             directory,
@@ -46,7 +67,7 @@ export default {
           stepModels.delete(data.assistantMessageID)
           break
         case "session.usage.recorded": // title, compaction and generate requests
-          bridge("usage", {
+          recordUsage({
             id: event.id,
             sessionID: data.sessionID,
             directory,
@@ -91,8 +112,9 @@ export default {
       }
     }
 
-    // Prompts can't be blocked here, so ticket commands are rewritten into a one-line reply and,
-    // while no ticket is set, the model is told to ask for one before doing anything else.
+    // Prompts can't be blocked here, so ticket commands (and, with hard_budget, prompts on an over-budget
+    // ticket) are rewritten into a one-line reply and, while no ticket is set, the model is told to ask
+    // for one before doing anything else.
     const prompt = await ctx.session.hook("prompt", async (event) => {
       const sessionID = event.sessionID
       const handle = () => bridge("prompt", { sessionID, text: event.prompt.text, directory })
@@ -104,9 +126,14 @@ export default {
           await waitUntil(() => created.has(sessionID), CREATED_WAIT_MS)
           if (created.has(sessionID)) result = handle()
         }
-        if (result.action === "ask" && (await waitForDialog(sessionID)) && bridge("session", { sessionID, directory }).ticket)
-          result = { action: "pass" } // answered in the dialog
+        if (result.action === "ask" && (await waitForDialog(sessionID))) {
+          const state = bridge("session", { sessionID, directory })
+          if (state.ticket) result = { action: "pass", guidance: state.guidance } // answered in the dialog
+        }
       }
+      noteBudget(sessionID, result)
+      if (result.action === "consume") consumed.add(sessionID)
+      else consumed.delete(sessionID)
       if (result.action === "consume") {
         needsTicket.delete(sessionID)
         const resume = result.message?.includes("Session linked to ticket")
@@ -119,6 +146,9 @@ export default {
     })
 
     const context = await ctx.session.hook("context", (event) => {
+      // Budget guidance rides along on every model request, so it also reaches long autonomous turns.
+      const note = guidance.get(event.sessionID)
+      if (note) event.system.push({ type: "text", text: note })
       if (!needsTicket.has(event.sessionID)) return
       // The pop-up dialog is asking for this session right now; don't inject a second prompt.
       if (signals.fresh(signals.dialog(event.sessionID), SIGNAL_STALE_MS)) return

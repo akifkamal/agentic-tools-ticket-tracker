@@ -7,6 +7,7 @@ Tracks token usage and cost per **ticket** across Claude Code, Codex and OpenCod
 - Every model call is recorded in one SQLite database with the session, ticket, agent, **model**, input tokens
   (uncached, cache read, cache write) and output tokens, plus its cost.
 - Budget updates appear every N turns and whenever a ticket crosses 50/75/90/100% of its budget.
+- The model is kept within the budget (see [Budgets](#budgets)).
 
 All three agents write to the same database (`~/.ticket-tracker/usage.db`), so a ticket's total includes
 work from every tool.
@@ -71,6 +72,7 @@ You can type these as plain messages in any agent. They're handled locally and n
 | `ticket` / `ticket status` | Shows the budget status now |
 | `budget 50` / `budget $12.5` | Sets the ticket's budget in USD |
 | `budget 2M tokens` | Sets a token budget (you can have both kinds) |
+| `continue anyway` | With `hard_budget`, allows work on an over-budget ticket until its budget changes |
 
 Claude Code also has `/ticket-tracker:ticket`, `/ticket-tracker:budget` and `/ticket-tracker:usage-report`.
 
@@ -82,6 +84,25 @@ python scripts/ticket_tracker.py set-budget PROJ-123 50
 python scripts/ticket_tracker.py set-budget PROJ-123 2M tokens
 python scripts/ticket_tracker.py set-ticket PROJ-123 --session <id>|latest
 ```
+
+## Budgets
+
+Once a ticket has used 50% of its budget, every request to the model includes a note on how much is left:
+
+| Used | The model is told to |
+|---|---|
+| 50% | work economically: read only what it needs, avoid broad searches and long outputs, use few subagents |
+| 75% | also describe any large piece of work and ask you to confirm before starting it |
+| 100% | finish the step in progress, then stop and summarise what was done and what remains |
+
+The note is also given mid-turn, when a threshold is crossed during a long run: in Claude Code and Codex
+after a tool call, and in OpenCode on every model request.
+
+With `hard_budget` on, an over-budget ticket also stops work. The agent is stopped mid-turn: Claude Code and
+Codex end the turn after the next tool call, and OpenCode interrupts the session and its parent session.
+New prompts are refused until you raise the budget or type `continue anyway`. That allows over-budget work
+on the ticket until its budget next changes. In OpenCode, a refused prompt is answered with the one-line
+"work is paused" message. Subagent sessions are refused too.
 
 ## Configuration
 
@@ -95,6 +116,9 @@ Settings go in `~/.ticket-tracker/config.json`, and environment variables overri
 | `default_budget_tokens` | `TICKET_TRACKER_DEFAULT_BUDGET_TOKENS` | none |
 | `report_every_turns` | `TICKET_TRACKER_REPORT_EVERY` | `3` (`0` = thresholds only) |
 | `alert_thresholds` | `TICKET_TRACKER_THRESHOLDS` | `50,75,90,100` |
+| `budget_guidance_pct` | `TICKET_TRACKER_GUIDANCE_PCT` | `50` |
+| `budget_confirm_pct` | `TICKET_TRACKER_CONFIRM_PCT` | `75` |
+| `hard_budget` | `TICKET_TRACKER_HARD_BUDGET` | `false` |
 
 `TICKET_TRACKER_HOME` moves the data folder. `TICKET_TRACKER_DB` points to a different database file.
 
