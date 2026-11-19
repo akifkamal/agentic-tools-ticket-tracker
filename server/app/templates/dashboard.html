@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>token usage by ticket<span class="cursor" aria-hidden="true"></span></h1>
+<div class="comment">{{ f.start }} → {{ f.end }} (UTC){% if f.agent %} · agent {{ f.agent }}{% endif %}</div>
+
+<form class="filters" method="get">
+  <label>--from <input type="date" name="start" value="{{ f.start }}"></label>
+  <label>--to <input type="date" name="end" value="{{ f.end }}"></label>
+  <label>--project
+    <select name="project">
+      <option value="">*</option>
+      {% for p in projects %}
+      <option value="{{ p.project_id }}" {% if f.project_id == p.project_id %}selected{% endif %}>{{ p.repo }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>--agent
+    <select name="agent">
+      <option value="">*</option>
+      {% for a in agents %}<option {% if f.agent == a %}selected{% endif %}>{{ a }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit">run ↵</button>
+</form>
+
+<div class="tiles">
+  <div class="panel tile"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>
+  <div class="panel tile"><div class="label">Tokens</div><div class="value">{{ totals.tokens | tokens }}</div></div>
+  <div class="panel tile"><div class="label">Model calls</div><div class="value">{{ totals.calls }}</div></div>
+  <div class="panel tile"><div class="label">Tickets</div><div class="value">{{ totals.tickets }}</div></div>
+  <div class="panel tile"><div class="label">Projects</div><div class="value">{{ totals.projects }}</div></div>
+  <div class="panel tile"><div class="label">Clients</div><div class="value">{{ totals.clients }}</div></div>
+</div>
+
+{% if rows %}
+<h2>cost by ticket · top {{ chart.labels | length }}</h2>
+<div class="panel"><div class="chart-box"><canvas id="costChart" aria-label="Estimated cost by ticket"></canvas></div></div>
+
+<h2>tickets by project</h2>
+<div class="panel table-wrap">
+<table>
+  <thead><tr>
+    <th>Ticket</th><th>Title</th><th>Status</th><th class="num">Sessions</th><th class="num">Calls</th>
+    <th class="num">Input</th><th class="num">Cache read</th><th class="num">Cache write</th>
+    <th class="num">Output</th><th class="num">Total tokens</th><th class="num">Est. cost</th>
+  </tr></thead>
+  <tbody>
+  {% for group in rows | groupby("repo") %}
+    {% set items = group.list %}
+    <tr class="group">
+      <td colspan="9">
+        {% if items[0].project_url %}<a href="{{ items[0].project_url }}">{{ group.grouper }}</a>{% else %}{{ group.grouper }}{% endif %}
+        <span class="muted">· {{ items[0].provider }} · {{ items | length }} ticket{{ "s" if items | length != 1 }}</span>
+      </td>
+      <td class="num">{{ items | sum(attribute="tokens") | tokens }}</td>
+      <td class="num">{{ items | sum(attribute="cost") | usd }}</td>
+    </tr>
+    {% for r in items %}
+    <tr>
+      <td>{% if r.ticket_id %}<a href="/tickets/{{ r.ticket_id }}?start={{ f.start }}&end={{ f.end }}">{{ r.ticket }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td class="title">{% if not r.title %}<span class="muted">—</span>{% elif r.ticket_url %}<a href="{{ r.ticket_url }}">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}{% if r.state == "closed" %} <span class="muted">(closed)</span>{% endif %}</td>
+      <td>{% if r.validation_status %}<span class="badge {{ r.validation_status }}" title="{{ r.validation_error or '' }}">{{ r.validation_status }}</span>{% endif %}</td>
+      <td class="num">{{ r.sessions }}</td>
+      <td class="num">{{ r.calls }}</td>
+      <td class="num">{{ r.input_tokens | tokens }}</td>
+      <td class="num">{{ r.cache_read_tokens | tokens }}</td>
+      <td class="num">{{ r.cache_write_tokens | tokens }}</td>
+      <td class="num">{{ r.output_tokens | tokens }}</td>
+      <td class="num">{{ r.tokens | tokens }}</td>
+      <td class="num">{{ r.cost | usd }}{% if r.unpriced %} <span class="muted" title="calls on models with no known price">+{{ r.unpriced }}?</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="comment">no usage recorded in this period</p>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if rows %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+  const data = {{ chart | tojson }};
+  const css = getComputedStyle(document.documentElement);
+  const color = (name) => css.getPropertyValue(name).trim();
+  Chart.defaults.font.family = color("--mono");
+  Chart.defaults.font.size = 11;
+  new Chart(document.getElementById("costChart"), {
+    type: "bar",
+    data: { labels: data.labels, datasets: [{ label: "Estimated cost (USD)", data: data.cost,
+            backgroundColor: color("--accent-soft"), borderColor: color("--accent"), borderWidth: 1,
+            hoverBackgroundColor: color("--accent"), borderRadius: 2 }] },
+    options: {
+      indexAxis: "y", maintainAspectRatio: false,
+      plugins: { legend: { display: false },
+                 tooltip: { backgroundColor: "#000", borderColor: color("--line-strong"), borderWidth: 1,
+                            titleColor: color("--text"), bodyColor: color("--accent"), displayColors: false,
+                            callbacks: { label: (c) => `$${c.parsed.x.toFixed(2)} · ${data.tokens[c.dataIndex].toLocaleString()} tokens` } } },
+      scales: { x: { ticks: { color: color("--muted"), callback: (v) => `$${v}` }, grid: { color: color("--line") },
+                     border: { color: color("--line-strong") } },
+                // Long "repo #ticket" labels keep their end (the ticket) and lose their start on narrow screens.
+                y: { ticks: { color: color("--text"), callback: (v, i) => {
+                       const max = window.innerWidth < 600 ? 20 : 44, s = data.labels[i];
+                       return s.length > max ? "…" + s.slice(-(max - 1)) : s; } },
+                     grid: { display: false }, border: { color: color("--line-strong") } } },
+    },
+  });
+</script>
+{% endif %}
+{% endblock %}

@@ -14,12 +14,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import getpass
 import glob
 import json
 import os
 import re
+import socket
 import sqlite3
+import subprocess
 import sys
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -46,6 +51,11 @@ DEFAULT_CONFIG = {
     # At 100%, block new prompts and stop the agent mid-turn until the budget is raised or the user types
     # "continue anyway". Without it, the model is only told to wrap up.
     "hard_budget": False,
+    # Central server that collects usage from every client (see ../server). Unset disables syncing.
+    "sync_url": None,
+    "sync_api_key": None,
+    # Hooks start a background sync at most this often (-1: never; run `sync` yourself or from a scheduler).
+    "sync_interval_seconds": 60,
 }
 
 
@@ -76,6 +86,9 @@ def load_config() -> dict:
         "TICKET_TRACKER_GUIDANCE_PCT": ("budget_guidance_pct", int),
         "TICKET_TRACKER_CONFIRM_PCT": ("budget_confirm_pct", int),
         "TICKET_TRACKER_HARD_BUDGET": ("hard_budget", lambda v: v.lower() not in ("0", "false", "no")),
+        "TICKET_TRACKER_SYNC_URL": ("sync_url", str),
+        "TICKET_TRACKER_SYNC_KEY": ("sync_api_key", str),
+        "TICKET_TRACKER_SYNC_INTERVAL": ("sync_interval_seconds", int),
     }
     for env, (key, conv) in env_map.items():
         if os.environ.get(env):
@@ -140,6 +153,15 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 """
 
+MIGRATIONS = [
+    ("sessions", "parent_id", "TEXT"),
+    ("sessions", "repo_remote", "TEXT"),       # git remote of cwd, resolved by `sync` ('' = none)
+    ("tickets", "title", "TEXT"),              # issue title, as validated by the sync server
+    # A usage row is pending sync while rev > synced_rev; every change bumps rev.
+    ("usage", "rev", "INTEGER NOT NULL DEFAULT 1"),
+    ("usage", "synced_rev", "INTEGER NOT NULL DEFAULT 0"),
+]
+
 
 def now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
@@ -151,9 +173,11 @@ def connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
-    if "parent_id" not in columns:  # databases created before subagent sessions were linked
-        conn.execute("ALTER TABLE sessions ADD COLUMN parent_id TEXT")
+    # Columns added after the first release; older databases get them here.
+    for table, column, decl in MIGRATIONS:
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     return conn
 
 
@@ -242,10 +266,11 @@ def ensure_ticket(conn, ticket, cfg):
 
 def assign_ticket(conn, session_id, ticket, cfg):
     ensure_ticket(conn, ticket, cfg)
-    conn.execute("UPDATE sessions SET ticket=? WHERE session_id=?", (ticket, session_id))
+    # last_seen_at too, so the next sync sends the session with its new ticket.
+    conn.execute("UPDATE sessions SET ticket=?, last_seen_at=? WHERE session_id=?", (ticket, now(), session_id))
     conn.execute("INSERT INTO ticket_assignments VALUES (?,?,?)", (session_id, ticket, now()))
     # Usage recorded before a ticket was chosen belongs to the ticket chosen first.
-    conn.execute("UPDATE usage SET ticket=? WHERE session_id=? AND ticket IS NULL", (ticket, session_id))
+    conn.execute("UPDATE usage SET ticket=?, rev=rev+1 WHERE session_id=? AND ticket IS NULL", (ticket, session_id))
     # Subagent sessions spawned before the ticket was chosen work for the same ticket.
     for child in conn.execute("SELECT session_id FROM sessions WHERE parent_id=? AND ticket IS NULL",
                               (session_id,)).fetchall():
@@ -308,6 +333,7 @@ def record_usage(conn, usage_id, session_id, agent, model, input_t=0, output_t=0
                cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, cost_source, is_subagent, recorded_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(usage_id) DO UPDATE SET
+               rev=usage.rev + 1,
                input_tokens=MAX(usage.input_tokens, excluded.input_tokens),
                output_tokens=MAX(usage.output_tokens, excluded.output_tokens),
                cache_read_tokens=MAX(usage.cache_read_tokens, excluded.cache_read_tokens),
@@ -644,7 +670,8 @@ def full_report(conn, ticket=None) -> str:
             budget.append(f"{fmt_tokens(trow['budget_tokens'])} tokens")
         pct = budget_pct(trow, t)
         n_sessions = conn.execute("SELECT COUNT(DISTINCT session_id) FROM usage WHERE ticket=?", (tk,)).fetchone()[0]
-        lines.append(f"== {tk}  cost ${t['cost']:.4f}  budget {' / '.join(budget) or 'none'}"
+        title = f" ({trow['title']})" if trow and trow["title"] else ""
+        lines.append(f"== {tk}{title}  cost ${t['cost']:.4f}  budget {' / '.join(budget) or 'none'}"
                      + (f"  used {pct:.1f}%" if pct is not None else "")
                      + f"  sessions {n_sessions}  calls {t['calls']}")
         lines.append(f"   tokens: input {fmt_tokens(t['input'])}, cache read {fmt_tokens(t['cache_read'])}, "
@@ -755,6 +782,7 @@ def run_hook(agent: str):
         return
     cfg = load_config()
     conn = connect()
+    sync = False
     with conn:
         ensure_session(conn, session_id, agent, payload.get("model"), payload.get("cwd"),
                        payload.get("transcript_path"))
@@ -805,11 +833,16 @@ def run_hook(agent: str):
                 msg = turn_update(conn, session_id, cfg)
                 if msg:
                     out = {"systemMessage": msg}
+                sync = sync_due(conn, cfg)
 
         elif event == "SessionEnd":
             ingest(conn, agent, session_id, transcript)
             conn.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (now(), session_id))
+            # Not throttled: the session's last turns would otherwise wait for some later session's hook.
+            sync = sync_due(conn, cfg, force=True)
 
+    if sync:  # only now is this hook's usage committed and visible to the sync process
+        start_sync()
     if out:
         _emit(out)
 
@@ -831,6 +864,7 @@ def run_opencode_event(kind: str):
     cfg = load_config()
     conn = connect()
     result: dict = {}
+    sync = False
     with conn:
         sess, is_child = None, False
         if session_id:
@@ -867,12 +901,367 @@ def run_opencode_event(kind: str):
             # The server adds the guidance to each later model request, and interrupts on "stop".
             result = {"guidance": budget_guidance(conn, session_id, cfg)[1],
                       "stop": hard_stop_message(conn, session_id, cfg), "root": root_session(conn, session_id)}
+            # Usage is also where headless runs (no TUI, so no "turn" events) start their syncs.
+            sync = sync_due(conn, cfg)
         elif kind == "turn":
             # A subagent's turns are part of its parent's turn, which reports the budget.
             result = {"message": None if is_child else turn_update(conn, session_id, cfg)}
+            sync = sync_due(conn, cfg)
         elif kind == "status":
             result = {"message": status_line(conn, session_id)}
+    if sync:
+        start_sync()
     _emit(result)
+
+
+# --------------------------------------------------------------------------- central sync
+
+SYNC_BATCH = 500
+# Sessions touched this long before the previous sync started are sent again, so a hook that was
+# mid-transaction while that sync read the database is not missed.
+SYNC_LAG_SECONDS = 120
+SYNC_LOCK_SECONDS = 120  # a lock not refreshed for this long was left by a sync that died
+REMOTE_RECHECK_SECONDS = 600
+SESSION_FIELDS = ("session_id", "agent", "ticket", "model", "cwd", "repo_remote", "parent_id",
+                  "started_at", "last_seen_at", "ended_at", "turns")
+USAGE_FIELDS = ("usage_id", "session_id", "agent", "ticket", "model", "input_tokens", "output_tokens",
+                "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "cost_usd", "cost_source",
+                "is_subagent", "recorded_at")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _kv_get(conn, key):
+    row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def _kv_set(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, value))
+
+
+def git_remote(cwd):
+    """URL of cwd's git remote (origin, else the first one) with any credentials removed, or None."""
+    if not cwd or not os.path.isdir(cwd):
+        return None
+
+    def git(*args):
+        try:
+            proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=5,
+                                  stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    url = git("remote", "get-url", "origin")
+    if not url:
+        names = git("remote").splitlines()
+        url = git("remote", "get-url", names[0]) if names else ""
+    # https://user:token@host/... must never leave the machine.
+    return re.sub(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", r"\1", url, flags=re.I) or None
+
+
+def _client_info(conn):
+    # INSERT OR IGNORE, not read-then-write: two first syncs at once must end up with the same id.
+    conn.execute("INSERT OR IGNORE INTO kv VALUES ('client-id', ?)", (str(uuid.uuid4()),))
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        user = None
+    return {"client_id": _kv_get(conn, "client-id"), "user": user, "host": socket.gethostname()}
+
+
+def _post_json(cfg, path, body):
+    req = urllib.request.Request(
+        cfg["sync_url"].rstrip("/") + path, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {cfg.get('sync_api_key') or ''}"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def _rows_by_id(conn, table, key, fields, ids):
+    out = []
+    ids = sorted(ids)
+    for i in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[i:i + 500]
+        out += [dict(r) for r in conn.execute(
+            f"SELECT {', '.join(fields)} FROM {table} WHERE {key} IN ({','.join('?' * len(chunk))}) "
+            f"ORDER BY {key}", chunk)]
+    return out
+
+
+def _seconds_since(ts):
+    try:
+        return (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(ts)).total_seconds()
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+class SyncLockLost(Exception):
+    """This sync stalled past SYNC_LOCK_SECONDS and another one took over; it stops sending."""
+
+
+def _lock_state(conn):
+    try:
+        held = json.loads(_kv_get(conn, "sync-lock") or "null")
+    except ValueError:
+        return None
+    return held if isinstance(held, dict) else None
+
+
+def _acquire_sync_lock(conn):
+    """Only one sync runs at a time. The lock carries an owner token and is refreshed before every request,
+       so a sync that was killed frees it after SYNC_LOCK_SECONDS. A sync that finds it taken asks the holder
+       for another pass (kv sync-again), so changes committed after the holder read the database still go
+       out. Returns the owner token, or None if another sync holds the lock."""
+    owner = uuid.uuid4().hex
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        held = _lock_state(conn)
+        if held and _seconds_since(held.get("at")) < SYNC_LOCK_SECONDS:
+            _kv_set(conn, "sync-again", "1")
+            return None
+        _kv_set(conn, "sync-lock", json.dumps({"owner": owner, "at": now()}))
+        conn.execute("DELETE FROM kv WHERE key='sync-again'")  # this sync's full pass covers it
+    return owner
+
+
+def _refresh_sync_lock(conn, owner):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        held = _lock_state(conn)
+        if not held or held.get("owner") != owner:
+            raise SyncLockLost()
+        _kv_set(conn, "sync-lock", json.dumps({"owner": owner, "at": now()}))
+
+
+def _release_sync_lock(conn, owner) -> bool:
+    """Releases the lock, unless another pass was asked for meanwhile: then keeps it and returns True."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        held = _lock_state(conn)
+        if not held or held.get("owner") != owner:
+            return False  # taken over; the new holder makes the next pass
+        if _kv_get(conn, "sync-again"):
+            conn.execute("DELETE FROM kv WHERE key='sync-again'")
+            _kv_set(conn, "sync-lock", json.dumps({"owner": owner, "at": now()}))
+            return True
+        conn.execute("DELETE FROM kv WHERE key='sync-lock'")
+        return False
+
+
+def _abandon_sync_lock(conn, owner) -> bool:
+    """Frees the lock after a failed sync. Returns whether another sync had asked for a pass meanwhile."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        held = _lock_state(conn)
+        if not held or held.get("owner") != owner:
+            return False
+        again = bool(_kv_get(conn, "sync-again"))
+        conn.execute("DELETE FROM kv WHERE key IN ('sync-lock', 'sync-again')")
+        return again
+
+
+def run_sync(cfg) -> str:
+    """Send pending usage rows and recently touched sessions to the sync server."""
+    if not cfg.get("sync_url"):
+        return "Sync is not configured (set sync_url, or TICKET_TRACKER_SYNC_URL)."
+    conn = connect()
+    owner = _acquire_sync_lock(conn)
+    if not owner:
+        return "Another sync is running; it will also send these changes."
+    totals = {"usage": 0, "sessions": 0, "skipped": 0}
+    try:
+        while True:
+            _sync_pass(conn, cfg, owner, totals)
+            if not _release_sync_lock(conn, owner):
+                break
+    except SyncLockLost:
+        return "Stopped: this sync stalled and another one took over."
+    except BaseException:
+        # A sync that was turned away was promised this one would send its changes; hand that on.
+        if _abandon_sync_lock(conn, owner):
+            start_sync()
+        raise
+    skipped = f", skipped {totals['skipped']} the server rejected (see sync.log)" if totals["skipped"] else ""
+    return (f"Synced {totals['usage']} usage row(s) and {totals['sessions']} session(s) "
+            f"to {cfg['sync_url']}{skipped}.")
+
+
+def _sync_pass(conn, cfg, owner, totals):
+    started = dt.datetime.now(dt.timezone.utc)
+    since = _kv_get(conn, "sync-sessions-since") or ""
+    _resolve_remotes(conn, since)
+    with conn:
+        client = _client_info(conn)
+    # Sessions the server rejected before are retried on every sync until it accepts them.
+    rejected = set(json.loads(_kv_get(conn, "sync-rejected-sessions") or "[]"))
+    touched = sorted({r["session_id"] for r in conn.execute(
+        "SELECT session_id FROM sessions WHERE last_seen_at >= ?", (since,))} | rejected)
+    state = {"client": client, "owner": owner, "titles": {}, "rejected": set(), "probed": False}
+    while True:
+        rows = conn.execute(f"SELECT {', '.join(USAGE_FIELDS)}, rev FROM usage WHERE rev > synced_rev "
+                            "ORDER BY usage_id LIMIT ?", (SYNC_BATCH,)).fetchall()
+        if not rows and not touched:
+            break
+        # Touched sessions go in batches too, so a first sync of a large database stays within request limits.
+        chunk, touched = touched[:SYNC_BATCH], touched[SYNC_BATCH:]
+        units = [("usage", r) for r in rows] + [("session", sid) for sid in chunk]
+        sessions, skipped = _send(conn, cfg, state, units)
+        totals["usage"] += len(rows) - skipped
+        totals["sessions"] += sessions
+        totals["skipped"] += skipped
+        if len(rows) < SYNC_BATCH and not touched:
+            break
+    with conn:
+        _store_titles(conn, state["titles"])
+        _kv_set(conn, "sync-rejected-sessions", json.dumps(sorted(state["rejected"])))
+        _kv_set(conn, "sync-sessions-since",
+                (started - dt.timedelta(seconds=SYNC_LAG_SECONDS)).isoformat(timespec="seconds"))
+
+
+def _send(conn, cfg, state, units, with_sessions=True):
+    """POSTs usage rows and sessions; returns (sessions sent, usage rows skipped).
+
+       When the server rejects a request as invalid (422), an empty request is tried first: if that fails
+       too, the problem is the server or a proxy, not the data, and the error propagates with every row still
+       pending. Otherwise the request is split in halves down to single rows. A usage row is then retried
+       without its session (the server can file it under the session it already has); a row still rejected
+       is skipped and logged, and a rejected session is retried on later syncs."""
+    rows = [x for kind, x in units if kind == "usage"]
+    session_ids = {x for kind, x in units if kind == "session"}
+    if with_sessions:
+        session_ids |= {r["session_id"] for r in rows}
+    sessions = _rows_by_id(conn, "sessions", "session_id", SESSION_FIELDS, session_ids)
+    for s in sessions:
+        s["repo_remote"] = s["repo_remote"] or None
+    body = {"client": state["client"], "sessions": sessions,
+            "usage": [{k: r[k] for k in USAGE_FIELDS} for r in rows]}
+    _refresh_sync_lock(conn, state["owner"])
+    skipped = 0
+    try:
+        resp = _post_json(cfg, "/api/v1/sync", body)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 422:
+            raise
+        if not state["probed"]:
+            state["probed"] = True
+            _post_json(cfg, "/api/v1/sync", {"client": state["client"], "sessions": [], "usage": []})
+        if len(units) > 1:
+            mid = len(units) // 2
+            a, b = _send(conn, cfg, state, units[:mid]), _send(conn, cfg, state, units[mid:])
+            return a[0] + b[0], a[1] + b[1]
+        kind, item = units[0]
+        if kind == "usage" and with_sessions:
+            state["rejected"].add(item["session_id"])  # possibly the bad part: retried on its own later
+            return _send(conn, cfg, state, units, with_sessions=False)
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        if kind == "session":
+            state["rejected"].add(item)
+            _log_sync(f"server rejected session {item}; retrying on later syncs: {detail}")
+            return 0, 0
+        _log_sync(f"server rejected usage {item['usage_id']}, skipped: {detail}")
+        resp, sessions, skipped = {}, [], len(rows)
+    with conn:
+        # Only the version that was sent counts as synced; a row changed meanwhile goes next time.
+        conn.executemany("UPDATE usage SET synced_rev=? WHERE usage_id=? AND rev=?",
+                         [(r["rev"], r["usage_id"], r["rev"]) for r in rows])
+    for t in resp.get("tickets") or []:
+        if t.get("ticket"):
+            state["titles"].setdefault(t["ticket"], set()).add((t.get("repo"), t.get("title")))
+    return len(sessions), skipped
+
+
+def _resolve_remotes(conn, since):
+    """Fill sessions.repo_remote. Sessions with no remote yet ('') are retried while still active, in case
+       git wasn't on PATH or the repo got its remote later; a folder without one is re-checked at most
+       every REMOTE_RECHECK_SECONDS."""
+    rows = conn.execute("SELECT session_id, cwd, repo_remote FROM sessions WHERE repo_remote IS NULL "
+                        "OR (repo_remote = '' AND last_seen_at >= ?)", (since,)).fetchall()
+    cache, changed = {}, []
+    for row in rows:  # git runs outside any transaction, so hooks aren't kept waiting
+        cwd = row["cwd"]
+        if row["repo_remote"] == "" and cwd not in cache and \
+                _seconds_since(_kv_get(conn, f"remote-checked:{cwd}")) < REMOTE_RECHECK_SECONDS:
+            continue
+        if cwd not in cache:
+            cache[cwd] = git_remote(cwd) or ""
+        url = cache[cwd]
+        if url != (row["repo_remote"] or ""):
+            changed.append((url, row["session_id"]))
+        elif row["repo_remote"] is None:
+            changed.append(("", row["session_id"]))
+    with conn:
+        conn.executemany("UPDATE sessions SET repo_remote=? WHERE session_id=?", changed)
+        # Rows already sent under the old (missing) remote belong to another project on the server: resend them.
+        conn.executemany("UPDATE usage SET rev=rev+1 WHERE session_id=?", [(sid,) for url, sid in changed if url])
+        for cwd, url in cache.items():
+            if not url:
+                _kv_set(conn, f"remote-checked:{cwd}", now())
+
+
+def _store_titles(conn, titles):
+    """Titles from the server are per project (repo), but the local tickets table is keyed by ticket alone:
+       a ticket name seen in more than one project gets no title rather than whichever came last. A ticket
+       the server hasn't validated yet keeps the title it has."""
+    for ticket, answers in titles.items():
+        key = f"ticket-projects:{ticket}"
+        projects = set(json.loads(_kv_get(conn, key) or "[]")) | {repo for repo, _ in answers if repo}
+        _kv_set(conn, key, json.dumps(sorted(projects)))
+        known = {title for _, title in answers if title}
+        if len(projects) > 1:
+            title = None
+        elif len(known) == 1:
+            title = next(iter(known))
+        else:
+            continue
+        conn.execute("UPDATE tickets SET title=? WHERE ticket=?", (title, ticket))
+
+
+def sync_due(conn, cfg, force=False) -> bool:
+    """Whether a hook should start a background sync now (and claims the slot if so). Called inside the
+       hook's transaction; the sync itself is started with start_sync() once that has committed."""
+    if not cfg.get("sync_url"):
+        return False
+    try:
+        interval = int(cfg.get("sync_interval_seconds") or 0)
+    except (TypeError, ValueError):  # a bad config value must not fail the hook
+        interval = DEFAULT_CONFIG["sync_interval_seconds"]
+    if interval < 0:  # automatic syncs off: only `sync` run by hand or by a scheduler
+        return False
+    if not force and _seconds_since(_kv_get(conn, "last-sync-at")) < interval:
+        return False
+    _kv_set(conn, "last-sync-at", now())
+    return True
+
+
+def start_sync():
+    try:
+        _spawn_sync()
+    except Exception as exc:  # syncing is optional; the hook's own work must still go through
+        _log_sync(f"could not start background sync: {exc!r}")
+
+
+def _spawn_sync():
+    """Run `sync` in a detached process, so the hook (and the agent) never waits on the network."""
+    args = [sys.executable, str(Path(__file__).resolve()), "sync"]
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "close_fds": True}
+    if os.name != "nt":
+        subprocess.Popen(args, start_new_session=True, **kw)
+        return
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | _NO_WINDOW
+    try:  # leave the agent's job object, if it allows that, so closing the agent doesn't kill the sync
+        subprocess.Popen(args, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kw)
+    except OSError:
+        subprocess.Popen(args, creationflags=flags, **kw)
+
+
+def _log_sync(message):
+    try:
+        with open(data_dir() / "sync.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{now()} {message}\n")
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- CLI
@@ -903,7 +1292,19 @@ def main(argv=None):
     st = sub.add_parser("status", help="One-line status for a session")
     st.add_argument("--session", default="latest")
     sub.add_parser("statusline", help="Claude Code statusLine command (reads statusline JSON on stdin)")
+    sub.add_parser("sync", help="Send pending usage to the central sync server")
     args = ap.parse_args(argv)
+
+    if args.cmd == "sync":
+        # Usually run detached from a hook: failures (server down, bad key) go to sync.log and the
+        # rows stay pending for the next run.
+        try:
+            print(run_sync(load_config()))
+        except Exception as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500] if isinstance(exc, urllib.error.HTTPError) else ""
+            _log_sync(f"sync failed: {exc!r} {detail}".rstrip())
+            print(f"{TAG} Sync failed: {exc}")
+        return 0
 
     if args.cmd == "hook":
         try:

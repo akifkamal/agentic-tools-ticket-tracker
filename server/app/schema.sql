@@ -1,0 +1,75 @@
+-- Applied on every start; every statement is idempotent.
+CREATE TABLE IF NOT EXISTS clients (
+    client_id     uuid PRIMARY KEY,
+    user_name     text,
+    host          text,
+    api_key_name  text,
+    api_key_id    text,            -- fingerprint of the key the client is bound to (config.key_id)
+    first_seen    timestamptz NOT NULL DEFAULT now(),
+    last_seen     timestamptz NOT NULL DEFAULT now()
+);
+
+-- One row per repo (provider + "owner/name"); sessions outside a recognised repo use provider 'unknown'.
+CREATE TABLE IF NOT EXISTS projects (
+    project_id  serial PRIMARY KEY,
+    provider    text NOT NULL,
+    repo        text NOT NULL,
+    remote_url  text,
+    web_url     text,
+    UNIQUE (provider, repo)
+);
+
+-- validation_status: pending | valid | invalid | unverified | unsupported | none (the UNTRACKED opt-out)
+CREATE TABLE IF NOT EXISTS tickets (
+    ticket_id          serial PRIMARY KEY,
+    project_id         integer NOT NULL REFERENCES projects,
+    ticket             text NOT NULL,
+    title              text,
+    url                text,
+    state              text,
+    validation_status  text NOT NULL DEFAULT 'pending',
+    validated_at       timestamptz,
+    validation_error   text,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (project_id, ticket)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    client_id     uuid NOT NULL REFERENCES clients,
+    session_id    text NOT NULL,
+    agent         text NOT NULL,
+    project_id    integer NOT NULL REFERENCES projects,
+    ticket_id     integer REFERENCES tickets,
+    model         text,
+    cwd           text,
+    repo_remote   text,
+    parent_id     text,
+    started_at    timestamptz NOT NULL,
+    last_seen_at  timestamptz NOT NULL,
+    ended_at      timestamptz,
+    turns         integer NOT NULL DEFAULT 0,
+    PRIMARY KEY (client_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage (
+    client_id           uuid NOT NULL REFERENCES clients,
+    usage_id            text NOT NULL,
+    session_id          text NOT NULL,
+    agent               text NOT NULL,
+    project_id          integer NOT NULL REFERENCES projects,
+    ticket_id           integer REFERENCES tickets,
+    model               text,
+    input_tokens        bigint NOT NULL DEFAULT 0,
+    output_tokens       bigint NOT NULL DEFAULT 0,
+    cache_read_tokens   bigint NOT NULL DEFAULT 0,
+    cache_write_tokens  bigint NOT NULL DEFAULT 0,
+    reasoning_tokens    bigint NOT NULL DEFAULT 0,
+    cost_usd            double precision,
+    cost_source         text,
+    is_subagent         boolean NOT NULL DEFAULT false,
+    recorded_at         timestamptz NOT NULL,
+    PRIMARY KEY (client_id, usage_id)
+);
+CREATE INDEX IF NOT EXISTS usage_ticket ON usage (ticket_id);
+CREATE INDEX IF NOT EXISTS usage_project_time ON usage (project_id, recorded_at);
+CREATE INDEX IF NOT EXISTS usage_time ON usage (recorded_at);

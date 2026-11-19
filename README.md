@@ -10,11 +10,18 @@ Tracks token usage and cost per **ticket** across Claude Code, Codex and OpenCod
 - The model is kept within the budget (see [Budgets](#budgets)).
 
 All three agents write to the same database (`~/.ticket-tracker/usage.db`), so a ticket's total includes
-work from every tool.
+work from every tool. An optional [central server](#central-sync-and-dashboard) collects every developer's
+usage into Postgres, checks tickets against the repo's issues, and shows a team dashboard.
+
+- Setting up: [Development setup](#development-setup), [Production deployment](#production-deployment)
+- [gotchas.md](gotchas.md): behaviour that surprises people, and why
+- [recipes.md](recipes.md): step-by-step answers to common tasks (rotate a key, re-send data, add a provider, ...)
 
 ## Requirements
 
-Python 3.8+ (standard library only). OpenCode 2.x for the OpenCode plugin.
+- Plugin (client): Python 3.8+, standard library only. Git on `PATH` if you sync to the server. OpenCode 2.x
+  for the OpenCode plugin.
+- Server: Docker with Compose, or Python 3.10+ and Postgres (tested with 16).
 
 ## Install
 
@@ -119,6 +126,9 @@ Settings go in `~/.ticket-tracker/config.json`, and environment variables overri
 | `budget_guidance_pct` | `TICKET_TRACKER_GUIDANCE_PCT` | `50` |
 | `budget_confirm_pct` | `TICKET_TRACKER_CONFIRM_PCT` | `75` |
 | `hard_budget` | `TICKET_TRACKER_HARD_BUDGET` | `false` |
+| `sync_url` | `TICKET_TRACKER_SYNC_URL` | none (sync off) |
+| `sync_api_key` | `TICKET_TRACKER_SYNC_KEY` | none |
+| `sync_interval_seconds` | `TICKET_TRACKER_SYNC_INTERVAL` | `60` (`-1` = no automatic syncs) |
 
 `TICKET_TRACKER_HOME` moves the data folder. `TICKET_TRACKER_DB` points to a different database file.
 
@@ -131,13 +141,191 @@ them. The OpenAI rates in the bundled file are estimates, so check them against 
 
 | Table | Contents |
 |---|---|
-| `tickets` | budget (USD and/or tokens), last alert threshold |
-| `sessions` | agent, current ticket, model, cwd, turns |
+| `tickets` | budget (USD and/or tokens), last alert threshold, issue title (from the sync server) |
+| `sessions` | agent, current ticket, model, cwd, git remote, turns |
 | `ticket_assignments` | history of ticket changes per session |
-| `usage` | one row per model call: ticket, model, input/cache/output/reasoning tokens, cost |
+| `usage` | one row per model call: ticket, model, input/cache/output/reasoning tokens, cost, sync state |
 
-## Tests
+## Central sync and dashboard
+
+`server/` is a FastAPI service that collects usage from every developer's client into Postgres, checks
+each ticket against the repo's issue tracker, and serves a dashboard of tokens and estimated cost per
+ticket, per project.
+
+To run it, see [Development setup](#development-setup) or [Production deployment](#production-deployment).
+The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` returns the same numbers as JSON.
+
+**Server settings** (environment variables, or `server/.env` when using Compose):
+
+| Env var | Purpose |
+|---|---|
+| `DATABASE_URL` | Postgres connection string (set by the compose file) |
+| `API_KEYS` | comma-separated `name:key` pairs that clients authenticate with. A client is bound to the key it first synced with, and other keys can't write as it. Once that key is removed from the list, the client's next key takes it over |
+| `GITHUB_TOKEN` | token used to look tickets up. Required for private repos: a fine-grained token with "Issues: read-only" on them |
+| `DASHBOARD_USER`, `DASHBOARD_PASSWORD` | optional basic auth for the dashboard and the summary API |
+| `VALIDATE_INTERVAL_SECONDS` | how often the background validator runs (default `60`; `0` turns it off) |
+| `GITHUB_API_URL` | GitHub API base URL (default `https://api.github.com`) |
+| `POSTGRES_PASSWORD` | Compose only: the database password, used when the database volume is first created |
+| `BIND_ADDRESS` | Compose only: the address port 8000 is published on (default `127.0.0.1`) |
+
+**How clients sync.** Set `sync_url` and `sync_api_key` in the client config (see
+[Configuration](#configuration)). After each turn (in OpenCode, after each model step) and at session end, the
+hooks start a detached `sync`, so the agent never waits on the network. Syncs run at most once per
+`sync_interval_seconds`, except at session end, which always syncs. Only one sync runs at a time.
+`python scripts/ticket_tracker.py sync` runs one by hand, which is also how to use a scheduler with
+`sync_interval_seconds: -1`. If a sync fails, the error goes to `~/.ticket-tracker/sync.log`, and the rows are
+sent next time. A row the server rejects as invalid is skipped and logged, so it can't hold back the others.
+Each session's git remote is read with `git remote get-url origin`, and any credentials in the URL are removed
+before it's sent.
+
+**Projects and tickets.** The project is the repo that the session's git remote points to, such as
+`acme/widgets` on GitHub. Sessions outside a git repo are grouped by machine, as `local/<host>/<folder>`. A
+ticket belongs to its project, so `#12` in two repos is two tickets, and `12` and `#12` are the same GitHub
+ticket. The server checks tickets in the background, never while a sync is waiting, and marks each one with a
+status:
+
+| Status | Meaning |
+|---|---|
+| `valid` | the issue (or PR) exists; its title, link and open/closed state are shown |
+| `invalid` | the repo is readable but has no such issue |
+| `unverified` | couldn't check: rate limit, network error, or a private repo the token can't read (hover the badge for the reason). Retried every 15 minutes |
+| `unsupported` | no provider for this repo's host, or the ticket isn't an issue number (e.g. `PROJ-7` in a GitHub repo) |
+| `none` | the `none` opt-out |
+| `pending` | not checked yet |
+
+Valid and invalid tickets are re-checked daily.
+
+**Providers.** GitHub is built in. Other trackers plug in as a `Provider` subclass in
+`server/app/providers/` (see `github.py`). A provider recognises its remotes, normalises ticket keys and
+looks tickets up. It's then registered in `default_registry()`. Costs are the clients' estimates. Calls on
+models a client had no price for are counted in tokens, and the dashboard flags them as unpriced.
+
+## Development setup
+
+**Client (the plugin).** There's nothing to install or build. To try a change without touching your real
+data, point `TICKET_TRACKER_HOME` at a scratch folder and load the plugin from your checkout:
 
 ```
-python -m unittest tests.test_tracker -v
+export TICKET_TRACKER_HOME=/tmp/tt-dev           # PowerShell: $env:TICKET_TRACKER_HOME = "$env:TEMP\tt-dev"
+claude -p "hello" --plugin-dir . --model haiku   # Claude Code
+opencode run --standalone --model opencode/<free-model> "hello"   # OpenCode, from a project whose
+                                                 # .opencode/opencode.jsonc lists <repo>/opencode
+python scripts/ticket_tracker.py report          # what was recorded
 ```
+
+**Server.** Run Postgres in Docker and the API from a virtual environment, so code changes reload. Run these
+from the repo root. Postgres is published on port 55432, so it doesn't clash with a Postgres you may already
+run on 5432.
+
+macOS / Linux:
+
+```
+docker run -d --name tt-pg -e POSTGRES_PASSWORD=dev -p 55432:5432 postgres:16
+python3 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements.txt
+cd server
+DATABASE_URL=postgresql://postgres:dev@localhost:55432/postgres API_KEYS=dev:devkey \
+  ../.venv/bin/python -m uvicorn app.main:app --reload --port 8000
+```
+
+Windows (PowerShell):
+
+```powershell
+docker run -d --name tt-pg -e POSTGRES_PASSWORD=dev -p 55432:5432 postgres:16
+python -m venv .venv
+.venv\Scripts\python -m pip install -r server\requirements.txt
+cd server
+$env:DATABASE_URL = "postgresql://postgres:dev@localhost:55432/postgres"; $env:API_KEYS = "dev:devkey"
+..\.venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
+```
+
+Always run pip and uvicorn through the venv's Python (`<venv python> -m pip`, `<venv python> -m uvicorn`):
+
+- A bare `python -m pip` installs into whichever Python is first on `PATH`, not the venv, so uvicorn then
+  can't find the packages.
+- On Windows the `pip.exe` and `uvicorn.exe` launchers can fail outright ("Permission denied" from Git Bash).
+
+The tables are created on start, and `curl http://localhost:8000/healthz` returns `{"ok":true}`. Stop the
+server with Ctrl+C. Without a `GITHUB_TOKEN`, ticket checks use GitHub's anonymous limit of 60 lookups an hour,
+which is plenty for development on public repos. To come back later, run `docker start tt-pg`. To start over,
+run `docker rm -f tt-pg`.
+
+To develop the server without Python locally, `docker compose -f server/docker-compose.yml up --build` with
+`API_KEYS=dev:devkey` runs the whole stack. Rebuild after code changes.
+
+**Connect a dev client to the dev server:**
+
+```
+export TICKET_TRACKER_SYNC_URL=http://localhost:8000 TICKET_TRACKER_SYNC_KEY=devkey
+# PowerShell: $env:TICKET_TRACKER_SYNC_URL = "http://localhost:8000"; $env:TICKET_TRACKER_SYNC_KEY = "devkey"
+python scripts/ticket_tracker.py sync
+```
+
+The environment variables override `~/.ticket-tracker/config.json`, so your real configuration is left alone.
+
+**Tests** (from the repo root):
+
+```
+python -m unittest tests.test_tracker -v                                  # client (no dependencies)
+cd server
+TEST_DATABASE_URL=postgresql://postgres:dev@localhost:55432/postgres \
+  ../.venv/bin/python -m unittest discover -s tests -t . -v               # server
+# PowerShell: $env:TEST_DATABASE_URL = "postgresql://postgres:dev@localhost:55432/postgres"
+#             ..\.venv\Scripts\python -m unittest discover -s tests -t . -v
+```
+
+Without `TEST_DATABASE_URL` the server's database tests are skipped. With it, they work in a temporary schema
+that is dropped afterwards, so a dev database is safe to use. The validator tests log tracebacks on purpose.
+
+## Production deployment
+
+The supported setup is the Compose stack (Postgres plus the API) on one host, behind a TLS reverse proxy.
+
+1. **Create `server/.env`.** It's git-ignored, and Compose reads it automatically.
+
+   ```
+   API_KEYS=alice:<key>,bob:<key>,ci:<key>
+   GITHUB_TOKEN=<fine-grained token, "Issues: read-only" on every tracked repo>
+   POSTGRES_PASSWORD=<long random password>
+   DASHBOARD_USER=team
+   DASHBOARD_PASSWORD=<long random password>
+   ```
+
+   Generate each secret with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Give each person or
+   machine its own key, so one can be revoked without affecting the others.
+
+2. **Start it:** `docker compose -f server/docker-compose.yml up -d --build`. The API listens on
+   `127.0.0.1:8000`, and Postgres isn't published at all.
+
+3. **Put TLS in front.** API keys and dashboard passwords travel in headers, so never expose plain HTTP. For
+   example, with Caddy on the same host (which also gets the certificate):
+
+   ```
+   tracker.example.com {
+       reverse_proxy 127.0.0.1:8000
+   }
+   ```
+
+4. **Check it:** `curl https://tracker.example.com/healthz` returns `{"ok":true}`.
+
+5. **Roll out to developers.** Each developer adds this to `~/.ticket-tracker/config.json` (or sets
+   `TICKET_TRACKER_SYNC_URL` / `TICKET_TRACKER_SYNC_KEY`):
+
+   ```json
+   {"sync_url": "https://tracker.example.com", "sync_api_key": "<their key>"}
+   ```
+
+   The first sync uploads everything already in their local database.
+
+**Operating it:**
+
+- **Backups:** `docker compose -f server/docker-compose.yml exec db pg_dump -U tracker tracker > backup.sql`.
+  Clients keep their own copy and can re-send it (see [recipes.md](recipes.md)), but ticket checks and
+  history from clients that are gone live only in Postgres.
+- **Upgrades:** `git pull && docker compose -f server/docker-compose.yml up -d --build`. The schema is created
+  with `CREATE ... IF NOT EXISTS` on start, so a release that changes an existing table needs a manual
+  migration (see [gotchas.md](gotchas.md)).
+- **Run one API instance.** Each instance runs its own background validator. With several replicas, give all
+  but one `VALIDATE_INTERVAL_SECONDS=0`.
+- **Logs:** `docker compose -f server/docker-compose.yml logs api`. Ticket-check failures are logged there too.
+  On a client, look in `~/.ticket-tracker/sync.log` and `errors.log`.

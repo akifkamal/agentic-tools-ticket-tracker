@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}{{ ticket.ticket }} usage{% endblock %}
+{% block crumb %}dashboard/{{ ticket.repo }}/{{ ticket.ticket }}{% endblock %}
+{% block content %}
+<div class="muted" style="margin-bottom:10px"><a href="/?start={{ f.start }}&end={{ f.end }}">cd ..</a> · {{ ticket.repo }}</div>
+<h1>
+  {% if ticket.url %}<a href="{{ ticket.url }}">{{ ticket.ticket }}</a>{% else %}{{ ticket.ticket }}{% endif %}
+  {% if ticket.title %}· {{ ticket.title }}{% endif %}
+  <span class="badge {{ ticket.validation_status }}">{{ ticket.validation_status }}</span>
+</h1>
+<div class="comment">
+  {{ f.start }} → {{ f.end }} (UTC){% if ticket.state %} · issue {{ ticket.state }}{% endif %}
+  {% if ticket.validation_error %} · {{ ticket.validation_error }}{% endif %}
+</div>
+
+<div class="tiles" style="margin-top:16px">
+  <div class="panel tile"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>
+  <div class="panel tile"><div class="label">Tokens</div><div class="value">{{ totals.tokens | tokens }}</div></div>
+  <div class="panel tile"><div class="label">Model calls</div><div class="value">{{ totals.calls }}</div></div>
+  <div class="panel tile"><div class="label">Unpriced calls</div><div class="value">{{ totals.unpriced }}</div></div>
+</div>
+
+{% macro usage_table(rows, first, second) %}
+<div class="panel table-wrap">
+<table>
+  <thead><tr><th>{{ first[1] }}</th>{% if second %}<th>{{ second[1] }}</th>{% endif %}<th class="num">Calls</th><th class="num">Input</th>
+    <th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Output</th>
+    <th class="num">Est. cost</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr><td>{{ r[first[0]] }}</td>{% if second %}<td>{{ r[second[0]] }}</td>{% endif %}<td class="num">{{ r.calls }}</td>
+      <td class="num">{{ r.input_tokens | tokens }}</td><td class="num">{{ r.cache_read_tokens | tokens }}</td>
+      <td class="num">{{ r.cache_write_tokens | tokens }}</td><td class="num">{{ r.output_tokens | tokens }}</td>
+      <td class="num">{{ r.cost | usd }}</td></tr>
+  {% else %}
+    <tr><td colspan="{{ 8 if second else 7 }}" class="comment">no usage in this period</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endmacro %}
+
+<h2>by model</h2>
+{{ usage_table(models, ("model", "Model"), ("agent", "Agent")) }}
+<h2>by user</h2>
+{{ usage_table(users, ("user_name", "User"), ("host", "Host")) }}
+<h2>by day</h2>
+{{ usage_table(days, ("day", "Day"), none) }}
+{% endblock %}

@@ -1,11 +1,17 @@
 """End-to-end tests: drive the hook entry points the way each agent does (JSON on stdin)."""
+import datetime
 import json
 import os
+import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,14 +28,15 @@ def assistant_line(msg_id, model, inp, out, read=0, write_1h=0, request="req1", 
     }) + "\n"
 
 
-class TrackerTest(unittest.TestCase):
+class TrackerBase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name)
-        self.env = {**os.environ, "TICKET_TRACKER_HOME": str(self.home), "TICKET_TRACKER_REPORT_EVERY": "2"}
+        self.home = Path(tempfile.mkdtemp())
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("TICKET_TRACKER_SYNC")}
+        self.env.update({"TICKET_TRACKER_HOME": str(self.home), "TICKET_TRACKER_REPORT_EVERY": "2"})
 
     def tearDown(self):
-        self.tmp.cleanup()
+        # A detached background sync may still hold the database briefly on Windows.
+        shutil.rmtree(self.home, ignore_errors=True)
 
     def run_cli(self, *args, stdin=None):
         proc = subprocess.run([sys.executable, str(SCRIPT), *args], input=(stdin or "").encode(),
@@ -46,6 +53,8 @@ class TrackerTest(unittest.TestCase):
     def opencode(self, kind, **payload):
         return json.loads(self.run_cli("opencode-event", kind, stdin=json.dumps(payload)))
 
+
+class TrackerTest(TrackerBase):
     # ------------------------------------------------------------------ Claude Code
 
     def test_claude_flow(self):
@@ -285,6 +294,215 @@ class TrackerTest(unittest.TestCase):
         report = self.run_cli("report", "--ticket", "WEB-5")
         self.assertIn("$0.0123", report)  # agent-reported cost, counted once, back-filled to the ticket
         self.assertIn("claude-sonnet-5-5", report)
+
+
+class SyncStub(BaseHTTPRequestHandler):
+    """Stands in for the central server: records each POST and answers with a ticket title."""
+    received = []
+    reject_all = False  # stands in for a server or proxy that rejects every request
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if SyncStub.reject_all or any(u["model"] == "rejected-model" for u in body["usage"]):  # stands in for a row that fails validation
+            self.send_response(422)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        SyncStub.received.append({"auth": self.headers.get("Authorization"), "body": body})
+        remotes = {s["session_id"]: s["repo_remote"] for s in body["sessions"]}
+        tickets = {(u["ticket"], remotes.get(u["session_id"])) for u in body["usage"] if u["ticket"]}
+        reply = json.dumps({"tickets": [{"ticket": t, "repo": repo, "title": f"Title of {t}"}
+                                        for t, repo in tickets]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        pass
+
+
+class SyncTest(TrackerBase):
+    def setUp(self):
+        super().setUp()
+        SyncStub.received = []
+        SyncStub.reject_all = False
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), SyncStub)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.env["TICKET_TRACKER_SYNC_URL"] = f"http://127.0.0.1:{self.server.server_port}"
+        self.env["TICKET_TRACKER_SYNC_KEY"] = "secret"
+        self.env["TICKET_TRACKER_SYNC_INTERVAL"] = "-1"  # manual syncs only, unless a test turns them on
+        # A project whose remote URL carries credentials, which must never be sent.
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin",
+                        "https://user:tok@github.com/acme/widgets.git"], check=True)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def spend(self, event_id, session="o1"):
+        self.opencode("usage", id=event_id, sessionID=session, directory=str(self.repo),
+                      model="anthropic/claude-haiku-5-5", tokens={"input": 10, "output": 5}, cost=0.001)
+
+    def pending(self):
+        conn = sqlite3.connect(self.home / "usage.db")
+        n = conn.execute("SELECT COUNT(*) FROM usage WHERE rev > synced_rev").fetchone()[0]
+        conn.close()
+        return n
+
+    def test_sync_sends_pending_rows_once(self):
+        self.spend("e1")  # recorded before a ticket is chosen
+        self.assertIn("Synced 1 usage row(s)", self.run_cli("sync"))
+        self.assertEqual(len(SyncStub.received), 1)
+        req = SyncStub.received[0]
+        self.assertEqual(req["auth"], "Bearer secret")
+        self.assertIsNone(req["body"]["usage"][0]["ticket"])
+        session = req["body"]["sessions"][0]
+        self.assertEqual(session["repo_remote"], "https://github.com/acme/widgets.git")
+        self.assertTrue(req["body"]["client"]["client_id"])
+
+        self.assertIn("Synced 0 usage row(s)", self.run_cli("sync"))
+        self.assertEqual(SyncStub.received[-1]["body"]["usage"], [])  # only the recently touched session
+
+        # Choosing a ticket back-fills the earlier row, so it is sent again with the ticket.
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.assertEqual(self.pending(), 1)
+        self.run_cli("sync")
+        body = SyncStub.received[-1]["body"]
+        self.assertEqual(body["usage"][0]["ticket"], "#12")
+        self.assertEqual(body["sessions"][0]["ticket"], "#12")
+        self.assertEqual(self.pending(), 0)
+        self.assertIn("#12 (Title of #12)", self.run_cli("report", "--ticket", "#12"))
+
+    def test_sync_failure_keeps_rows_pending(self):
+        self.spend("e1")
+        with socket.socket() as sock:  # a port nothing listens on
+            sock.bind(("127.0.0.1", 0))
+            self.env["TICKET_TRACKER_SYNC_URL"] = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        self.assertIn("Sync failed", self.run_cli("sync"))
+        self.assertTrue((self.home / "sync.log").exists())
+        self.assertEqual(self.pending(), 1)
+
+    def test_hook_starts_background_sync(self):
+        self.env["TICKET_TRACKER_SYNC_INTERVAL"] = "3600"
+        self.opencode("prompt", sessionID="o1", text="#3", directory=str(self.repo))
+        self.spend("e1")  # a headless run has no "turn" events: usage starts the sync
+        deadline = time.time() + 20
+        while self.pending() and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.pending(), 0)
+        self.spend("e2")
+        self.opencode("turn", sessionID="o1", directory=str(self.repo))  # throttled: no second sync
+        time.sleep(1)
+        self.assertEqual(len(SyncStub.received), 1)
+        self.assertEqual(self.pending(), 1)
+
+    def wait_for_requests(self, n):
+        deadline = time.time() + 20
+        while len(SyncStub.received) < n and time.time() < deadline:
+            time.sleep(0.2)
+        return len(SyncStub.received)
+
+    def test_session_end_always_syncs(self):
+        self.env["TICKET_TRACKER_SYNC_INTERVAL"] = "3600"
+        transcript = self.home / "c1.jsonl"
+        transcript.write_text(assistant_line("m1", "claude-opus-5-5", 100, 50))
+        base = {"session_id": "c1", "transcript_path": str(transcript), "cwd": str(self.repo)}
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="#4", **base)
+        self.hook("claude", hook_event_name="Stop", stop_hook_active=False, **base)
+        self.assertEqual(self.wait_for_requests(1), 1)
+        transcript.write_text(assistant_line("m1", "claude-opus-5-5", 100, 50)
+                              + assistant_line("m2", "claude-opus-5-5", 100, 50, request="r2"))
+        self.hook("claude", hook_event_name="SessionEnd", **base)  # within the interval, but the last chance
+        self.assertEqual(self.wait_for_requests(2), 2)
+        deadline = time.time() + 20
+        while self.pending() and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.pending(), 0)
+        self.assertEqual([u["usage_id"] for u in SyncStub.received[1]["body"]["usage"]], ["claude:m2:r2"])
+
+    def test_remote_added_later_resends_usage(self):
+        plain = self.home / "plain"
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(plain)], check=True)
+        self.opencode("usage", id="e1", sessionID="o1", directory=str(plain), model="anthropic/claude-haiku-5-5",
+                      tokens={"input": 10, "output": 5}, cost=0.001)
+        self.run_cli("sync")
+        self.assertIsNone(SyncStub.received[-1]["body"]["sessions"][0]["repo_remote"])
+        subprocess.run(["git", "-C", str(plain), "remote", "add", "origin", "git@github.com:acme/plain.git"],
+                       check=True)
+        self.run_cli("sync")  # a folder without a remote is only re-checked every 10 minutes
+        self.assertIsNone(SyncStub.received[-1]["body"]["sessions"][0]["repo_remote"])
+        conn = sqlite3.connect(self.home / "usage.db")
+        with conn:
+            conn.execute("DELETE FROM kv WHERE key LIKE 'remote-checked:%'")  # ... and those 10 minutes pass
+        conn.close()
+        self.run_cli("sync")
+        body = SyncStub.received[-1]["body"]
+        self.assertEqual(body["sessions"][0]["repo_remote"], "git@github.com:acme/plain.git")
+        self.assertEqual([u["usage_id"] for u in body["usage"]], ["opencode:e1"])
+
+    def test_same_ticket_in_two_repos_gets_no_title(self):
+        other = self.home / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        subprocess.run(["git", "-C", str(other), "remote", "add", "origin", "https://github.com/acme/api.git"],
+                       check=True)
+        for sid, folder in (("o1", self.repo), ("o2", other)):
+            self.opencode("prompt", sessionID=sid, text="#12", directory=str(folder))
+            self.opencode("usage", id=f"e-{sid}", sessionID=sid, directory=str(folder),
+                          model="anthropic/claude-haiku-5-5", tokens={"input": 10, "output": 5}, cost=0.001)
+        self.run_cli("sync")
+        self.assertNotIn("Title of", self.run_cli("report", "--ticket", "#12"))
+
+    def test_rejected_row_is_skipped(self):
+        self.spend("e1")
+        self.opencode("usage", id="bad", sessionID="o1", directory=str(self.repo), model="rejected-model",
+                      tokens={"input": 1, "output": 1}, cost=0.001)
+        self.spend("e3")
+        out = self.run_cli("sync")
+        self.assertIn("Synced 2 usage row(s)", out)
+        self.assertIn("skipped 1", out)
+        sent = sorted(u["usage_id"] for r in SyncStub.received for u in r["body"]["usage"])
+        self.assertEqual(sent, ["opencode:e1", "opencode:e3"])
+        self.assertIn("opencode:bad", (self.home / "sync.log").read_text())
+        self.assertEqual(self.pending(), 0)
+
+    def test_request_wide_rejection_skips_nothing(self):
+        self.spend("e1")
+        self.spend("e2")
+        SyncStub.reject_all = True
+        self.assertIn("Sync failed", self.run_cli("sync"))
+        self.assertEqual(self.pending(), 2)
+        SyncStub.reject_all = False
+        self.assertIn("Synced 2 usage row(s)", self.run_cli("sync"))
+
+    def kv(self, key, value=None):
+        conn = sqlite3.connect(self.home / "usage.db")
+        with conn:
+            if value is not None:
+                conn.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, value))
+            row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        conn.close()
+        return row[0] if row else None
+
+    def test_sync_lock(self):
+        self.spend("e1")
+        fresh = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        self.kv("sync-lock", json.dumps({"owner": "other", "at": fresh}))
+        self.assertIn("Another sync is running", self.run_cli("sync"))
+        self.assertEqual(self.kv("sync-again"), "1")  # the running sync is asked for another pass
+        self.assertEqual(self.pending(), 1)
+        # A lock that stopped being refreshed was left by a sync that died: it is taken over.
+        self.kv("sync-lock", json.dumps({"owner": "other", "at": "2026-01-01T00:00:00+00:00"}))
+        self.assertIn("Synced 1 usage row(s)", self.run_cli("sync"))
+        self.assertIsNone(self.kv("sync-lock"))
+        self.assertIsNone(self.kv("sync-again"))
 
 
 if __name__ == "__main__":

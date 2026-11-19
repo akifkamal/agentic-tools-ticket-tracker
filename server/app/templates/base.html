@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0a0a">
+<title>{% block title %}Ticket Usage{% endblock %}</title>
+<style>
+  /* Terminal theme: always dark, monospace, green prompt accent. */
+  :root {
+    --bg: #0a0a0a; --panel: #101010; --panel-hover: #161616; --line: #222222; --line-strong: #2e2e2e;
+    --text: #d6d6d6; --muted: #7a7a7a; --dim: #4a4a4a;
+    --accent: #4ade80; --accent-soft: rgba(74, 222, 128, 0.14); --link: #67e8f9;
+    --ok: #4ade80; --bad: #f87171; --warn: #fbbf24; --neutral: #8b8b8b;
+    --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.55 var(--mono);
+         -webkit-font-smoothing: antialiased; }
+  ::selection { background: var(--accent); color: #000; }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .muted { color: var(--muted); }
+
+  /* Window chrome */
+  .topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 14px;
+            padding: 9px 16px; background: rgba(10, 10, 10, 0.92); border-bottom: 1px solid var(--line);
+            backdrop-filter: blur(6px); }
+  .dots { display: flex; gap: 7px; }
+  .dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--line-strong); }
+  .dots i:nth-child(1) { background: #ff5f57; } .dots i:nth-child(2) { background: #febc2e; }
+  .dots i:nth-child(3) { background: #28c840; }
+  .topbar .path { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar .path b { color: var(--accent); font-weight: 500; }
+  main { max-width: 1240px; margin: 0 auto; padding: 28px 16px 56px; }
+  footer { max-width: 1240px; margin: 0 auto; padding: 0 16px 32px; color: var(--dim); }
+
+  /* Headings read like shell output */
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h1::before { content: "❯ "; color: var(--accent); }
+  .cursor { display: inline-block; width: 0.55em; height: 1.05em; margin-left: 4px; vertical-align: -0.15em;
+            background: var(--accent); animation: blink 1.1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
+  h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
+       margin: 32px 0 10px; }
+  h2::before { content: "## "; color: var(--dim); }
+  .comment { color: var(--muted); }
+  .comment::before { content: "# "; color: var(--dim); }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
+
+  /* Filters */
+  form.filters { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin: 20px 0;
+                 padding: 12px 14px; border: 1px dashed var(--line-strong); border-radius: 6px; }
+  form.filters label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  input, select, button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong);
+                          border-radius: 4px; padding: 0 9px; height: 32px; }
+  input:focus, select:focus, button:focus-visible { outline: none; border-color: var(--accent);
+                                                     box-shadow: 0 0 0 3px var(--accent-soft); }
+  button { color: var(--accent); border-color: var(--accent); background: transparent; cursor: pointer;
+           transition: background 0.12s, color 0.12s; }
+  button:hover { background: var(--accent); color: #000; }
+
+  /* Stat tiles */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .tile .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .tile .value { font-size: 22px; font-weight: 600; color: var(--accent); margin-top: 4px;
+                 font-variant-numeric: tabular-nums; text-shadow: 0 0 18px rgba(74, 222, 128, 0.25); }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; padding: 0; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+       background: var(--bg); position: sticky; top: 0; }
+  tbody tr:hover td { background: var(--panel-hover); }
+  tbody tr:last-child td { border-bottom: none; }
+  td.num, th.num { text-align: right; }
+  td.title { white-space: normal; min-width: 240px; }
+  tr.group td { background: #0d0d0d; color: var(--text); font-weight: 600; border-top: 1px solid var(--line-strong); }
+  tr.group td:first-child::before { content: "▸ "; color: var(--accent); }
+
+  /* Status tags: [valid] */
+  .badge { font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }
+  .badge::before { content: "["; color: var(--dim); } .badge::after { content: "]"; color: var(--dim); }
+  .badge.valid { color: var(--ok); } .badge.invalid { color: var(--bad); }
+  .badge.pending, .badge.unverified { color: var(--warn); }
+  .badge.unsupported, .badge.none { color: var(--neutral); }
+  .badge[title]:not([title=""]) { cursor: help; text-decoration: underline dotted var(--dim); text-underline-offset: 3px; }
+
+  .chart-box { position: relative; height: 340px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+  <span class="path"><b>ticket-tracker</b> ~/{% block crumb %}dashboard{% endblock %}</span>
+</header>
+<main>
+{% block content %}{% endblock %}
+</main>
+<footer>// costs are estimates from each agent's pricing · data arrives as clients sync</footer>
+{% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,168 @@
+"""Ingest of one sync request: everything is upserted, so a client resending rows is harmless."""
+from __future__ import annotations
+
+import psycopg
+
+from .models import SyncRequest, SyncResponse, TicketOut
+from .providers import Project, Registry
+
+NO_TICKET = "UNTRACKED"  # the client's "work without a ticket" marker
+
+
+class ClientKeyMismatch(Exception):
+    """The client_id is bound to a different API key that is still configured."""
+
+
+class _Resolver:
+    """Caches project and ticket ids for the duration of one request."""
+
+    def __init__(self, conn: psycopg.Connection, registry: Registry, owner: str):
+        self.conn, self.registry, self.owner = conn, registry, owner
+        self.projects: dict[tuple[str, str], int] = {}
+        self.project_info: dict[int, tuple[str, str]] = {}    # project_id -> (provider, repo)
+        self.tickets: dict[tuple[int, str], dict] = {}        # (project_id, ticket as sent) -> row
+
+    def project(self, proj: Project, remote: str | None = None) -> int:
+        key = (proj.provider, proj.repo)
+        if key not in self.projects:
+            row = self.conn.execute(
+                """INSERT INTO projects (provider, repo, remote_url, web_url) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (provider, repo) DO UPDATE SET
+                       remote_url = COALESCE(EXCLUDED.remote_url, projects.remote_url),
+                       web_url = COALESCE(EXCLUDED.web_url, projects.web_url)
+                   RETURNING project_id""",
+                (proj.provider, proj.repo, remote, proj.web_url)).fetchone()
+            self.projects[key] = row["project_id"]
+            self.project_info[row["project_id"]] = key
+        return self.projects[key]
+
+    def ticket_name(self, project_id: int, raw: str) -> str:
+        if raw == NO_TICKET:
+            return NO_TICKET
+        return self.registry.get(self._project_provider(project_id)).normalize(raw)
+
+    def ticket(self, project_id: int, raw: str | None) -> int | None:
+        if not raw or not raw.strip():
+            return None
+        key = (project_id, raw)
+        if key not in self.tickets:
+            name = self.ticket_name(project_id, raw)
+            status = "none" if raw == NO_TICKET else "pending"
+            self.tickets[key] = self.conn.execute(
+                """INSERT INTO tickets (project_id, ticket, validation_status) VALUES (%s, %s, %s)
+                   ON CONFLICT (project_id, ticket) DO UPDATE SET ticket = EXCLUDED.ticket
+                   RETURNING ticket_id, title, validation_status""",
+                (project_id, name, status)).fetchone()
+        return self.tickets[key]["ticket_id"]
+
+    def _project_provider(self, project_id: int) -> str:
+        if project_id not in self.project_info:
+            row = self.conn.execute("SELECT provider, repo FROM projects WHERE project_id = %s",
+                                    (project_id,)).fetchone()
+            self.project_info[project_id] = (row["provider"], row["repo"])
+        return self.project_info[project_id][0]
+
+    def ticket_summaries(self) -> list[TicketOut]:
+        out = []
+        for (project_id, raw), row in self.tickets.items():
+            self._project_provider(project_id)
+            provider, repo = self.project_info[project_id]
+            out.append(TicketOut(ticket=raw, provider=provider, repo=repo,
+                                 validation_status=row["validation_status"], title=row["title"]))
+        return out
+
+
+def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], current_key_ids: list[str],
+           registry: Registry) -> SyncResponse:
+    """`key` is the (name, fingerprint) of the API key the request was made with."""
+    client_id = req.client.client_id
+    with conn.transaction():
+        # A client_id belongs to the API key that first registered it, so one key can't overwrite the
+        # usage of clients that sync with another. Once that key is removed from API_KEYS (rotated or
+        # revoked), the client's next key takes it over.
+        owned = conn.execute(
+            """INSERT INTO clients (client_id, user_name, host, api_key_name, api_key_id)
+               VALUES (%s, %s, %s, %s, %s)
+               ON CONFLICT (client_id) DO UPDATE SET user_name = EXCLUDED.user_name, host = EXCLUDED.host,
+                   api_key_name = EXCLUDED.api_key_name, api_key_id = EXCLUDED.api_key_id, last_seen = now()
+               WHERE clients.api_key_id = EXCLUDED.api_key_id
+                  OR NOT COALESCE(clients.api_key_id = ANY(%s), false)
+               RETURNING client_id""",
+            (client_id, req.client.user, req.client.host, key[0], key[1], current_key_ids)).fetchone()
+        if owned is None:
+            raise ClientKeyMismatch(str(client_id))
+        owner = req.client.host or str(client_id)[:8]
+        resolve = _Resolver(conn, registry, owner)
+        sessions = sorted(req.sessions, key=lambda s: s.session_id)
+        usages = sorted(req.usage, key=lambda u: u.usage_id)
+
+        # Projects and tickets are shared by every client, so their rows are upserted first and in key
+        # order: concurrent syncs then take those locks in the same order and can't deadlock.
+        session_proj = {s.session_id: (registry.resolve(s.repo_remote, s.cwd, owner), s.repo_remote)
+                        for s in sessions}
+        known = {u.session_id: _known_session_project(conn, client_id, u.session_id)
+                 for u in usages if u.session_id not in session_proj}
+        wanted = {(p.provider, p.repo): (p, remote) for p, remote in session_proj.values()}
+        if any(pid is None for pid in known.values()):  # the client always sends a usage row's session
+            fallback = registry.resolve(None, None, owner)
+            wanted.setdefault((fallback.provider, fallback.repo), (fallback, None))
+        for key in sorted(wanted):
+            resolve.project(*wanted[key])
+        session_project = {sid: resolve.project(p) for sid, (p, _) in session_proj.items()}
+        for sid, pid in known.items():
+            session_project[sid] = pid if pid is not None else resolve.project(registry.resolve(None, None, owner))
+        ticket_keys = {(session_project[s.session_id], s.ticket) for s in sessions if s.ticket and s.ticket.strip()}
+        ticket_keys |= {(session_project[u.session_id], u.ticket) for u in usages if u.ticket and u.ticket.strip()}
+        for project_id, raw in sorted(ticket_keys, key=lambda k: (k[0], resolve.ticket_name(*k), k[1])):
+            resolve.ticket(project_id, raw)
+
+        session_rows = []
+        for s in sessions:
+            project_id = session_project[s.session_id]
+            session_rows.append((client_id, s.session_id, s.agent, project_id, resolve.ticket(project_id, s.ticket),
+                                 s.model, s.cwd, s.repo_remote, s.parent_id, s.started_at, s.last_seen_at,
+                                 s.ended_at, s.turns))
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO sessions (client_id, session_id, agent, project_id, ticket_id, model, cwd,
+                       repo_remote, parent_id, started_at, last_seen_at, ended_at, turns)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (client_id, session_id) DO UPDATE SET
+                       agent = EXCLUDED.agent, project_id = EXCLUDED.project_id, ticket_id = EXCLUDED.ticket_id,
+                       model = EXCLUDED.model, cwd = EXCLUDED.cwd, repo_remote = EXCLUDED.repo_remote,
+                       parent_id = EXCLUDED.parent_id, started_at = EXCLUDED.started_at,
+                       last_seen_at = EXCLUDED.last_seen_at, ended_at = EXCLUDED.ended_at, turns = EXCLUDED.turns""",
+                session_rows)
+
+        usage_rows = []
+        for u in usages:
+            project_id = session_project[u.session_id]
+            usage_rows.append((client_id, u.usage_id, u.session_id, u.agent, project_id,
+                               resolve.ticket(project_id, u.ticket), u.model, u.input_tokens, u.output_tokens,
+                               u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.cost_usd, u.cost_source,
+                               u.is_subagent, u.recorded_at))
+        with conn.cursor() as cur:
+            # The client is the source of truth: its latest version of a row replaces ours.
+            cur.executemany(
+                """INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, model,
+                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                       cost_usd, cost_source, is_subagent, recorded_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (client_id, usage_id) DO UPDATE SET
+                       session_id = EXCLUDED.session_id, agent = EXCLUDED.agent, project_id = EXCLUDED.project_id,
+                       ticket_id = EXCLUDED.ticket_id, model = EXCLUDED.model,
+                       input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens,
+                       cache_read_tokens = EXCLUDED.cache_read_tokens,
+                       cache_write_tokens = EXCLUDED.cache_write_tokens,
+                       reasoning_tokens = EXCLUDED.reasoning_tokens, cost_usd = EXCLUDED.cost_usd,
+                       cost_source = EXCLUDED.cost_source, is_subagent = EXCLUDED.is_subagent,
+                       recorded_at = EXCLUDED.recorded_at""",
+                usage_rows)
+        tickets = resolve.ticket_summaries()
+    return SyncResponse(accepted_sessions=len(session_rows), accepted_usage=len(usage_rows), tickets=tickets)
+
+
+def _known_session_project(conn, client_id, session_id) -> int | None:
+    row = conn.execute("SELECT project_id FROM sessions WHERE client_id = %s AND session_id = %s",
+                       (client_id, session_id)).fetchone()
+    return row["project_id"] if row else None

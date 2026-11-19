@@ -1,0 +1,39 @@
+# docker compose -f server/docker-compose.yml up --build
+# Settings come from the environment or from server/.env (next to this file; never commit it).
+# Required: API_KEYS (e.g. "alice:<random>,ci:<random>"). GITHUB_TOKEN is required for private repos: a
+# fine-grained token with "Issues: read-only" on them (without one their tickets stay "unverified", and the
+# API allows only 60 lookups an hour).
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: tracker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tracker}
+      POSTGRES_DB: tracker
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tracker -d tracker"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build:
+      context: .
+    environment:
+      DATABASE_URL: postgresql://tracker:${POSTGRES_PASSWORD:-tracker}@db:5432/tracker
+      API_KEYS: ${API_KEYS:?set API_KEYS to name:key pairs}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      DASHBOARD_USER: ${DASHBOARD_USER:-}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
+      VALIDATE_INTERVAL_SECONDS: ${VALIDATE_INTERVAL_SECONDS:-60}
+    ports:
+      # Localhost only by default: in production a TLS reverse proxy on this host forwards to it.
+      # BIND_ADDRESS=0.0.0.0 exposes it directly (e.g. to test from another machine on a trusted network).
+      - "${BIND_ADDRESS:-127.0.0.1}:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
