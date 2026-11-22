@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from ..config import Settings
-from .base import Project, Provider, TicketInfo, Unknown
+from .base import Issue, Project, Provider, ProviderError, TicketInfo, TokenAccess, Unknown
 from .github import GitHub
 
-__all__ = ["Project", "Provider", "Registry", "TicketInfo", "default_registry"]
+__all__ = ["Issue", "Project", "Provider", "ProviderError", "Registry", "TicketInfo", "TokenAccess",
+           "default_registry"]
 
 
 class Registry:

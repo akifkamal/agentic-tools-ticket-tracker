@@ -1,0 +1,1279 @@
+{
+  "symbol": "get_password_hash",
+  "depth": 2,
+  "targets": [
+    {
+      "name": "get_password_hash",
+      "kind": "function",
+      "filePath": "backend/app/core/security.py",
+      "startLine": 35,
+      "id": "function:aa9490496703b96ba62260a79e8c0abc",
+      "qualifiedName": "get_password_hash",
+      "language": "python"
+    }
+  ],
+  "ambiguous": false,
+  "aggregation": "definition",
+  "filteredOut": false,
+  "definitions": [
+    {
+      "definition": {
+        "name": "get_password_hash",
+        "kind": "function",
+        "filePath": "backend/app/core/security.py",
+        "startLine": 35,
+        "id": "function:aa9490496703b96ba62260a79e8c0abc",
+        "qualifiedName": "get_password_hash",
+        "language": "python"
+      },
+      "roots": [
+        "function:aa9490496703b96ba62260a79e8c0abc"
+      ],
+      "nodeCount": 45,
+      "edgeCount": 50,
+      "affected": [
+        {
+          "id": "function:aa9490496703b96ba62260a79e8c0abc",
+          "name": "get_password_hash",
+          "kind": "function",
+          "filePath": "backend/app/core/security.py",
+          "startLine": 35
+        },
+        {
+          "id": "function:242cac627615ae75f22dcec3473dbd63",
+          "name": "create_user",
+          "kind": "function",
+          "filePath": "backend/app/crud.py",
+          "startLine": 10
+        },
+        {
+          "id": "function:02fab91c9d7dc4df15210035ce5a7b6e",
+          "name": "test_delete_user_me",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 420
+        },
+        {
+          "id": "function:0884960abe52d7ffb5695cb9c246db86",
+          "name": "test_get_user",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 69
+        },
+        {
+          "id": "function:0ee87e1f0e87fb3b05d38cbca118a400",
+          "name": "authentication_token_from_email",
+          "kind": "function",
+          "filePath": "backend/tests/utils/user.py",
+          "startLine": 30
+        },
+        {
+          "id": "function:0f3fb4ae41237fc6c997a4a76caa2f9b",
+          "name": "test_reset_password",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_login.py",
+          "startLine": 82
+        },
+        {
+          "id": "function:122160239ddf230da4f8904bdcfafdb6",
+          "name": "test_update_user_email_exists",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 397
+        },
+        {
+          "id": "function:2c101d00f22d7c330323efeae5367233",
+          "name": "create_random_user",
+          "kind": "function",
+          "filePath": "backend/tests/utils/user.py",
+          "startLine": 22
+        },
+        {
+          "id": "function:486dafca787841ab7bcf17526b09fa7e",
+          "name": "test_update_user",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 358
+        },
+        {
+          "id": "function:4cfc675d416c6147ab4594feeef8319d",
+          "name": "create_user",
+          "kind": "function",
+          "filePath": "backend/app/api/routes/users.py",
+          "startLine": 57
+        },
+        {
+          "id": "function:5bc48353c6e2efe730b3a501c476eada",
+          "name": "test_get_existing_user_current_user",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 90
+        },
+        {
+          "id": "function:6bbc40de54a3bf9a6cbfc9fc21cc2324",
+          "name": "init_db",
+          "kind": "function",
+          "filePath": "backend/app/core/db.py",
+          "startLine": 15
+        },
+        {
+          "id": "function:6f8959daf31e24ef4a4357ef87f89f13",
+          "name": "test_get_existing_user_as_superuser",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 60
+        },
+        {
+          "id": "function:7151be3013957a0c35774643f900bda4",
+          "name": "test_delete_user_without_privileges",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 508
+        },
+        {
+          "id": "function:7aabbf6170ad8124bfedbaaa23afda42",
+          "name": "test_create_user_existing_username",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 146
+        },
+        {
+          "id": "function:7c62aa62e70111eb64a173ce2709af9d",
+          "name": "test_check_if_user_is_active",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 37
+        },
+        {
+          "id": "function:7f24fb99eca662a9a8cb5cbe088f97d1",
+          "name": "test_authenticate_user",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 20
+        },
+        {
+          "id": "function:7f5f85d2cbadfadac1daa20d3a2552a0",
+          "name": "test_check_if_user_is_active_inactive",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 45
+        },
+        {
+          "id": "function:9318609ce0f1ba9c6784679b2aafa6d9",
+          "name": "test_update_user_me_email_exists",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 282
+        },
+        {
+          "id": "function:9fe3bed3c00d2635ca227318cf1e445e",
+          "name": "register_user",
+          "kind": "function",
+          "filePath": "backend/app/api/routes/users.py",
+          "startLine": 147
+        },
+        {
+          "id": "function:a8d79ff0ce0d177c990ad1d1c8261f4c",
+          "name": "test_retrieve_users",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 179
+        },
+        {
+          "id": "function:b10a1ea3f43bc466d1f8d1cca60d6ec3",
+          "name": "test_check_if_user_is_superuser",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 53
+        },
+        {
+          "id": "function:e7b7266cb78e8d06ec52c36fc1c51123",
+          "name": "test_check_if_user_is_superuser_normal_user",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 61
+        },
+        {
+          "id": "function:fd5f87537a7bb1e2dc6913697de71863",
+          "name": "test_create_user",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 11
+        },
+        {
+          "id": "function:fd92f32e757f3bc9b3f8394d0201dae3",
+          "name": "test_update_user",
+          "kind": "function",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 80
+        },
+        {
+          "id": "function:fec9abda9546d846e88e5aa7bdcfbeda",
+          "name": "test_delete_user_super_user",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 463
+        },
+        {
+          "id": "file:backend/tests/api/routes/test_login.py",
+          "name": "test_login.py",
+          "kind": "file",
+          "filePath": "backend/tests/api/routes/test_login.py",
+          "startLine": 1
+        },
+        {
+          "id": "function:435a1f8c798d1851dacb08576e612425",
+          "name": "update_user",
+          "kind": "function",
+          "filePath": "backend/app/crud.py",
+          "startLine": 20
+        },
+        {
+          "id": "function:2553a144b058adcf7d5080b9180d613d",
+          "name": "reset_password",
+          "kind": "function",
+          "filePath": "backend/app/api/routes/login.py",
+          "startLine": 78
+        },
+        {
+          "id": "function:5d8e4d1c830d244c2e814e1801028199",
+          "name": "update_user",
+          "kind": "function",
+          "filePath": "backend/app/api/routes/users.py",
+          "startLine": 187
+        },
+        {
+          "id": "function:444563e5f6b2a4b495a86f690148c19d",
+          "name": "update_password_me",
+          "kind": "function",
+          "filePath": "backend/app/api/routes/users.py",
+          "startLine": 104
+        },
+        {
+          "id": "route:backend/app/api/routes/users.py:103:PATCH:/me/password",
+          "name": "PATCH /users/me/password",
+          "kind": "route",
+          "filePath": "backend/app/api/routes/users.py",
+          "startLine": 103
+        },
+        {
+          "id": "function:885750fffb3e9113e047baa426e317a9",
+          "name": "create_user",
+          "kind": "function",
+          "filePath": "backend/app/api/routes/private.py",
+          "startLine": 24
+        },
+        {
+          "id": "route:backend/app/api/routes/private.py:23:POST:/users/",
+          "name": "POST /private/users/",
+          "kind": "route",
+          "filePath": "backend/app/api/routes/private.py",
+          "startLine": 23
+        },
+        {
+          "id": "function:89266e0be085369aec472e452d2f08b0",
+          "name": "test_login_with_argon2_password_keeps_hash",
+          "kind": "function",
+          "filePath": "backend/tests/api/routes/test_login.py",
+          "startLine": 165
+        },
+        {
+          "id": "file:backend/app/api/routes/private.py",
+          "name": "private.py",
+          "kind": "file",
+          "filePath": "backend/app/api/routes/private.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/app/api/main.py",
+          "name": "main.py",
+          "kind": "file",
+          "filePath": "backend/app/api/main.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/app/api/routes/users.py",
+          "name": "users.py",
+          "kind": "file",
+          "filePath": "backend/app/api/routes/users.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/app/crud.py",
+          "name": "crud.py",
+          "kind": "file",
+          "filePath": "backend/app/crud.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/app/api/routes/login.py",
+          "name": "login.py",
+          "kind": "file",
+          "filePath": "backend/app/api/routes/login.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/app/core/db.py",
+          "name": "db.py",
+          "kind": "file",
+          "filePath": "backend/app/core/db.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/tests/api/routes/test_users.py",
+          "name": "test_users.py",
+          "kind": "file",
+          "filePath": "backend/tests/api/routes/test_users.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/tests/crud/test_user.py",
+          "name": "test_user.py",
+          "kind": "file",
+          "filePath": "backend/tests/crud/test_user.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/tests/utils/item.py",
+          "name": "item.py",
+          "kind": "file",
+          "filePath": "backend/tests/utils/item.py",
+          "startLine": 1
+        },
+        {
+          "id": "file:backend/tests/utils/user.py",
+          "name": "user.py",
+          "kind": "file",
+          "filePath": "backend/tests/utils/user.py",
+          "startLine": 1
+        }
+      ],
+      "edges": [
+        {
+          "source": "function:242cac627615ae75f22dcec3473dbd63",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 12,
+          "column": 48,
+          "provenance": null
+        },
+        {
+          "source": "function:02fab91c9d7dc4df15210035ce5a7b6e",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 424,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:0884960abe52d7ffb5695cb9c246db86",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 73,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:0ee87e1f0e87fb3b05d38cbca118a400",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 42,
+          "column": 15,
+          "provenance": null
+        },
+        {
+          "source": "function:0f3fb4ae41237fc6c997a4a76caa2f9b",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "create_user"
+          },
+          "line": 94,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:122160239ddf230da4f8904bdcfafdb6",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 408,
+          "column": 12,
+          "provenance": null
+        },
+        {
+          "source": "function:2c101d00f22d7c330323efeae5367233",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 26,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:486dafca787841ab7bcf17526b09fa7e",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 364,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:4cfc675d416c6147ab4594feeef8319d",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 68,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:5bc48353c6e2efe730b3a501c476eada",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 94,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:6bbc40de54a3bf9a6cbfc9fc21cc2324",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 33,
+          "column": 15,
+          "provenance": null
+        },
+        {
+          "source": "function:6f8959daf31e24ef4a4357ef87f89f13",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 66,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:7151be3013957a0c35774643f900bda4",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 514,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:7aabbf6170ad8124bfedbaaa23afda42",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 153,
+          "column": 4,
+          "provenance": null
+        },
+        {
+          "source": "function:7c62aa62e70111eb64a173ce2709af9d",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 41,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:7f24fb99eca662a9a8cb5cbe088f97d1",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 24,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:7f5f85d2cbadfadac1daa20d3a2552a0",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 49,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:9318609ce0f1ba9c6784679b2aafa6d9",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 288,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:9fe3bed3c00d2635ca227318cf1e445e",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 158,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:a8d79ff0ce0d177c990ad1d1c8261f4c",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 190,
+          "column": 4,
+          "provenance": null
+        },
+        {
+          "source": "function:b10a1ea3f43bc466d1f8d1cca60d6ec3",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 57,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:e7b7266cb78e8d06ec52c36fc1c51123",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 65,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:fd5f87537a7bb1e2dc6913697de71863",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 15,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:fd92f32e757f3bc9b3f8394d0201dae3",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 84,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "function:fec9abda9546d846e88e5aa7bdcfbeda",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.create_user"
+          },
+          "line": 469,
+          "column": 11,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/api/routes/test_login.py",
+          "target": "function:242cac627615ae75f22dcec3473dbd63",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "create_user"
+          },
+          "line": 9,
+          "column": 21,
+          "provenance": null
+        },
+        {
+          "source": "function:435a1f8c798d1851dacb08576e612425",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 25,
+          "column": 26,
+          "provenance": null
+        },
+        {
+          "source": "function:0ee87e1f0e87fb3b05d38cbca118a400",
+          "target": "function:435a1f8c798d1851dacb08576e612425",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.update_user"
+          },
+          "line": 47,
+          "column": 15,
+          "provenance": null
+        },
+        {
+          "source": "function:2553a144b058adcf7d5080b9180d613d",
+          "target": "function:435a1f8c798d1851dacb08576e612425",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.update_user"
+          },
+          "line": 92,
+          "column": 4,
+          "provenance": null
+        },
+        {
+          "source": "function:5d8e4d1c830d244c2e814e1801028199",
+          "target": "function:435a1f8c798d1851dacb08576e612425",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.update_user"
+          },
+          "line": 210,
+          "column": 14,
+          "provenance": null
+        },
+        {
+          "source": "function:fd92f32e757f3bc9b3f8394d0201dae3",
+          "target": "function:435a1f8c798d1851dacb08576e612425",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.85,
+            "resolvedBy": "import",
+            "refName": "crud.update_user"
+          },
+          "line": 88,
+          "column": 8,
+          "provenance": null
+        },
+        {
+          "source": "function:444563e5f6b2a4b495a86f690148c19d",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 117,
+          "column": 22,
+          "provenance": null
+        },
+        {
+          "source": "route:backend/app/api/routes/users.py:103:PATCH:/me/password",
+          "target": "function:444563e5f6b2a4b495a86f690148c19d",
+          "kind": "references",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "exact-match",
+            "refName": "update_password_me"
+          },
+          "line": 103,
+          "column": 0,
+          "provenance": null
+        },
+        {
+          "source": "function:885750fffb3e9113e047baa426e317a9",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 32,
+          "column": 24,
+          "provenance": null
+        },
+        {
+          "source": "route:backend/app/api/routes/private.py:23:POST:/users/",
+          "target": "function:885750fffb3e9113e047baa426e317a9",
+          "kind": "references",
+          "metadata": {
+            "confidence": 0.7,
+            "resolvedBy": "exact-match",
+            "refName": "create_user"
+          },
+          "line": 23,
+          "column": 0,
+          "provenance": null
+        },
+        {
+          "source": "function:89266e0be085369aec472e452d2f08b0",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 171,
+          "column": 18,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/api/routes/private.py",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 7,
+          "column": 30,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/api/main.py",
+          "target": "file:backend/app/api/routes/private.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "private"
+          },
+          "line": 3,
+          "column": 41,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/api/routes/users.py",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 14,
+          "column": 30,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/api/main.py",
+          "target": "file:backend/app/api/routes/users.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "users"
+          },
+          "line": 3,
+          "column": 50,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/crud.py",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 6,
+          "column": 30,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/api/routes/login.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 8,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/api/routes/users.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 7,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/app/core/db.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 3,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/api/routes/test_login.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "app.crud"
+          },
+          "line": 9,
+          "column": 0,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/api/routes/test_users.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 7,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/crud/test_user.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 5,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/utils/item.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 3,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/utils/user.py",
+          "target": "file:backend/app/crud.py",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "crud"
+          },
+          "line": 4,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "file:backend/tests/api/routes/test_login.py",
+          "target": "function:aa9490496703b96ba62260a79e8c0abc",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "get_password_hash"
+          },
+          "line": 8,
+          "column": 30,
+          "provenance": null
+        }
+      ]
+    }
+  ],
+  "nodeCount": 45,
+  "edgeCount": 50,
+  "affected": [
+    {
+      "name": "get_password_hash",
+      "kind": "function",
+      "filePath": "backend/app/core/security.py",
+      "startLine": 35
+    },
+    {
+      "name": "create_user",
+      "kind": "function",
+      "filePath": "backend/app/crud.py",
+      "startLine": 10
+    },
+    {
+      "name": "test_delete_user_me",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 420
+    },
+    {
+      "name": "test_get_user",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 69
+    },
+    {
+      "name": "authentication_token_from_email",
+      "kind": "function",
+      "filePath": "backend/tests/utils/user.py",
+      "startLine": 30
+    },
+    {
+      "name": "test_reset_password",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_login.py",
+      "startLine": 82
+    },
+    {
+      "name": "test_update_user_email_exists",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 397
+    },
+    {
+      "name": "create_random_user",
+      "kind": "function",
+      "filePath": "backend/tests/utils/user.py",
+      "startLine": 22
+    },
+    {
+      "name": "test_update_user",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 358
+    },
+    {
+      "name": "create_user",
+      "kind": "function",
+      "filePath": "backend/app/api/routes/users.py",
+      "startLine": 57
+    },
+    {
+      "name": "test_get_existing_user_current_user",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 90
+    },
+    {
+      "name": "init_db",
+      "kind": "function",
+      "filePath": "backend/app/core/db.py",
+      "startLine": 15
+    },
+    {
+      "name": "test_get_existing_user_as_superuser",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 60
+    },
+    {
+      "name": "test_delete_user_without_privileges",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 508
+    },
+    {
+      "name": "test_create_user_existing_username",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 146
+    },
+    {
+      "name": "test_check_if_user_is_active",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 37
+    },
+    {
+      "name": "test_authenticate_user",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 20
+    },
+    {
+      "name": "test_check_if_user_is_active_inactive",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 45
+    },
+    {
+      "name": "test_update_user_me_email_exists",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 282
+    },
+    {
+      "name": "register_user",
+      "kind": "function",
+      "filePath": "backend/app/api/routes/users.py",
+      "startLine": 147
+    },
+    {
+      "name": "test_retrieve_users",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 179
+    },
+    {
+      "name": "test_check_if_user_is_superuser",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 53
+    },
+    {
+      "name": "test_check_if_user_is_superuser_normal_user",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 61
+    },
+    {
+      "name": "test_create_user",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 11
+    },
+    {
+      "name": "test_update_user",
+      "kind": "function",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 80
+    },
+    {
+      "name": "test_delete_user_super_user",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 463
+    },
+    {
+      "name": "test_login.py",
+      "kind": "file",
+      "filePath": "backend/tests/api/routes/test_login.py",
+      "startLine": 1
+    },
+    {
+      "name": "update_user",
+      "kind": "function",
+      "filePath": "backend/app/crud.py",
+      "startLine": 20
+    },
+    {
+      "name": "reset_password",
+      "kind": "function",
+      "filePath": "backend/app/api/routes/login.py",
+      "startLine": 78
+    },
+    {
+      "name": "update_user",
+      "kind": "function",
+      "filePath": "backend/app/api/routes/users.py",
+      "startLine": 187
+    },
+    {
+      "name": "update_password_me",
+      "kind": "function",
+      "filePath": "backend/app/api/routes/users.py",
+      "startLine": 104
+    },
+    {
+      "name": "PATCH /users/me/password",
+      "kind": "route",
+      "filePath": "backend/app/api/routes/users.py",
+      "startLine": 103
+    },
+    {
+      "name": "create_user",
+      "kind": "function",
+      "filePath": "backend/app/api/routes/private.py",
+      "startLine": 24
+    },
+    {
+      "name": "POST /private/users/",
+      "kind": "route",
+      "filePath": "backend/app/api/routes/private.py",
+      "startLine": 23
+    },
+    {
+      "name": "test_login_with_argon2_password_keeps_hash",
+      "kind": "function",
+      "filePath": "backend/tests/api/routes/test_login.py",
+      "startLine": 165
+    },
+    {
+      "name": "private.py",
+      "kind": "file",
+      "filePath": "backend/app/api/routes/private.py",
+      "startLine": 1
+    },
+    {
+      "name": "main.py",
+      "kind": "file",
+      "filePath": "backend/app/api/main.py",
+      "startLine": 1
+    },
+    {
+      "name": "users.py",
+      "kind": "file",
+      "filePath": "backend/app/api/routes/users.py",
+      "startLine": 1
+    },
+    {
+      "name": "crud.py",
+      "kind": "file",
+      "filePath": "backend/app/crud.py",
+      "startLine": 1
+    },
+    {
+      "name": "login.py",
+      "kind": "file",
+      "filePath": "backend/app/api/routes/login.py",
+      "startLine": 1
+    },
+    {
+      "name": "db.py",
+      "kind": "file",
+      "filePath": "backend/app/core/db.py",
+      "startLine": 1
+    },
+    {
+      "name": "test_users.py",
+      "kind": "file",
+      "filePath": "backend/tests/api/routes/test_users.py",
+      "startLine": 1
+    },
+    {
+      "name": "test_user.py",
+      "kind": "file",
+      "filePath": "backend/tests/crud/test_user.py",
+      "startLine": 1
+    },
+    {
+      "name": "item.py",
+      "kind": "file",
+      "filePath": "backend/tests/utils/item.py",
+      "startLine": 1
+    },
+    {
+      "name": "user.py",
+      "kind": "file",
+      "filePath": "backend/tests/utils/user.py",
+      "startLine": 1
+    }
+  ]
+}

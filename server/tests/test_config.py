@@ -1,0 +1,46 @@
+"""Settings tests: environment parsing (no database needed)."""
+import os
+import unittest
+from unittest import mock
+
+from app.config import Settings, parse_token_buckets
+
+
+class SettingsTest(unittest.TestCase):
+    def test_scoring_defaults(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            s = Settings.from_env()
+        self.assertIsNone(s.decider_url)
+        self.assertIsNone(s.decider_model)
+        self.assertIsNone(s.secret_key)
+        self.assertEqual(s.score_interval, 86400)
+        self.assertEqual(s.score_retry, 300)
+        self.assertEqual(s.score_max_issues, 100)
+        self.assertEqual(s.score_max_repo_mb, 500)
+        self.assertEqual(s.score_data_dir, "/data/repos")
+        self.assertEqual(s.codegraph_bin, "codegraph")
+        self.assertEqual(s.agent_token_buckets, [200_000, 1_000_000, 3_000_000, 10_000_000])
+
+    def test_scoring_from_env(self):
+        env = {"DECIDER_URL": "http://decider:8080", "DECIDER_MODEL": "strands-decider-2B",
+               "SCORE_INTERVAL_SECONDS": "0", "SCORE_RETRY_SECONDS": "30", "SCORE_MAX_ISSUES": "5",
+               "SCORE_MAX_REPO_MB": "50",
+               "SCORE_DATA_DIR": "/tmp/repos", "SECRET_KEY": "s3cret", "CODEGRAPH_BIN": "/opt/cg",
+               "AGENT_TOKEN_BUCKETS": "100K, 1.5M,20M"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            s = Settings.from_env()
+        self.assertEqual((s.decider_url, s.decider_model), ("http://decider:8080", "strands-decider-2B"))
+        self.assertEqual((s.score_interval, s.score_max_issues, s.score_max_repo_mb), (0, 5, 50))
+        self.assertEqual(s.score_retry, 30)
+        self.assertEqual((s.score_data_dir, s.secret_key, s.codegraph_bin), ("/tmp/repos", "s3cret", "/opt/cg"))
+        self.assertEqual(s.agent_token_buckets, [100_000, 1_500_000, 20_000_000])
+
+    def test_token_buckets_must_increase(self):
+        self.assertEqual(parse_token_buckets("500,2k"), [500, 2000])
+        for bad in ("1M,200K", "1M,1M", "abc", ","):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_token_buckets(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

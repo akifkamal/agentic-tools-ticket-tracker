@@ -1,0 +1,18 @@
+# Runs the decider on an NVIDIA GPU (needs the NVIDIA container toolkit on the host):
+#   docker compose -f server/docker-compose.yml -f server/docker-compose.gpu.yml --profile estimates up -d --build
+# Builds the image with DEVICE=cuda (adds the fused CUDA kernels) and reserves one GPU.
+services:
+  decider:
+    image: ${DECIDER_IMAGE:-ticket-tracker-decider:c3c8457-cuda}
+    build:
+      args:
+        DEVICE: cuda
+    environment:
+      DECIDER_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

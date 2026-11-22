@@ -167,6 +167,16 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `GITHUB_API_URL` | GitHub API base URL (default `https://api.github.com`) |
 | `POSTGRES_PASSWORD` | Compose only: the database password, used when the database volume is first created |
 | `BIND_ADDRESS` | Compose only: the address port 8000 is published on (default `127.0.0.1`) |
+| `FORWARDED_ALLOW_IPS` | addresses whose `X-Forwarded-*` headers uvicorn trusts. Compose defaults it to localhost and the Docker bridge ranges, which covers a reverse proxy on the same host (see [Production deployment](#production-deployment)) |
+| `DECIDER_URL` | the decider's URL, e.g. `http://decider:8080`. Issue scoring is off without it |
+| `DECIDER_MODEL` | optional model id sent to the decider. By default the one its `/health` reports |
+| `SECRET_KEY` | encrypts per-project tokens. Without it they can't be saved. Must be a long random value |
+| `SCORE_INTERVAL_SECONDS` | seconds between scoring passes (default `86400`; `0` turns scoring off) |
+| `SCORE_RETRY_SECONDS` | seconds to the next pass while the decider isn't ready (default `300`) |
+| `SCORE_MAX_ISSUES` | issues scored per pass, across all projects (default `100`) |
+| `SCORE_MAX_REPO_MB` | larger clones are skipped and flagged (default `500`) |
+| `AGENT_TOKEN_BUCKETS` | bucket boundaries for the agent-token question (default `200K,1M,3M,10M`) |
+| `SCORE_DATA_DIR`, `CODEGRAPH_BIN` | where clones live (default `/data/repos`) and the CodeGraph binary (default `codegraph`) |
 
 **How clients sync.** Set `sync_url` and `sync_api_key` in the client config (see
 [Configuration](#configuration)). After each turn (in OpenCode, after each model step) and at session end, the
@@ -194,6 +204,42 @@ status:
 | `pending` | not checked yet |
 
 Valid and invalid tickets are re-checked daily.
+
+**Issue estimates (optional).** For opted-in GitHub projects, a background job scores every open issue
+against the repo's code before anyone works on it, as a first step towards effort and cost estimates (see
+[docs/prd/issue-estimates.md](docs/prd/issue-estimates.md)). Each pass (daily by default) makes a shallow clone
+of the repo, lists its open issues, and asks a local decision model, [Strands
+Decider](https://github.com/strands-labs/strands-decider), a fixed set of questions per issue: tiers for a human
+and an agent, hours, token buckets, and yes/no questions such as "needs a migration". The context it sees is
+the issue text (no comments), the files it names, and the five files a code-aware BM25 search ranks highest,
+with caller counts from [CodeGraph](https://github.com/colbymchenry/codegraph). Answers are stored with their
+probabilities as history. Nothing leaves the server: the decider and CodeGraph run locally, and CodeGraph's
+telemetry is turned off. There is no estimates view yet; scores are in the `ticket_scores` table.
+
+- **Opt-in per project.** The project's settings page (the `settings:` links under the dashboard's filters list
+  every GitHub project, with or without usage) shows the last pass, issues scored and the last error. Turning estimates off deletes the clone and keeps the scores.
+  Settings can only be changed when `DASHBOARD_PASSWORD` is set, after logging in, and from the dashboard's own
+  origin.
+- **Per-project token.** Optional; `GITHUB_TOKEN` is the fallback. A fine-grained token with "Contents:
+  read-only" (to clone) and "Issues: read-only" (later stages will also need "Pull requests: read-only"). It is
+  checked when saved, and the page lists any permission it lacks. It's stored encrypted with `SECRET_KEY` and
+  shown only as a hint like `ghp_...a1b2`. `SECRET_KEY` is hashed with plain SHA-256, not a slow key-derivation
+  function, so use a long random value (`python -c "import secrets; print(secrets.token_urlsafe(32))"`), not a
+  passphrase. Changing it makes the saved tokens unreadable, and they have to be set again.
+- **The decider service.** Compose builds it behind the `estimates` profile, so it never starts unless you
+  ask. The image is ~11 GB, plus ~4.5 GB of weights downloaded on first start. On CPU it needs ~10 GB of RAM,
+  takes ~6.5 minutes to warm up, and ~40 seconds per issue (100 issues ≈ 70 minutes, fine for a nightly pass).
+  On a GPU (~4.2 GB of VRAM) it warms up in a minute and takes ~1 second per issue. It has no authentication, so
+  it isn't published outside the compose network. Turn it on in `server/.env`:
+
+  ```
+  COMPOSE_PROFILES=estimates
+  DECIDER_URL=http://decider:8080
+  SECRET_KEY=<long random value>
+  ```
+
+  For a GPU, add `-f server/docker-compose.gpu.yml` to every `docker compose` command (needs the NVIDIA
+  container toolkit). The decider's tier answers are soft and coarse; treat them as advisory.
 
 **Providers.** GitHub is built in. Other trackers plug in as a `Provider` subclass in
 `server/app/providers/` (see `github.py`). A provider recognises its remotes, normalises ticket keys and
@@ -306,6 +352,13 @@ The supported setup is the Compose stack (Postgres plus the API) on one host, be
    }
    ```
 
+   The settings page refuses writes whose `Origin` isn't the server's own, so uvicorn must believe the proxy's
+   `X-Forwarded-Proto: https`. Compose trusts localhost and the Docker bridge ranges by default
+   (`FORWARDED_ALLOW_IPS`), which covers a proxy on the same host. For a proxy on another machine, set
+   `FORWARDED_ALLOW_IPS` to its address. The proxy must also pass the original `Host` header (Caddy does by
+   default; nginx needs `proxy_set_header Host $host` and `X-Forwarded-Proto $scheme`). Otherwise every
+   settings change gets `403 cross-origin request refused`.
+
 4. **Check it:** `curl https://tracker.example.com/healthz` returns `{"ok":true}`.
 
 5. **Roll out to developers.** Each developer adds this to `~/.ticket-tracker/config.json` (or sets
@@ -325,7 +378,13 @@ The supported setup is the Compose stack (Postgres plus the API) on one host, be
 - **Upgrades:** `git pull && docker compose -f server/docker-compose.yml up -d --build`. The schema is created
   with `CREATE ... IF NOT EXISTS` on start, so a release that changes an existing table needs a manual
   migration (see [gotchas.md](gotchas.md)).
-- **Run one API instance.** Each instance runs its own background validator. With several replicas, give all
-  but one `VALIDATE_INTERVAL_SECONDS=0`.
+- **Run one API instance.** Each instance runs its own background validator and scorer. With several replicas,
+  give all but one `VALIDATE_INTERVAL_SECONDS=0` and `SCORE_INTERVAL_SECONDS=0`.
+- **Issue estimates:** the first scoring pass runs when the API starts. While the decider is still downloading or
+  warming up, nothing is cloned, the settings page says "decider not ready, retrying", and the scorer tries again
+  every `SCORE_RETRY_SECONDS` (5 minutes) until it answers; no restart is needed. Once the weights are
+  downloaded, `DECIDER_HF_OFFLINE=1` stops the decider from contacting Hugging Face on each start. Clones and
+  indexes live in the `repos` volume, weights in `hf`. The API runs as a non-root user; a `repos` volume left
+  by an older, root-run image has to be removed or re-owned (see [gotchas.md](gotchas.md)).
 - **Logs:** `docker compose -f server/docker-compose.yml logs api`. Ticket-check failures are logged there too.
   On a client, look in `~/.ticket-tracker/sync.log` and `errors.log`.

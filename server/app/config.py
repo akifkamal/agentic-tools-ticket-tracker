@@ -24,6 +24,21 @@ def parse_api_keys(raw: str) -> dict[str, str]:
     return keys
 
 
+def parse_token_buckets(raw: str) -> list[int]:
+    """AGENT_TOKEN_BUCKETS is a comma-separated, strictly increasing list of bucket boundaries in tokens, with an
+       optional K or M suffix: "200K,1M,3M,10M" gives the buckets <200K, 200K-1M, 1M-3M, 3M-10M and >10M."""
+    bounds = []
+    for item in (p.strip().upper() for p in raw.split(",") if p.strip()):
+        scale = {"K": 1_000, "M": 1_000_000}.get(item[-1], 1)
+        bounds.append(int(float(item[:-1] if scale > 1 else item) * scale))
+    if not bounds or any(a >= b for a, b in zip(bounds, bounds[1:])):
+        raise ValueError(f"AGENT_TOKEN_BUCKETS must be increasing token counts, got {raw!r}")
+    return bounds
+
+
+DEFAULT_TOKEN_BUCKETS = "200K,1M,3M,10M"
+
+
 @dataclass
 class Settings:
     database_url: str | None = None
@@ -35,6 +50,18 @@ class Settings:
     # Optional HTTP basic auth for the dashboard and the summary API.
     dashboard_user: str | None = None
     dashboard_password: str | None = None
+    # Issue scoring (docs/prd/issue-estimates.md). Off without decider_url or with score_interval 0.
+    decider_url: str | None = None
+    decider_model: str | None = None
+    score_interval: int = 86400
+    score_retry: int = 300                  # seconds to the next pass when the decider isn't ready
+    score_max_issues: int = 100             # issues scored per pass, across all projects
+    score_max_repo_mb: int = 500            # larger clones are skipped
+    score_data_dir: str = "/data/repos"     # one clone per project, under <dir>/<project_id>
+    # Encrypts the per-project GitHub tokens; without it they can't be saved.
+    secret_key: str | None = None
+    codegraph_bin: str = "codegraph"
+    agent_token_buckets: list[int] = field(default_factory=lambda: parse_token_buckets(DEFAULT_TOKEN_BUCKETS))
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -47,4 +74,14 @@ class Settings:
             validate_interval=int(env.get("VALIDATE_INTERVAL_SECONDS") or 60),
             dashboard_user=env.get("DASHBOARD_USER") or None,
             dashboard_password=env.get("DASHBOARD_PASSWORD") or None,
+            decider_url=env.get("DECIDER_URL") or None,
+            decider_model=env.get("DECIDER_MODEL") or None,
+            score_interval=int(env.get("SCORE_INTERVAL_SECONDS") or 86400),
+            score_retry=int(env.get("SCORE_RETRY_SECONDS") or 300),
+            score_max_issues=int(env.get("SCORE_MAX_ISSUES") or 100),
+            score_max_repo_mb=int(env.get("SCORE_MAX_REPO_MB") or 500),
+            score_data_dir=env.get("SCORE_DATA_DIR") or cls.score_data_dir,
+            secret_key=env.get("SECRET_KEY") or None,
+            codegraph_bin=env.get("CODEGRAPH_BIN") or cls.codegraph_bin,
+            agent_token_buckets=parse_token_buckets(env.get("AGENT_TOKEN_BUCKETS") or DEFAULT_TOKEN_BUCKETS),
         )

@@ -92,3 +92,35 @@ def ticket_breakdown(conn: psycopg.Connection, ticket_id: int, f: Filters) -> di
             f"""SELECT (u.recorded_at AT TIME ZONE 'UTC')::date AS day, {SUMS} FROM usage u WHERE {where}
                 GROUP BY 1 ORDER BY 1""", params).fetchall(),
     }
+
+
+def baseline_score(conn: psycopg.Connection, ticket_id: int) -> dict | None:
+    """The prediction comparisons use: the last successful score before the ticket's first usage
+    (the latest successful score while it has none)."""
+    return conn.execute(
+        """SELECT s.* FROM ticket_scores s
+           WHERE s.ticket_id = %(ticket)s AND s.error IS NULL
+             AND s.scored_at < COALESCE((SELECT MIN(recorded_at) FROM usage WHERE ticket_id = %(ticket)s),
+                                        'infinity')
+           ORDER BY s.scored_at DESC, s.score_id DESC LIMIT 1""", {"ticket": ticket_id}).fetchone()
+
+
+def project_settings(conn: psycopg.Connection, project_id: int) -> dict | None:
+    """A project's settings; the encrypted token itself is left out, only whether one is set."""
+    return conn.execute(
+        """SELECT project_id, provider, repo, web_url, estimates_enabled, token_enc IS NOT NULL AS has_token,
+                  token_hint, token_set_at, token_missing, scan_status
+           FROM projects WHERE project_id = %s""", (project_id,)).fetchone()
+
+
+def set_estimates(conn: psycopg.Connection, project_id: int, enabled: bool) -> None:
+    conn.execute("UPDATE projects SET estimates_enabled = %s WHERE project_id = %s", (enabled, project_id))
+
+
+def set_token(conn: psycopg.Connection, project_id: int, token_enc: bytes | None, hint: str | None,
+              missing: list[str] | None) -> None:
+    """Store (or, with token_enc None, remove) a project's token."""
+    conn.execute(
+        """UPDATE projects SET token_enc = %s, token_hint = %s, token_missing = %s,
+                  token_set_at = CASE WHEN %s::bytea IS NULL THEN NULL ELSE now() END
+           WHERE project_id = %s""", (token_enc, hint, missing, token_enc, project_id))

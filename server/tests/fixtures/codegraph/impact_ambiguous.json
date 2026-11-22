@@ -1,0 +1,251 @@
+{
+  "symbol": "recoverPassword",
+  "depth": 2,
+  "targets": [
+    {
+      "name": "recoverPassword",
+      "kind": "function",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "startLine": 60,
+      "id": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "qualifiedName": "RecoverPassword::recoverPassword",
+      "language": "tsx"
+    },
+    {
+      "name": "recoverPassword",
+      "kind": "method",
+      "filePath": "frontend/src/client/sdk.gen.ts",
+      "startLine": 59,
+      "id": "method:1b4cb1b45decd9ac865ae32bac6fb410",
+      "qualifiedName": "LoginService::recoverPassword",
+      "language": "typescript"
+    }
+  ],
+  "ambiguous": true,
+  "aggregation": "union",
+  "filteredOut": false,
+  "definitions": [
+    {
+      "definition": {
+        "name": "recoverPassword",
+        "kind": "function",
+        "filePath": "frontend/src/routes/recover-password.tsx",
+        "startLine": 60,
+        "id": "function:77d4749743f50cb86fdb8446eb9c61b1",
+        "qualifiedName": "RecoverPassword::recoverPassword",
+        "language": "tsx"
+      },
+      "roots": [
+        "function:77d4749743f50cb86fdb8446eb9c61b1"
+      ],
+      "nodeCount": 5,
+      "edgeCount": 4,
+      "affected": [
+        {
+          "id": "function:77d4749743f50cb86fdb8446eb9c61b1",
+          "name": "recoverPassword",
+          "kind": "function",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 60
+        },
+        {
+          "id": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "name": "RecoverPassword",
+          "kind": "function",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 51
+        },
+        {
+          "id": "route:frontend/src/routes/recover-password.tsx:33:/recover-password:tanstack",
+          "name": "/recover-password",
+          "kind": "route",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 33
+        },
+        {
+          "id": "constant:7bc6758c3cb0900c1e5f4cd58280c202",
+          "name": "Route",
+          "kind": "constant",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 33
+        },
+        {
+          "id": "file:frontend/src/routes/recover-password.tsx",
+          "name": "recover-password.tsx",
+          "kind": "file",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 1
+        }
+      ],
+      "edges": [
+        {
+          "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "target": "function:77d4749743f50cb86fdb8446eb9c61b1",
+          "kind": "references",
+          "metadata": {
+            "confidence": 0.95,
+            "resolvedBy": "function-ref",
+            "refName": "recoverPassword",
+            "refKind": "function_ref",
+            "fnRef": true
+          },
+          "line": 67,
+          "column": 16,
+          "provenance": null
+        },
+        {
+          "source": "route:frontend/src/routes/recover-password.tsx:33:/recover-password:tanstack",
+          "target": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "exact-match",
+            "refName": "RecoverPassword"
+          },
+          "line": 33,
+          "column": 0,
+          "provenance": null
+        },
+        {
+          "source": "constant:7bc6758c3cb0900c1e5f4cd58280c202",
+          "target": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "kind": "references",
+          "metadata": {
+            "confidence": 0.95,
+            "resolvedBy": "function-ref",
+            "refName": "RecoverPassword",
+            "refKind": "function_ref",
+            "fnRef": true
+          },
+          "line": 34,
+          "column": 13,
+          "provenance": null
+        },
+        {
+          "source": "file:frontend/src/routes/recover-password.tsx",
+          "target": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "kind": "references",
+          "metadata": {
+            "confidence": 0.95,
+            "resolvedBy": "function-ref",
+            "refName": "RecoverPassword",
+            "refKind": "function_ref",
+            "fnRef": true
+          },
+          "line": 34,
+          "column": 13,
+          "provenance": null
+        }
+      ]
+    },
+    {
+      "definition": {
+        "name": "recoverPassword",
+        "kind": "method",
+        "filePath": "frontend/src/client/sdk.gen.ts",
+        "startLine": 59,
+        "id": "method:1b4cb1b45decd9ac865ae32bac6fb410",
+        "qualifiedName": "LoginService::recoverPassword",
+        "language": "typescript"
+      },
+      "roots": [
+        "method:1b4cb1b45decd9ac865ae32bac6fb410"
+      ],
+      "nodeCount": 3,
+      "edgeCount": 2,
+      "affected": [
+        {
+          "id": "method:1b4cb1b45decd9ac865ae32bac6fb410",
+          "name": "recoverPassword",
+          "kind": "method",
+          "filePath": "frontend/src/client/sdk.gen.ts",
+          "startLine": 59
+        },
+        {
+          "id": "function:77d4749743f50cb86fdb8446eb9c61b1",
+          "name": "recoverPassword",
+          "kind": "function",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 60
+        },
+        {
+          "id": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "name": "RecoverPassword",
+          "kind": "function",
+          "filePath": "frontend/src/routes/recover-password.tsx",
+          "startLine": 51
+        }
+      ],
+      "edges": [
+        {
+          "source": "function:77d4749743f50cb86fdb8446eb9c61b1",
+          "target": "method:1b4cb1b45decd9ac865ae32bac6fb410",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "LoginService.recoverPassword"
+          },
+          "line": 61,
+          "column": 10,
+          "provenance": null
+        },
+        {
+          "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+          "target": "function:77d4749743f50cb86fdb8446eb9c61b1",
+          "kind": "references",
+          "metadata": {
+            "confidence": 0.95,
+            "resolvedBy": "function-ref",
+            "refName": "recoverPassword",
+            "refKind": "function_ref",
+            "fnRef": true
+          },
+          "line": 67,
+          "column": 16,
+          "provenance": null
+        }
+      ]
+    }
+  ],
+  "nodeCount": 6,
+  "edgeCount": 5,
+  "affected": [
+    {
+      "name": "recoverPassword",
+      "kind": "function",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "startLine": 60
+    },
+    {
+      "name": "RecoverPassword",
+      "kind": "function",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "startLine": 51
+    },
+    {
+      "name": "/recover-password",
+      "kind": "route",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "startLine": 33
+    },
+    {
+      "name": "Route",
+      "kind": "constant",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "startLine": 33
+    },
+    {
+      "name": "recover-password.tsx",
+      "kind": "file",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "startLine": 1
+    },
+    {
+      "name": "recoverPassword",
+      "kind": "method",
+      "filePath": "frontend/src/client/sdk.gen.ts",
+      "startLine": 59
+    }
+  ]
+}

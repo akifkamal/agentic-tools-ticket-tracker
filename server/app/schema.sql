@@ -73,3 +73,32 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_ticket ON usage (ticket_id);
 CREATE INDEX IF NOT EXISTS usage_project_time ON usage (project_id, recorded_at);
 CREATE INDEX IF NOT EXISTS usage_time ON usage (recorded_at);
+
+-- Issue scoring (docs/prd/issue-estimates.md). token_enc is the project's GitHub token, encrypted with SECRET_KEY;
+-- token_hint is its prefix and last 4 characters. scan_status: the last scoring pass (time, counts, error, skip reason).
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS estimates_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS token_enc bytea;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS token_hint text;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS token_set_at timestamptz;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS scan_status jsonb;
+-- What the saved token couldn't read when it was checked (contents, issues, pulls).
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS token_missing text[];
+-- Hash of the issue's title, body and labels as the scorer last saw them.
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS issue_hash text;
+
+-- One row per scoring of an issue; a failed scoring keeps its error and no answers.
+CREATE TABLE IF NOT EXISTS ticket_scores (
+    score_id        serial PRIMARY KEY,
+    ticket_id       integer NOT NULL REFERENCES tickets,
+    scored_at       timestamptz NOT NULL DEFAULT now(),
+    scorer_version  text NOT NULL,
+    decider_model   text,
+    retriever       text,
+    repo_commit     text,
+    issue_hash      text,
+    context         jsonb,           -- files (with blob shas) and symbols given to the decider
+    answers         jsonb,           -- {question: {option: probability}}
+    features        jsonb,
+    error           text
+);
+CREATE INDEX IF NOT EXISTS ticket_scores_ticket_time ON ticket_scores (ticket_id, scored_at);

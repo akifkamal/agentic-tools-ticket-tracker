@@ -22,6 +22,9 @@
   </label>
   <button type="submit">run ↵</button>
 </form>
+{% if settings_projects %}
+<div class="muted" style="margin:-8px 0 20px">settings: {% for p in settings_projects %}<a href="/projects/{{ p.project_id }}/settings">{{ p.repo }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</div>
+{% endif %}
 
 <div class="tiles">
   <div class="panel tile"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>
@@ -50,7 +53,7 @@
     <tr class="group">
       <td colspan="9">
         {% if items[0].project_url %}<a href="{{ items[0].project_url }}">{{ group.grouper }}</a>{% else %}{{ group.grouper }}{% endif %}
-        <span class="muted">· {{ items[0].provider }} · {{ items | length }} ticket{{ "s" if items | length != 1 }}</span>
+        <span class="muted">· {{ items[0].provider }} · {{ items | length }} ticket{{ "s" if items | length != 1 }} · <a href="/projects/{{ items[0].project_id }}/settings">settings</a></span>
       </td>
       <td class="num">{{ items | sum(attribute="tokens") | tokens }}</td>
       <td class="num">{{ items | sum(attribute="cost") | usd }}</td>

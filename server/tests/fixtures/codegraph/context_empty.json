@@ -1,0 +1,16 @@
+{
+  "query": "zzqx flurbo wibble",
+  "summary": "Found 0 relevant code symbols across 0 files. Key entry points: . 0 relationships identified.",
+  "entryPoints": [],
+  "nodes": [],
+  "edges": [],
+  "codeBlocks": [],
+  "relatedFiles": [],
+  "stats": {
+    "nodeCount": 0,
+    "edgeCount": 0,
+    "fileCount": 0,
+    "codeBlockCount": 0,
+    "totalCodeSize": 0
+  }
+}

@@ -1,0 +1,310 @@
+{
+  "query": "Add password reset rate limiting to the login and recover-password endpoints",
+  "summary": "Found 11 relevant code symbols across 6 files. Key entry points: ResetPasswordProps, RecoverPassword, recoverPassword. 12 relationships identified.",
+  "entryPoints": [
+    {
+      "id": "type_alias:d267bbba5bc87b7cf75873a583426f88",
+      "kind": "type_alias",
+      "name": "ResetPasswordProps",
+      "qualifiedName": "ResetPasswordProps",
+      "filePath": "packages/react-email/emails/reset_password.tsx",
+      "language": "tsx",
+      "startLine": 7,
+      "endLine": 12,
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "kind": "function",
+      "name": "RecoverPassword",
+      "qualifiedName": "RecoverPassword",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "language": "tsx",
+      "startLine": 51,
+      "endLine": 130,
+      "signature": "()",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "kind": "function",
+      "name": "recoverPassword",
+      "qualifiedName": "RecoverPassword::recoverPassword",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "language": "tsx",
+      "startLine": 60,
+      "endLine": 64,
+      "signature": "(data: FormData)",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": true,
+      "isStatic": false
+    }
+  ],
+  "nodes": [
+    {
+      "id": "type_alias:d267bbba5bc87b7cf75873a583426f88",
+      "kind": "type_alias",
+      "name": "ResetPasswordProps",
+      "qualifiedName": "ResetPasswordProps",
+      "filePath": "packages/react-email/emails/reset_password.tsx",
+      "language": "tsx",
+      "startLine": 7,
+      "endLine": 12,
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "kind": "function",
+      "name": "RecoverPassword",
+      "qualifiedName": "RecoverPassword",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "language": "tsx",
+      "startLine": 51,
+      "endLine": 130,
+      "signature": "()",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "kind": "function",
+      "name": "recoverPassword",
+      "qualifiedName": "RecoverPassword::recoverPassword",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "language": "tsx",
+      "startLine": 60,
+      "endLine": 64,
+      "signature": "(data: FormData)",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": true,
+      "isStatic": false
+    },
+    {
+      "id": "function:2afe7f8c96125ffd32794a3b1c0f7f2c",
+      "kind": "function",
+      "name": "ResetPassword",
+      "qualifiedName": "ResetPassword",
+      "filePath": "packages/react-email/emails/reset_password.tsx",
+      "language": "tsx",
+      "startLine": 14,
+      "endLine": 47,
+      "signature": "({\r\n  project_name = \"{{ project_name }}\",\r\n  username = \"{{ username }}\",\r\n  link = \"{{ link }}\",\r\n  valid_hours = \"{{ valid_hours }}\",\r\n}: ResetPasswordProps)",
+      "visibility": null,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:825c9d6ed25771f75a5fc5ecd2b29865",
+      "kind": "function",
+      "name": "onSubmit",
+      "qualifiedName": "RecoverPassword::onSubmit",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "language": "tsx",
+      "startLine": 75,
+      "endLine": 78,
+      "signature": "(data: FormData)",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": true,
+      "isStatic": false
+    },
+    {
+      "id": "function:113385e4c71dca750603b8b83ab5809c",
+      "kind": "function",
+      "name": "FormItem",
+      "qualifiedName": "FormItem",
+      "filePath": "frontend/src/components/ui/form.tsx",
+      "language": "tsx",
+      "startLine": 74,
+      "endLine": 86,
+      "signature": "({ className, ...props }: React.ComponentProps<\"div\">)",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:20687cdf7652aed74fd6b38e664e047b",
+      "kind": "function",
+      "name": "AuthLayout",
+      "qualifiedName": "AuthLayout",
+      "filePath": "frontend/src/components/Common/AuthLayout.tsx",
+      "language": "tsx",
+      "startLine": 9,
+      "endLine": 26,
+      "signature": "({ children }: AuthLayoutProps)",
+      "visibility": null,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:3d30b54a37a1e683638fe9e66c8c2c48",
+      "kind": "function",
+      "name": "Input",
+      "qualifiedName": "Input",
+      "filePath": "frontend/src/components/ui/input.tsx",
+      "language": "tsx",
+      "startLine": 5,
+      "endLine": 19,
+      "signature": "({ className, type, ...props }: React.ComponentProps<\"input\">)",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "function:3e0a4404eaef9940e0dd0aa6d213d849",
+      "kind": "function",
+      "name": "FormControl",
+      "qualifiedName": "FormControl",
+      "filePath": "frontend/src/components/ui/form.tsx",
+      "language": "tsx",
+      "startLine": 105,
+      "endLine": 121,
+      "signature": "({ ...props }: React.ComponentProps<typeof Slot>)",
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    },
+    {
+      "id": "method:1b4cb1b45decd9ac865ae32bac6fb410",
+      "kind": "method",
+      "name": "recoverPassword",
+      "qualifiedName": "LoginService::recoverPassword",
+      "filePath": "frontend/src/client/sdk.gen.ts",
+      "language": "typescript",
+      "startLine": 59,
+      "endLine": 65,
+      "signature": "(options: Options<loginRecoverPasswordData, ThrowOnError>)",
+      "docstring": "Recover Password\rPassword Recovery",
+      "visibility": "public",
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": true
+    },
+    {
+      "id": "type_alias:9d9eab5e27f273a094b5b84756c22877",
+      "kind": "type_alias",
+      "name": "FormData",
+      "qualifiedName": "FormData",
+      "filePath": "frontend/src/routes/recover-password.tsx",
+      "language": "tsx",
+      "startLine": 31,
+      "endLine": 31,
+      "visibility": null,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false
+    }
+  ],
+  "edges": [
+    {
+      "source": "function:2afe7f8c96125ffd32794a3b1c0f7f2c",
+      "target": "type_alias:d267bbba5bc87b7cf75873a583426f88",
+      "kind": "references",
+      "line": 19,
+      "column": 3
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "kind": "contains"
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:825c9d6ed25771f75a5fc5ecd2b29865",
+      "kind": "contains"
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:113385e4c71dca750603b8b83ab5809c",
+      "kind": "calls",
+      "line": 51
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:20687cdf7652aed74fd6b38e664e047b",
+      "kind": "calls",
+      "line": 51
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:3d30b54a37a1e683638fe9e66c8c2c48",
+      "kind": "calls",
+      "line": 51
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:3e0a4404eaef9940e0dd0aa6d213d849",
+      "kind": "calls",
+      "line": 51
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "kind": "references",
+      "line": 67,
+      "column": 16
+    },
+    {
+      "source": "function:6b275f9930f8b4fbf45fd599e915f69e",
+      "target": "function:825c9d6ed25771f75a5fc5ecd2b29865",
+      "kind": "references",
+      "line": 84,
+      "column": 38
+    },
+    {
+      "source": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "target": "method:1b4cb1b45decd9ac865ae32bac6fb410",
+      "kind": "calls",
+      "line": 61,
+      "column": 10
+    },
+    {
+      "source": "function:77d4749743f50cb86fdb8446eb9c61b1",
+      "target": "type_alias:9d9eab5e27f273a094b5b84756c22877",
+      "kind": "references",
+      "line": 60,
+      "column": 39
+    },
+    {
+      "source": "function:825c9d6ed25771f75a5fc5ecd2b29865",
+      "target": "type_alias:9d9eab5e27f273a094b5b84756c22877",
+      "kind": "references",
+      "line": 75,
+      "column": 32
+    }
+  ],
+  "codeBlocks": [],
+  "relatedFiles": [
+    "frontend/src/client/sdk.gen.ts",
+    "frontend/src/components/Common/AuthLayout.tsx",
+    "frontend/src/components/ui/form.tsx",
+    "frontend/src/components/ui/input.tsx",
+    "frontend/src/routes/recover-password.tsx",
+    "packages/react-email/emails/reset_password.tsx"
+  ],
+  "stats": {
+    "nodeCount": 11,
+    "edgeCount": 12,
+    "fileCount": 6,
+    "codeBlockCount": 0,
+    "totalCodeSize": 0
+  }
+}

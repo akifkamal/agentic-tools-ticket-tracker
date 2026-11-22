@@ -46,6 +46,54 @@ a day.
 **Repo names are lowercased.** GitHub names are case-insensitive, so `Acme/Widgets` and `acme/widgets`
 are one project, shown in lowercase.
 
+## Issue estimates (server)
+
+**The project token never reaches the clone's config or a command line.** Git gets it as an
+`http.extraHeader` through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` environment variables,
+so it isn't in `ps` output or `.git/config`, and git's output is scrubbed of it before it's logged or saved
+as a score error. Don't "simplify" this to a token in the clone URL.
+
+**Issue comments are never shown to the decider.** Only the title, labels and body are scored. Comments
+written once work has started tend to describe the solution, which would make the estimate look better than
+it was.
+
+**The baseline is the last score before the first usage row.** That's the prediction to compare actuals
+with. An issue re-scored several times before work started keeps only the latest of those as its baseline;
+a ticket nobody has worked on yet uses its latest score. Failed scoring attempts never count.
+
+**A ticket with any usage is never re-scored.** Not even if its text, the code or the question set changes.
+That's what keeps its baseline fixed. Re-scoring only applies to issues nobody has worked on.
+
+**CodeGraph telemetry must stay off.** CodeGraph sends usage events by default, and the API container has
+network access for GitHub. The Dockerfile sets `CODEGRAPH_TELEMETRY=0` (and `CODEGRAPH_NO_DAEMON=1`); keep
+both if you run the server another way.
+
+**The decider refuses prompts over 4,096 tokens instead of truncating them.** It has no token-count endpoint,
+so the context builder estimates tokens from characters, which under-counts code-heavy issues. On a "context
+window" 422 the scorer retries once with the state shrunk to 60 %. A second refusal is saved as that issue's
+score error.
+
+**A decider that isn't ready delays scoring by minutes, not a day.** Each pass starts with the decider's
+`/health`, even when `DECIDER_MODEL` is set. While it fails (first download, ~6.5 minute CPU warm-up), nothing is
+cloned, each project's status gets a "decider not ready, retrying" note, and the next pass runs after
+`SCORE_RETRY_SECONDS` (default 300) instead of `SCORE_INTERVAL_SECONDS`. A decider that drops mid-pass (connect
+error, timeout, 503 after retries) ends the pass the same way, without error rows for the issues left; a bad
+answer or a too-long prompt is still saved as that issue's error.
+
+**The API image runs as a non-root user (`app`, uid 10001).** A fresh `repos` volume inherits `/data/repos`'s
+ownership from the image, but one created by an older, root-run image stays root-owned and every clone fails with
+a permission error. Clones are disposable: `docker compose -f server/docker-compose.yml down`, then `docker volume
+rm <project>_repos`, or `chown -R 10001:10001 /data/repos` in a root shell of the container.
+
+**git and CodeGraph never see the server's environment.** They get an allowlist (`PATH`, `HOME`, locale and temp
+variables, plus `SYSTEMROOT`/`COMSPEC`/`USERPROFILE` on Windows) and their own `GIT_*` / `CODEGRAPH_*` variables, so
+`SECRET_KEY`, `DATABASE_URL`, `API_KEYS` and `GITHUB_TOKEN` can't leak into a hook or a crash dump. A proxy for
+git therefore goes in its config (`http.proxy` in `/etc/gitconfig` or `~/.gitconfig`), not `HTTPS_PROXY`.
+
+**Settings writes get 403 behind a proxy that isn't trusted.** The settings page compares the browser's
+`Origin` with the request URL. Unless uvicorn trusts the proxy's `X-Forwarded-Proto` (`FORWARDED_ALLOW_IPS`),
+the URL is `http://` and every write is refused as cross-origin.
+
 ## Syncing (client)
 
 **Nothing appears in the agent when a sync fails.** Background syncs never interrupt the agent. Failures

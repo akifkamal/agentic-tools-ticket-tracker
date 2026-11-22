@@ -24,6 +24,34 @@ class TicketInfo:
     rate_limited: bool = False  # stop the current validation pass and retry later
 
 
+@dataclass
+class Issue:
+    number: int
+    title: str
+    body: str
+    labels: list[str]
+    state: str
+    html_url: str | None = None
+
+
+@dataclass
+class TokenAccess:
+    """What a token can read in one repo. Messages never include the token."""
+    readable: bool
+    contents: bool = False
+    issues: bool = False
+    pulls: bool = False
+    error: str | None = None
+
+
+class ProviderError(Exception):
+    """A provider call that couldn't complete. The message never includes a token."""
+
+    def __init__(self, message: str, rate_limited: bool = False):
+        super().__init__(message)
+        self.rate_limited = rate_limited
+
+
 class Provider:
     """One issue tracker. Adding Azure DevOps, Jira, ... means subclassing this and registering it."""
     name = "unknown"
@@ -36,8 +64,14 @@ class Provider:
         """Canonical key, so the same ticket typed two ways ('12', '#12') is stored once."""
         return ticket.strip()
 
-    async def lookup(self, repo: str, ticket: str, http: httpx.AsyncClient) -> TicketInfo:
+    async def lookup(self, repo: str, ticket: str, http: httpx.AsyncClient, token: str | None = None) -> TicketInfo:
+        """`token` overrides the provider's own token for this call (a project's token)."""
         return TicketInfo("unsupported", error=f"no issue tracker is configured for {self.name} projects")
+
+    async def list_open_issues(self, repo: str, http: httpx.AsyncClient, token: str | None = None) -> list[Issue]:
+        """Every open issue (not pull request) in the repo. Raises ProviderError when the list can't be read
+           completely."""
+        raise ProviderError(f"listing issues is not supported for {self.name} projects")
 
 
 class Unknown(Provider):

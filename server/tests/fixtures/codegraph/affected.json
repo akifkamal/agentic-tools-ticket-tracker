@@ -1,0 +1,15 @@
+{
+  "changedFiles": [
+    "backend/app/core/security.py",
+    "backend/app/crud.py"
+  ],
+  "affectedTests": [
+    "backend/tests/api/routes/test_login.py",
+    "backend/tests/api/routes/test_users.py",
+    "backend/tests/conftest.py",
+    "backend/tests/crud/test_user.py",
+    "backend/tests/utils/item.py",
+    "backend/tests/utils/user.py"
+  ],
+  "totalDependentsTraversed": 18
+}

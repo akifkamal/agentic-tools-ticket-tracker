@@ -3,6 +3,15 @@
 # Required: API_KEYS (e.g. "alice:<random>,ci:<random>"). GITHUB_TOKEN is required for private repos: a
 # fine-grained token with "Issues: read-only" on them (without one their tickets stay "unverified", and the
 # API allows only 60 lookups an hour).
+#
+# Issue estimates (optional, docs/prd/issue-estimates.md) need the `decider` service, which is behind the
+# `estimates` profile so a plain `up` never starts it. To turn them on, add to server/.env:
+#   COMPOSE_PROFILES=estimates
+#   DECIDER_URL=http://decider:8080
+#   SECRET_KEY=<long random value>      # encrypts per-project tokens; python -c "import secrets; print(secrets.token_urlsafe(32))"
+# GPU: also pass -f server/docker-compose.gpu.yml (needs the NVIDIA container toolkit).
+# A decider already running on the host instead: leave the profile off, set
+# DECIDER_URL=http://host.docker.internal:<port> and uncomment `extra_hosts` under `api`.
 services:
   db:
     image: postgres:16
@@ -27,6 +36,27 @@ services:
       DASHBOARD_USER: ${DASHBOARD_USER:-}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
       VALIDATE_INTERVAL_SECONDS: ${VALIDATE_INTERVAL_SECONDS:-60}
+      # Issue estimates. Scoring is off while DECIDER_URL is empty; tokens can't be saved while SECRET_KEY is.
+      DECIDER_URL: ${DECIDER_URL:-}
+      DECIDER_MODEL: ${DECIDER_MODEL:-}
+      SECRET_KEY: ${SECRET_KEY:-}
+      SCORE_INTERVAL_SECONDS: ${SCORE_INTERVAL_SECONDS:-86400}
+      SCORE_RETRY_SECONDS: ${SCORE_RETRY_SECONDS:-300}
+      SCORE_MAX_ISSUES: ${SCORE_MAX_ISSUES:-100}
+      SCORE_MAX_REPO_MB: ${SCORE_MAX_REPO_MB:-500}
+      AGENT_TOKEN_BUCKETS: ${AGENT_TOKEN_BUCKETS:-200K,1M,3M,10M}
+      # Addresses whose X-Forwarded-Proto/-For uvicorn trusts. Behind the TLS proxy, the settings page's
+      # same-origin check compares the browser's https:// Origin with the request URL, which is only https when
+      # the proxy's X-Forwarded-Proto is trusted; otherwise every settings write gets a 403. A proxy on the host
+      # reaches the container from the Docker bridge gateway (a 172.16/12 or 192.168/16 address), hence the
+      # default. A proxy elsewhere: set its address. The proxy must also pass the original Host header.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12,192.168.0.0/16}
+    volumes:
+      # Repo clones, retriever caches and CodeGraph indexes. A named volume: a host bind mount (on Windows
+      # especially) makes CodeGraph indexing ~10x slower.
+      - repos:/data/repos
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"   # for DECIDER_URL=http://host.docker.internal:<port>
     ports:
       # Localhost only by default: in production a TLS reverse proxy on this host forwards to it.
       # BIND_ADDRESS=0.0.0.0 exposes it directly (e.g. to test from another machine on a trusted network).
@@ -35,5 +65,42 @@ services:
       db:
         condition: service_healthy
 
+  # Strands Decider, the local decision model that scores issues. Built from the decider repo's own Dockerfile
+  # at a pinned commit, fetched by Docker straight from GitHub (no clone needed). To build from a local clone
+  # instead, set DECIDER_CONTEXT=<path to the clone>. The image is ~11 GB (a CUDA PyTorch base, which also runs
+  # on CPU); DECIDER_IMAGE names it, so a prebuilt image with that tag is used without rebuilding.
+  # The first start downloads ~4.8 GB of weights into the `hf` volume, then warms up (~1 min on GPU, ~6.5 min on
+  # CPU); /health fails until then. Needs ~10 GB RAM on CPU or ~4.2 GB VRAM on GPU. One issue takes ~40 s on
+  # CPU and ~1 s on GPU.
+  # No ports: the decider has no authentication, so it is reachable only by `api` on the compose network.
+  decider:
+    profiles: ["estimates"]
+    image: ${DECIDER_IMAGE:-ticket-tracker-decider:c3c8457}
+    build:
+      context: ${DECIDER_CONTEXT:-https://github.com/strands-labs/strands-decider.git#c3c845782095b31d438963ac2afcdfe41b49f757}
+      dockerfile: deploy/sagemaker/Dockerfile
+      args:
+        DEVICE: ${DECIDER_DEVICE:-cpu}
+    environment:
+      DECIDER_CHECKPOINT: StrandsAgents/strands-decider-2B-qwen3.5-v1-2610
+      DECIDER_DEVICE: ${DECIDER_DEVICE:-cpu}
+      # The image defaults to offline. 0 lets the first start download the weights; once they are in the `hf`
+      # volume, DECIDER_HF_OFFLINE=1 stops it from contacting Hugging Face on every start.
+      HF_HUB_OFFLINE: ${DECIDER_HF_OFFLINE:-0}
+    volumes:
+      - hf:/opt/hf
+    healthcheck:
+      # The image has Python but no curl.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=10)"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      # Covers the first start's download plus the CPU warm-up.
+      start_period: 30m
+      start_interval: 15s
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  repos:
+  hf:
