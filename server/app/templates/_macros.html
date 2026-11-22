@@ -1,0 +1,5 @@
+{# Estimate figures shared by estimates.html and ticket.html. `money` needs the hourly rate in use: costs that
+   depend on it say "set an hourly rate" while it is unset. #}
+{% macro hours(v) %}{% if v is none %}<span class="muted">—</span>{% else %}{{ "%.1f" % v }}{% endif %}{% endmacro %}
+{% macro money(v, hourly) %}{% if hourly is none %}<span class="muted">set an hourly rate</span>{% elif v is none %}<span class="muted">—</span>{% else %}{{ v | usd }}{% endif %}{% endmacro %}
+{% macro tier(name, p) %}{% if name is none %}<span class="muted">—</span>{% else %}{{ name }} ({{ "%.0f" % (p * 100) }}%){% endif %}{% endmacro %}

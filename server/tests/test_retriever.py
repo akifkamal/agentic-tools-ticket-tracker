@@ -124,10 +124,17 @@ class InMemoryIndexTest(unittest.TestCase):
 
 @unittest.skipUnless(GIT, "git is not on PATH")
 class GitIndexTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(repos.remove_tree, cls.template)
+        make_repo(cls.template / "repo")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(repos.remove_tree, self.tmp)
-        self.repo = make_repo(self.tmp / "repo")
+        self.repo = self.tmp / "repo"
+        shutil.copytree(self.template / "repo", self.repo)  # built once: git calls are slow on Windows
 
     def commit(self):
         git(self.repo, "add", "-A")

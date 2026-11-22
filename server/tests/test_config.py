@@ -20,6 +20,11 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(s.score_data_dir, "/data/repos")
         self.assertEqual(s.codegraph_bin, "codegraph")
         self.assertEqual(s.agent_token_buckets, [200_000, 1_000_000, 3_000_000, 10_000_000])
+        self.assertEqual(s.log_level, "INFO")
+
+    def test_log_level_from_env(self):
+        with mock.patch.dict(os.environ, {"LOG_LEVEL": "warning"}, clear=True):
+            self.assertEqual(Settings.from_env().log_level, "WARNING")
 
     def test_scoring_from_env(self):
         env = {"DECIDER_URL": "http://decider:8080", "DECIDER_MODEL": "strands-decider-2B",
@@ -34,6 +39,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(s.score_retry, 30)
         self.assertEqual((s.score_data_dir, s.secret_key, s.codegraph_bin), ("/tmp/repos", "s3cret", "/opt/cg"))
         self.assertEqual(s.agent_token_buckets, [100_000, 1_500_000, 20_000_000])
+
+    def test_default_usd_per_mtok(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(Settings.from_env().default_usd_per_mtok, 3.0)
+        with mock.patch.dict(os.environ, {"DEFAULT_USD_PER_MTOK": "4.25"}, clear=True):
+            self.assertEqual(Settings.from_env().default_usd_per_mtok, 4.25)
+        for bad in ("0", "-1", "abc", "nan", "inf"):
+            with mock.patch.dict(os.environ, {"DEFAULT_USD_PER_MTOK": bad}, clear=True):
+                with self.assertRaises(ValueError, msg=bad):
+                    Settings.from_env()
 
     def test_token_buckets_must_increase(self):
         self.assertEqual(parse_token_buckets("500,2k"), [500, 2000])

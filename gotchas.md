@@ -64,6 +64,12 @@ a ticket nobody has worked on yet uses its latest score. Failed scoring attempts
 **A ticket with any usage is never re-scored.** Not even if its text, the code or the question set changes.
 That's what keeps its baseline fixed. Re-scoring only applies to issues nobody has worked on.
 
+**Late scores are never baselines.** An open ticket that got usage before its first successful score (work in
+progress when estimates were turned on) is scored once, after the untouched issues, with `ticket_scores.late =
+true`. The code may already hold part of the fix, so `baseline_score()` skips late rows (explicitly, not only by
+time) and they must stay out of estimate-vs-actual comparisons and classifier training. A late score is never
+redone; a failed late attempt is retried once per pass like any other error.
+
 **CodeGraph telemetry must stay off.** CodeGraph sends usage events by default, and the API container has
 network access for GitHub. The Dockerfile sets `CODEGRAPH_TELEMETRY=0` (and `CODEGRAPH_NO_DAEMON=1`); keep
 both if you run the server another way.
@@ -93,6 +99,37 @@ git therefore goes in its config (`http.proxy` in `/etc/gitconfig` or `~/.gitcon
 **Settings writes get 403 behind a proxy that isn't trusted.** The settings page compares the browser's
 `Origin` with the request URL. Unless uvicorn trusts the proxy's `X-Forwarded-Proto` (`FORWARDED_ALLOW_IPS`),
 the URL is `http://` and every write is refused as cross-origin.
+
+**Hours and costs rest on two assumptions.** Expected hours use a fixed midpoint per bucket (`<1h` 0.5, `1-4h`
+2.5, `4h-1d` 6, `1-3d` 16, `>3d` 32, with 8-hour days), so a `>3d` answer counts as 32 hours however long the
+work really is. Agent cost uses one blended rate per project (cost ÷ tokens across all models and token kinds),
+not the model that will actually run, so a change of model or of cache hit rate moves real cost without moving
+the estimate. Every figure is labelled with where its tokens and rate came from; read them as rough.
+
+**Observed rates need 1M priced tokens.** A project's observed rate is used only once its last 90 days hold at
+least 1M tokens with a known cost; below that it falls through to the all-projects rate (same rule), then
+`DEFAULT_USD_PER_MTOK`. Unpriced calls (`cost_usd` NULL) are left out of both sides, not counted as free. The
+model list's prefill uses the same threshold per model, so a rarely used model fills in nothing.
+
+**Finished means closed, quiet for 7 days, baselined and at least 10K tokens.** A ticket counts for history,
+accuracy and PR signals only when its issue is closed, it has had no usage for 7 days, it has a non-late baseline
+score, and its usage (including subagents) adds up to 10K tokens. Reopening the issue takes it out again; so does
+new usage, until another 7 days pass. Ticket state comes from the validator, so a closed issue only counts after
+its next re-check (daily for valid tickets).
+
+**Late scores never count in history or accuracy.** A ticket whose only scores are late has no baseline, so it
+is never finished: it adds nothing to the token history and isn't in the accuracy figures. It still shows its
+late estimate (marked `late`) while open.
+
+**A finished ticket is left out of its own history.** Its "estimate vs actual" panel and the accuracy figures
+recompute the baseline with that ticket's tokens removed from the history, so the comparison isn't flattered by
+the answer. The current estimate on the same page uses the full history and can differ.
+
+**PRs that never reference their issue aren't found.** PR signals come from the issue's timeline: merged PRs in
+the same repo that cross-reference it ("Fixes #12" in the PR, or a mention). A squash merge that names the issue
+only in the commit message, a PR in another repo, or an unmerged PR is missing, and the ticket shows no PRs.
+Each ticket is fetched again after 7 days. A token without "Pull requests: read-only" is noted on the project's
+settings page and the ticket is skipped until its next refresh.
 
 ## Syncing (client)
 

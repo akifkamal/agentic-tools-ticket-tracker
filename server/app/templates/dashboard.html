@@ -22,9 +22,7 @@
   </label>
   <button type="submit">run ↵</button>
 </form>
-{% if settings_projects %}
-<div class="muted" style="margin:-8px 0 20px">settings: {% for p in settings_projects %}<a href="/projects/{{ p.project_id }}/settings">{{ p.repo }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</div>
-{% endif %}
+<div class="muted" style="margin:-8px 0 20px">settings: <a href="/settings">global</a>{% for p in settings_projects %} · <a href="/projects/{{ p.project_id }}/settings">{{ p.repo }}</a> (<a href="/projects/{{ p.project_id }}/estimates">estimates</a>){% endfor %}</div>
 
 <div class="tiles">
   <div class="panel tile"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>

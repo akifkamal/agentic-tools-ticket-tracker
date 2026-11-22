@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}{{ project.repo }} estimates{% endblock %}
+{% block crumb %}dashboard/{{ project.repo }}/estimates{% endblock %}
+{% from "_macros.html" import hours, money, tier %}
+{% block content %}
+<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}">cd ..</a> · <a href="/projects/{{ project.project_id }}/settings">settings</a></div>
+<h1>{% if project.web_url %}<a href="{{ project.web_url }}">{{ project.repo }}</a>{% else %}{{ project.repo }}{% endif %} · estimates</h1>
+<div class="comment">open issues; expected figures are probability-weighted and labelled with their source</div>
+
+<div class="tiles" style="margin-top:20px">
+  <div class="panel tile"><div class="label">Token rate</div><div class="value">{{ rate | usd }}</div>
+    <div class="muted">per 1M tokens · {{ rate_source }}</div></div>
+  <div class="panel tile"><div class="label">Hourly rate</div>
+    {% if hourly is none %}<div class="value"><a href="/projects/{{ project.project_id }}/settings">set an hourly rate</a></div>
+    {% else %}<div class="value">{{ hourly | usd }}</div><div class="muted">{{ hourly_source }}</div>{% endif %}</div>
+  <div class="panel tile"><div class="label">Bucket accuracy</div>
+    <div class="value">{% if accuracy.share is none %}—{% else %}{{ "%.0f" % (accuracy.share * 100) }}%{% endif %}</div>
+    <div class="muted">{{ accuracy.matched }} of {{ accuracy.finished }} finished tickets in the predicted token bucket</div></div>
+  <div class="panel tile"><div class="label">Actual ÷ expected</div>
+    <div class="value">{% if accuracy.median_ratio is none %}—{% else %}{{ "%.2f" % accuracy.median_ratio }}×{% endif %}</div>
+    <div class="muted">median tokens over finished tickets</div></div>
+</div>
+<p class="comment">{{ effort.with_effort }} of {{ effort.finished }} finished tickets have hand-entered hours (review or by hand)</p>
+
+<h2>open issues</h2>
+<div class="muted" style="margin-bottom:8px">sort:
+  {% for key, label in (("saving", "net saving"), ("cost", "agent cost"), ("tier", "tier")) %}{% if not loop.first %} · {% endif %}{% if sort == key %}<b>{{ label }}</b>{% else %}<a href="?sort={{ key }}">{{ label }}</a>{% endif %}{% endfor %}
+</div>
+{% if rows or unscored %}
+<div class="panel table-wrap">
+<table>
+  <thead><tr>
+    <th>Ticket</th><th>Title</th><th>Human tier</th><th>Agent tier</th><th class="num">Implement h</th>
+    <th class="num">Review h</th><th class="num">Human cost</th><th class="num">Review cost</th>
+    <th class="num">Expected tokens</th><th class="num">Agent cost</th><th class="num">Net saving</th>
+    <th>Token source</th><th></th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr data-ticket="{{ r.ticket_id }}">
+      <td><a href="/tickets/{{ r.ticket_id }}">{{ r.ticket }}</a></td>
+      <td class="title">{% if r.url %}<a href="{{ r.url }}">{{ r.title or "—" }}</a>{% else %}{{ r.title or "—" }}{% endif %}</td>
+      <td>{{ tier(r.human_tier, r.human_tier_p) }}</td>
+      <td>{{ tier(r.agent_tier, r.agent_tier_p) }}</td>
+      <td class="num">{{ hours(r.implement_hours) }}</td>
+      <td class="num">{{ hours(r.review_hours) }}</td>
+      <td class="num">{{ money(r.human_cost, hourly) }}</td>
+      <td class="num">{{ money(r.review_cost, hourly) }}</td>
+      <td class="num">{% if r.tokens is none %}<span class="muted">—</span>{% else %}{{ r.tokens | tokens }} <span class="muted">({{ r.tokens_low | tokens }}–{{ r.tokens_high | tokens }})</span>{% endif %}</td>
+      <td class="num">{% if r.agent_cost is none %}<span class="muted">—</span>{% else %}{{ r.agent_cost | usd }}{% endif %}</td>
+      <td class="num">{{ money(r.net_saving, hourly) }}</td>
+      <td class="muted">{{ r.tokens_source }}</td>
+      <td>{% if r.late %}<span class="badge pending" title="scored after work on the ticket started">late</span>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  {% for r in unscored %}
+    <tr data-ticket="{{ r.ticket_id }}">
+      <td><a href="/tickets/{{ r.ticket_id }}">{{ r.ticket }}</a></td>
+      <td class="title">{% if r.url %}<a href="{{ r.url }}">{{ r.title or "—" }}</a>{% else %}{{ r.title or "—" }}{% endif %}</td>
+      <td colspan="11" class="title">{% if r.error %}<span style="color:var(--bad)">last error: {{ r.error }}</span>{% else %}<span class="muted">not yet scored</span>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="comment">no open issues</p>
+{% endif %}
+{% endblock %}

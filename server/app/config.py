@@ -36,6 +36,17 @@ def parse_token_buckets(raw: str) -> list[int]:
     return bounds
 
 
+def parse_positive(name: str, raw: str) -> float:
+    """A finite number greater than zero, or ValueError naming the variable."""
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < float("inf"):
+        raise ValueError(f"{name} must be a number greater than 0, got {raw!r}")
+    return value
+
+
 DEFAULT_TOKEN_BUCKETS = "200K,1M,3M,10M"
 
 
@@ -62,6 +73,9 @@ class Settings:
     secret_key: str | None = None
     codegraph_bin: str = "codegraph"
     agent_token_buckets: list[int] = field(default_factory=lambda: parse_token_buckets(DEFAULT_TOKEN_BUCKETS))
+    log_level: str = "INFO"                 # of the app's own `ticket_tracker.*` loggers
+    # Blended USD per 1M tokens, the last fallback when no rate is set or observed.
+    default_usd_per_mtok: float = 3.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -84,4 +98,6 @@ class Settings:
             secret_key=env.get("SECRET_KEY") or None,
             codegraph_bin=env.get("CODEGRAPH_BIN") or cls.codegraph_bin,
             agent_token_buckets=parse_token_buckets(env.get("AGENT_TOKEN_BUCKETS") or DEFAULT_TOKEN_BUCKETS),
+            log_level=(env.get("LOG_LEVEL") or cls.log_level).strip().upper(),
+            default_usd_per_mtok=parse_positive("DEFAULT_USD_PER_MTOK", env.get("DEFAULT_USD_PER_MTOK") or "3.0"),
         )

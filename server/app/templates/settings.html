@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}settings{% endblock %}
+{% block crumb %}dashboard/settings{% endblock %}
+{% block content %}
+<div class="muted" style="margin-bottom:10px"><a href="/">cd ..</a></div>
+<h1>settings</h1>
+<div class="comment">{% if can_edit %}changes need the dashboard login{% else %}read-only: set DASHBOARD_PASSWORD on the server to change settings{% endif %}</div>
+
+{% if message %}<p class="panel" style="color:var(--ok);margin-top:16px">{{ message }}</p>{% endif %}
+{% if error %}<p class="panel" style="color:var(--bad);margin-top:16px">{{ error }}</p>{% endif %}
+
+<h2>budgeting</h2>
+<p class="comment">used for issue estimates; a project's own settings override these</p>
+{% include "_budget.html" %}
+{% endblock %}

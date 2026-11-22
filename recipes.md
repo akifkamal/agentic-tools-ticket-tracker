@@ -20,6 +20,7 @@ Client snippets are Python, because `sqlite3` (the command-line tool) often isn'
 - [Rotate or revoke an API key](#rotate-or-revoke-an-api-key)
 - [Add a developer](#add-a-developer)
 - [Query costs directly](#query-costs-directly)
+- [Check estimates for a repo](#check-estimates-for-a-repo)
 - [Price a model the plugin doesn't know](#price-a-model-the-plugin-doesnt-know)
 - [Back up and restore the server](#back-up-and-restore-the-server)
 - [Run the server tests against a throwaway Postgres](#run-the-server-tests-against-a-throwaway-postgres)
@@ -154,6 +155,19 @@ psql-tt -c "SELECT c.user_name, c.host, ROUND(SUM(u.cost_usd)::numeric, 2) AS co
 ```
 
 The same totals are available over HTTP: `GET /api/v1/summary?start=2026-11-01&end=2026-11-30&project=<id>`.
+
+## Check estimates for a repo
+
+The Estimates view is linked next to each project under the dashboard's filters. For scripts, the API returns
+the same figures (dashboard login):
+
+```
+curl -u "$DASHBOARD_USER:$DASHBOARD_PASSWORD" "https://tracker.example.com/api/v1/estimates?repo=acme/widgets"   | python -c "import json,sys; d=json.load(sys.stdin); [print(i['ticket'], i['net_saving_usd'], i['tokens'] and i['tokens']['source'], i['title']) for i in d['issues']]"
+curl -u "$DASHBOARD_USER:$DASHBOARD_PASSWORD" "https://tracker.example.com/api/v1/estimates?repo=acme/widgets&ticket=42"
+```
+
+`net_saving_usd` is `null` until an hourly rate is set (`/settings`, or the project's settings page). An issue
+under `unscored` hasn't had a successful score yet; its `reason` is the last scoring error, if any.
 
 ## Price a model the plugin doesn't know
 

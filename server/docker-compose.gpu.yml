@@ -4,7 +4,11 @@
 services:
   decider:
     image: ${DECIDER_IMAGE:-ticket-tracker-decider:c3c8457-cuda}
+    # Context and dockerfile repeat the base file's: run without it, compose would default them to "." and
+    # "Dockerfile" and build the API image under this tag.
     build:
+      context: ${DECIDER_CONTEXT:-https://github.com/strands-labs/strands-decider.git#c3c845782095b31d438963ac2afcdfe41b49f757}
+      dockerfile: deploy/sagemaker/Dockerfile
       args:
         DEVICE: cuda
     environment:

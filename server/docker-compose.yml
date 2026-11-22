@@ -45,6 +45,8 @@ services:
       SCORE_MAX_ISSUES: ${SCORE_MAX_ISSUES:-100}
       SCORE_MAX_REPO_MB: ${SCORE_MAX_REPO_MB:-500}
       AGENT_TOKEN_BUCKETS: ${AGENT_TOKEN_BUCKETS:-200K,1M,3M,10M}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEFAULT_USD_PER_MTOK: ${DEFAULT_USD_PER_MTOK:-3.0}
       # Addresses whose X-Forwarded-Proto/-For uvicorn trusts. Behind the TLS proxy, the settings page's
       # same-origin check compares the browser's https:// Origin with the request URL, which is only https when
       # the proxy's X-Forwarded-Proto is trusted; otherwise every settings write gets a 403. A proxy on the host
@@ -99,6 +101,10 @@ services:
       start_period: 30m
       start_interval: 15s
     restart: unless-stopped
+    ports:
+      # Localhost only by default: in production a TLS reverse proxy on this host forwards to it.
+      # BIND_ADDRESS=0.0.0.0 exposes it directly (e.g. to test from another machine on a trusted network).
+      - "${BIND_ADDRESS:-127.0.0.1}:8000:8000"
 
 volumes:
   pgdata:

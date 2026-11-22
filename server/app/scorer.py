@@ -2,8 +2,12 @@
 
 A pass has two phases. Per opted-in GitHub project: mirror the repo, sync its CodeGraph index, build the retriever
 index, list the open issues, upsert a ticket row per issue and work out which issues are due. Then the due issues
-of every project are ordered (never scored first, then the oldest score) and the first `score_max_issues` are
-scored: context → one decider request → a `ticket_scores` row. A failed issue gets a score row with `error`; a
+of every project are ordered (never scored and without usage first, then late scores, then the oldest score) and the
+first `score_max_issues` are scored: context → one decider request → a `ticket_scores` row.
+
+A ticket with usage is never re-scored: its baseline is fixed. An open one that got usage before any successful score
+(work in progress when estimates were turned on) gets one late score instead, flagged `late`, which is never a
+baseline. A failed issue gets a score row with `error`; a
 failed project gets its error in `projects.scan_status`; neither stops the pass. `scan_status` is saved after each
 project's prepare step and again at the end.
 
@@ -48,6 +52,7 @@ CODEGRAPH_TIMEOUT = 60          # per `impact` call while building a context
 DECIDER_TIMEOUT = 600           # CPU decisions take tens of seconds, more under load
 ERROR_CHARS = 1000
 NOT_READY = "decider not ready, retrying"
+LATE = "late"
 
 ENABLED = """
 SELECT project_id, provider, repo, web_url, token_enc FROM projects
@@ -91,9 +96,9 @@ WHERE t.ticket_id = %s AND p.estimates_enabled FOR SHARE OF p
 
 INSERT_SCORE = """
 INSERT INTO ticket_scores (ticket_id, scorer_version, decider_model, retriever, repo_commit, issue_hash, context,
-                           answers, features, error)
+                           answers, features, error, late)
 VALUES (%(ticket)s, %(version)s, %(model)s, %(retriever)s, %(commit)s, %(hash)s, %(context)s, %(answers)s,
-        %(features)s, %(error)s)
+        %(features)s, %(error)s, %(late)s)
 """
 
 
@@ -203,10 +208,11 @@ def _sweep(pool: ConnectionPool, data_dir: str) -> None:
             log.exception("could not delete the clone of project %s", project_id)
 
 
-def _reason(row: dict, current_hash: str, version: str, shas: dict[str, str], now: datetime) -> str | None:
+def _reason(row: dict, issue: Issue, current_hash: str, version: str, shas: dict[str, str],
+            now: datetime) -> str | None:
     """Why a listed ticket is due for scoring, or None."""
-    if row["used"]:
-        return None
+    if row["used"]:  # the baseline is fixed; only an open ticket without any successful score gets one, late
+        return LATE if row["scored_at"] is None and issue.state == "open" else None
     if row["scored_at"] is None:
         return "never scored"
     if row["issue_hash"] != current_hash:
@@ -258,10 +264,12 @@ async def _prepare(pool: ConnectionPool, provider: GitHub, project: _Project, se
     due = []
     for r in rows:
         issue, h = by_id[r["ticket_id"]]
-        reason = _reason(r, h, version, shas, now)
+        reason = _reason(r, issue, h, version, shas, now)
         if reason:
-            # Never scored first (never attempted before failed ones), then the oldest successful score.
-            order = (r["scored_at"] is not None, r["scored_at"] or r["attempted_at"] or oldest, r["ticket_id"])
+            # Never scored first (never attempted before failed ones), then late scores, then the oldest successful
+            # score.
+            group = 1 if reason == LATE else 2 if r["scored_at"] is not None else 0
+            order = (group, r["scored_at"] or r["attempted_at"] or oldest, r["ticket_id"])
             due.append(_Due(project, r["ticket_id"], issue, h, order, reason))
     return due
 
@@ -275,7 +283,7 @@ async def _score(pool: ConnectionPool, decider: Decider, settings: Settings, que
     log.info("scoring %s #%s (%s)", repo, number, item.reason)
     values = {"ticket": item.ticket_id, "version": version, "model": model, "retriever": None,
               "commit": project.commit, "hash": item.hash, "context": None, "answers": None, "features": None,
-              "error": None}
+              "error": None, "late": item.reason == LATE}
     try:
         pack = await asyncio.to_thread(context.build, item.issue, project.repo_dir, codegraph_bin=settings.codegraph_bin,
                                        timeout=CODEGRAPH_TIMEOUT, index=project.index)
@@ -324,6 +332,16 @@ async def _model(decider: Decider, settings: Settings) -> str | None:
     return model
 
 
+def _log_prepared(project: _Project) -> None:
+    """One line per project after its prepare step; the error (already scrubbed of tokens) makes it a warning."""
+    status = project.status
+    line = f"{project.row['repo']}: {status['issues_listed']} open issues, {status['due']} due"
+    if status["last_error"]:
+        log.warning("%s; error: %s", line, status["last_error"])
+    else:
+        log.info("%s%s", line, f"; skipped: {status['skipped']}" if status["skipped"] else "")
+
+
 async def _save(pool: ConnectionPool, project: _Project) -> None:
     project.status["last_pass_at"] = datetime.now(timezone.utc).isoformat()
     if not await asyncio.to_thread(_save_status, pool, project.row["project_id"], project.status):
@@ -334,7 +352,7 @@ async def score_due(pool: ConnectionPool, registry: Registry, decider: Decider, 
                     http: httpx.AsyncClient) -> dict:
     """One scoring pass over every opted-in project. Returns counts for the log; `retry` is True when the pass was
        skipped or cut short because the decider isn't ready."""
-    summary = {"projects": 0, "listed": 0, "due": 0, "scored": 0, "errors": 0, "retry": False}
+    summary = {"projects": 0, "listed": 0, "due": 0, "scored": 0, "late": 0, "errors": 0, "retry": False}
     try:
         await _score_projects(pool, registry, decider, settings, http, summary)
     finally:
@@ -360,16 +378,16 @@ async def _score_projects(pool: ConnectionPool, registry: Registry, decider: Dec
             continue
         token = project_token(row, settings.secret_key)
         project = _Project(row, token, [token, provider.token],
-                           status={"last_pass_at": None, "issues_listed": 0, "due": 0, "scored": 0, "errors": 0,
-                                   "last_error": None, "skipped": None})
+                           status={"last_pass_at": None, "issues_listed": 0, "due": 0, "scored": 0, "late": 0,
+                                   "errors": 0, "last_error": None, "skipped": None})
         projects.append(project)
         try:
             found = await _prepare(pool, provider, project, settings, http, version)
         except Exception as exc:  # clone or list failure, rate limit: recorded, then the next project
-            log.warning("scoring pass for %s failed: %s", row["repo"], scrub(repr(exc), project.secrets))
             project.error(f"{type(exc).__name__}: {exc}")
             found = []
         project.status["due"] = len(found)
+        _log_prepared(project)
         await _save(pool, project)
         if not project.disabled:
             due += found
@@ -392,13 +410,15 @@ async def _score_projects(pool: ConnectionPool, registry: Registry, decider: Dec
             status["last_error"] = error
         else:
             status["scored"] += 1
+            if item.reason == LATE:
+                status["late"] += 1
 
     for project in projects:
         if summary["retry"]:
             project.status["note"] = NOT_READY
         if not project.disabled:
             await _save(pool, project)
-        for key in ("listed", "due", "scored", "errors"):
+        for key in ("listed", "due", "scored", "late", "errors"):
             summary[key] += project.status["issues_listed" if key == "listed" else key]
     summary["projects"] = len(projects)
 

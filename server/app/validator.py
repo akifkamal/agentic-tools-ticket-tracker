@@ -8,8 +8,8 @@ import logging
 import httpx
 from psycopg_pool import ConnectionPool
 
-from . import secrets
-from .providers import Registry, TicketInfo
+from . import queries, secrets
+from .providers import ProviderError, PullSignals, PullsUnreadable, Registry, TicketInfo
 
 log = logging.getLogger("ticket_tracker.validator")
 
@@ -34,6 +34,19 @@ UPDATE tickets SET
     validation_error = %(error)s,
     validated_at = now()
 WHERE ticket_id = %(ticket_id)s
+"""
+
+MARK_PRS_FETCHED = "UPDATE tickets SET prs_fetched_at = now() WHERE ticket_id = %s"
+
+# `token_missing` describes the project's own token, so both only touch it while that token is the one the PR
+# fetch used (not replaced or removed since it was read).
+ADD_PULLS_MISSING = """
+UPDATE projects SET token_missing = array_append(COALESCE(token_missing, '{}'), 'pulls')
+WHERE project_id = %s AND token_enc = %s AND NOT ('pulls' = ANY(COALESCE(token_missing, '{}')))
+"""
+CLEAR_PULLS_MISSING = """
+UPDATE projects SET token_missing = array_remove(token_missing, 'pulls')
+WHERE project_id = %s AND token_enc = %s AND 'pulls' = ANY(token_missing)
 """
 
 
@@ -79,6 +92,71 @@ async def validate_due(pool: ConnectionPool, registry: Registry, http: httpx.Asy
     return checked
 
 
+def _prs_due(pool: ConnectionPool, limit: int) -> list[dict]:
+    with pool.connection() as conn:
+        return queries.finished_tickets(conn, prs_due_limit=limit)
+
+
+def _save_prs(pool: ConnectionPool, row: dict, prs: list[PullSignals], own_token: bool) -> None:
+    """Replaces the ticket's PR set and marks it fetched, in one transaction. A fetch with the project's own token
+       shows that token can read pull requests, so a stale `pulls` flag is cleared."""
+    ticket_id = row["ticket_id"]
+    with pool.connection() as conn, conn.transaction():
+        conn.execute("DELETE FROM ticket_prs WHERE ticket_id = %s", (ticket_id,))
+        for pr in prs:
+            conn.execute(
+                "INSERT INTO ticket_prs (ticket_id, pr_number, merged_at, opened_at, first_approved_at, review_rounds, "
+                "review_comments, additions, deletions) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (ticket_id, pr.number, pr.merged_at, pr.opened_at, pr.first_approved_at, pr.review_rounds,
+                 pr.review_comments, pr.additions, pr.deletions))
+        conn.execute(MARK_PRS_FETCHED, (ticket_id,))
+        if own_token:
+            conn.execute(CLEAR_PULLS_MISSING, (row["project_id"], row["token_enc"]))
+
+
+def _mark_prs_failed(pool: ConnectionPool, row: dict, pulls_unreadable: bool) -> None:
+    """Marks the ticket fetched so it isn't retried every pass; with `pulls_unreadable`, records that the project's
+       own token (still the one read with `row`) lacks Pull requests read."""
+    with pool.connection() as conn, conn.transaction():
+        conn.execute(MARK_PRS_FETCHED, (row["ticket_id"],))
+        if pulls_unreadable:
+            conn.execute(ADD_PULLS_MISSING, (row["project_id"], row["token_enc"]))
+
+
+async def collect_pr_signals(pool: ConnectionPool, registry: Registry, http: httpx.AsyncClient,
+                             secret_key: str | None = None, limit: int = 5) -> int:
+    """Collects the linked merged PRs of up to `limit` finished tickets due a (re)fetch. Returns how many tickets
+       were handled. Stops at a rate limit (the tickets stay due); any other failure marks the ticket fetched."""
+    handled = 0
+    for row in await asyncio.to_thread(_prs_due, pool, limit):
+        number = row["ticket"].lstrip("#")
+        token = None
+        try:
+            if not number.isdigit():
+                raise ProviderError("not an issue number")
+            token = project_token(row, secret_key)
+            prs = await registry.get(row["provider"]).linked_prs(row["repo"], int(number), http, token=token)
+        except PullsUnreadable:
+            if token is None:  # the project page reports its own token only; the server's is the admin's to fix
+                log.warning("the global token can't read pull requests in %s; skipping PR signals", row["repo"])
+            else:
+                log.warning("the token for %s can't read pull requests; skipping PR signals", row["repo"])
+            await asyncio.to_thread(_mark_prs_failed, pool, row, token is not None)
+        except ProviderError as exc:
+            if exc.rate_limited:
+                log.warning("%s is rate limiting PR lookups; retrying next pass", row["provider"])
+                break
+            log.warning("collecting PRs of %s %s failed: %s", row["repo"], row["ticket"], exc)
+            await asyncio.to_thread(_mark_prs_failed, pool, row, False)
+        except Exception as exc:  # e.g. a non-JSON 200; marked so it can't block the queue
+            log.warning("collecting PRs of %s %s failed (%s)", row["repo"], row["ticket"], type(exc).__name__)
+            await asyncio.to_thread(_mark_prs_failed, pool, row, False)
+        else:
+            await asyncio.to_thread(_save_prs, pool, row, prs, token is not None)
+        handled += 1
+    return handled
+
+
 async def run_validator(pool: ConnectionPool, registry: Registry, interval: int,
                         secret_key: str | None = None) -> None:
     async with httpx.AsyncClient(timeout=10, follow_redirects=True) as http:
@@ -87,4 +165,8 @@ async def run_validator(pool: ConnectionPool, registry: Registry, interval: int,
                 await validate_due(pool, registry, http, secret_key=secret_key)
             except Exception:  # keep the loop alive; the next pass retries
                 log.exception("ticket validation pass failed")
+            try:
+                await collect_pr_signals(pool, registry, http, secret_key)
+            except Exception:
+                log.exception("PR signals pass failed")
             await asyncio.sleep(interval)

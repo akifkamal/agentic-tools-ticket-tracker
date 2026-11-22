@@ -44,12 +44,29 @@ class TokenAccess:
     error: str | None = None
 
 
+@dataclass
+class PullSignals:
+    """One merged pull request linked to an issue. Times are the provider's ISO 8601 strings."""
+    number: int
+    opened_at: str | None
+    merged_at: str | None
+    first_approved_at: str | None
+    review_rounds: int
+    review_comments: int
+    additions: int
+    deletions: int
+
+
 class ProviderError(Exception):
     """A provider call that couldn't complete. The message never includes a token."""
 
     def __init__(self, message: str, rate_limited: bool = False):
         super().__init__(message)
         self.rate_limited = rate_limited
+
+
+class PullsUnreadable(ProviderError):
+    """The token can't read the repo's pull requests (403/404 that isn't a rate limit)."""
 
 
 class Provider:
@@ -72,6 +89,11 @@ class Provider:
         """Every open issue (not pull request) in the repo. Raises ProviderError when the list can't be read
            completely."""
         raise ProviderError(f"listing issues is not supported for {self.name} projects")
+
+    async def linked_prs(self, repo: str, number: int, http: httpx.AsyncClient,
+                         token: str | None = None) -> list[PullSignals]:
+        """The merged pull requests linked to issue `number`. Unsupported providers have none."""
+        return []
 
 
 class Unknown(Provider):

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from ..config import Settings
-from .base import Issue, Project, Provider, ProviderError, TicketInfo, TokenAccess, Unknown
+from .base import Issue, Project, Provider, ProviderError, PullSignals, PullsUnreadable, TicketInfo, TokenAccess, Unknown
 from .github import GitHub
 
-__all__ = ["Issue", "Project", "Provider", "ProviderError", "Registry", "TicketInfo", "TokenAccess",
+__all__ = ["Issue", "Project", "Provider", "ProviderError", "PullSignals",
+           "PullsUnreadable", "Registry", "TicketInfo", "TokenAccess",
            "default_registry"]
 
 

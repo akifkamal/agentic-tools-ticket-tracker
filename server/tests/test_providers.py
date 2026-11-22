@@ -6,7 +6,7 @@ import httpx
 
 from app.config import Settings, parse_api_keys
 from app.providers import default_registry
-from app.providers.base import ProviderError
+from app.providers.base import ProviderError, PullsUnreadable
 from app.providers.github import GitHub
 
 
@@ -31,6 +31,49 @@ def issue(number, pr=False, labels=()):
     if pr:
         entry["pull_request"] = {"url": "..."}
     return entry
+
+
+def xref(number, merged=True, repo="acme/widgets", pr=True):
+    """A cross-referenced timeline event whose source is issue/PR `number` in `repo`."""
+    source = {"number": number, "repository": {"full_name": repo}}
+    if pr:
+        source["pull_request"] = {"merged_at": "2026-11-10T12:00:00Z" if merged else None}
+    return {"event": "cross-referenced", "source": {"type": "issue", "issue": source}}
+
+
+def review(state, at):
+    return {"state": state, "submitted_at": at}
+
+
+def fake_pulls(timeline_pages, pulls, reviews, seen=None):
+    """A GitHub serving the issue's timeline in `timeline_pages`, `pulls` {n: json} and `reviews` {n: [pages]}."""
+    base = "https://api.github.com/repos/acme/widgets"
+
+    def handler(request):
+        if seen is not None:
+            seen.append(request)
+        path, page = request.url.path, int(request.url.params.get("page", "1"))
+
+        def paged(pages, url):
+            headers = {}
+            if page < len(pages):
+                headers["Link"] = f'<{url}?per_page=100&page={page + 1}>; rel="next"'
+            return httpx.Response(200, json=pages[page - 1], headers=headers)
+        if path == "/repos/acme/widgets/issues/12/timeline":
+            return paged(timeline_pages, f"{base}/issues/12/timeline")
+        parts = path.split("/")
+        if parts[4:5] == ["pulls"]:  # "", repos, acme, widgets, pulls, n[, reviews]
+            number = int(parts[5])
+            if parts[6:] == ["reviews"]:
+                return paged(reviews.get(number, [[]]), f"{base}/pulls/{number}/reviews")
+            return httpx.Response(200, json=pulls[number])
+        return httpx.Response(404)
+    return handler
+
+
+def pull(number, additions=10, deletions=2, comments=0):
+    return {"number": number, "additions": additions, "deletions": deletions, "review_comments": comments,
+            "created_at": "2026-11-05T09:00:00Z", "merged_at": "2026-11-10T12:00:00Z"}
 
 
 class ProviderTest(unittest.TestCase):
@@ -203,6 +246,97 @@ class ProviderTest(unittest.TestCase):
         for handler in (down, lambda r: httpx.Response(404), lambda r: httpx.Response(200, json=[]),
                         lambda r: httpx.Response(200, json={"size": "big"})):
             self.assertIsNone(call(handler, "repo_size_mb"))
+
+    def test_linked_prs(self):
+        seen = []
+        timeline = [[{"event": "labeled"}, xref(5), xref(6, merged=False), xref(7, repo="other/repo")],
+                    [xref(5), xref(8, repo="Acme/Widgets"), xref(9, pr=False)]]
+        pulls = {5: pull(5, additions=100, deletions=20, comments=3), 8: pull(8, comments=1)}
+        reviews = {5: [[review("COMMENTED", "2026-11-06T10:00:00Z"),
+                        review("CHANGES_REQUESTED", "2026-11-06T11:00:00Z")],
+                       [review("APPROVED", "2026-11-08T10:00:00Z"), review("APPROVED", "2026-11-07T10:00:00Z"),
+                        {"state": "PENDING", "submitted_at": None}, review("DISMISSED", "2026-11-06T12:00:00Z")]],
+                   8: [[review("COMMENTED", "2026-11-06T10:00:00Z"), review("COMMENTED", "2026-11-06T11:00:00Z")]]}
+        prs = call(fake_pulls(timeline, pulls, reviews, seen), "linked_prs", 12, server_token="global",
+                   token="project")
+        self.assertEqual([p.number for p in prs], [5, 8])  # merged only, same repo, deduped
+        first, second = prs
+        self.assertEqual((first.additions, first.deletions, first.review_comments), (100, 20, 3))
+        self.assertEqual(first.review_rounds, 3)  # one CHANGES_REQUESTED + two APPROVED
+        self.assertEqual(first.first_approved_at, "2026-11-07T10:00:00Z")
+        self.assertEqual((first.opened_at, first.merged_at), ("2026-11-05T09:00:00Z", "2026-11-10T12:00:00Z"))
+        self.assertEqual(second.review_rounds, 1)  # only comments: one round
+        self.assertIsNone(second.first_approved_at)
+        self.assertTrue(all(r.headers["Authorization"] == "Bearer project" for r in seen))
+        timeline_calls = [r for r in seen if r.url.path.endswith("/timeline")]
+        self.assertEqual(len(timeline_calls), 2)
+        self.assertEqual(timeline_calls[0].url.params["per_page"], "100")
+        self.assertEqual(len([r for r in seen if r.url.path == "/repos/acme/widgets/pulls/5/reviews"]), 2)
+
+        self.assertEqual(call(fake_pulls([[]], {}, {}), "linked_prs", 12), [])
+        no_reviews = call(fake_pulls([[xref(5)]], {5: pull(5)}, {}), "linked_prs", 12)
+        self.assertEqual((no_reviews[0].review_rounds, no_reviews[0].first_approved_at), (0, None))
+
+    def test_linked_prs_errors(self):
+        good = fake_pulls([[xref(5)]], {5: pull(5)}, {})
+
+        def pulls_status(status, headers=None):
+            def handler(request):
+                if "/pulls/" in request.url.path:
+                    return httpx.Response(status, headers=headers)
+                return good(request)
+            return handler
+        for status in (403, 404):
+            with self.assertRaises(PullsUnreadable) as ctx:
+                call(pulls_status(status), "linked_prs", 12, server_token="secret-tok")
+            self.assertFalse(ctx.exception.rate_limited)
+            self.assertNotIn("secret-tok", str(ctx.exception))
+        for status, headers in ((429, None), (403, {"x-ratelimit-remaining": "0"})):
+            with self.assertRaises(ProviderError) as ctx:
+                call(pulls_status(status, headers), "linked_prs", 12)
+            self.assertTrue(ctx.exception.rate_limited)
+            self.assertNotIsInstance(ctx.exception, PullsUnreadable)
+        # A secondary rate limit (403 + Retry-After) on pulls is a rate limit, not missing access.
+        with self.assertRaises(ProviderError) as ctx:
+            call(pulls_status(403, {"retry-after": "60"}), "linked_prs", 12)
+        self.assertTrue(ctx.exception.rate_limited)
+        self.assertNotIsInstance(ctx.exception, PullsUnreadable)
+        # The timeline: rate limits by the same rule; any other 403/404 is a per-ticket failure.
+        for status, headers in ((429, None), (403, {"x-ratelimit-remaining": "0"}), (403, {"retry-after": "5"})):
+            with self.assertRaises(ProviderError) as ctx:
+                call(lambda r, s=status, h=headers: httpx.Response(s, headers=h), "linked_prs", 12)
+            self.assertTrue(ctx.exception.rate_limited)
+        for status in (403, 404):
+            with self.assertRaises(ProviderError) as ctx:
+                call(lambda r, s=status: httpx.Response(s), "linked_prs", 12)
+            self.assertFalse(ctx.exception.rate_limited)
+            self.assertNotIsInstance(ctx.exception, PullsUnreadable)
+        with self.assertRaises(ProviderError) as ctx:
+            call(lambda r: httpx.Response(500), "linked_prs", 12)
+        self.assertFalse(ctx.exception.rate_limited)
+
+        def down(request):
+            raise httpx.ConnectError("offline")
+        with self.assertRaises(ProviderError):
+            call(down, "linked_prs", 12)
+
+    def test_get_pages_follows_link_next(self):
+        seen = []
+
+        def handler(request):
+            seen.append(request)
+            page = int(request.url.params.get("page", "1"))
+            headers = {"Link": f'<https://api.github.com/x?per_page=100&page={page + 1}>; rel="next"'} if page < 3 \
+                else {}
+            return httpx.Response(200, json=[page], headers=headers)
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                gh = GitHub("tok")
+                return await gh._get_pages("https://api.github.com/x", http, gh._headers(), "x")
+        self.assertEqual(asyncio.run(run()), [1, 2, 3])
+        self.assertEqual([r.url.params.get("page") for r in seen], [None, "2", "3"])
+        self.assertEqual(seen[0].url.params["per_page"], "100")
 
     def test_api_keys(self):
         self.assertEqual(parse_api_keys("alice:k1, ci:k2"), {"k1": "alice", "k2": "ci"})

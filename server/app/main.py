@@ -7,6 +7,8 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import math
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,7 +18,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicCredentials, HTTPBearer
 from fastapi.templating import Jinja2Templates
 
-from . import queries, repos, secrets
+from . import estimates, queries, repos, secrets, views
 from .config import Settings, key_id
 from .db import init_schema, make_pool
 from .models import SyncRequest, SyncResponse
@@ -27,6 +29,19 @@ from .scorer import run_scorer
 from .validator import run_validator
 
 log = logging.getLogger("ticket_tracker")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def configure_logging(level: str) -> None:
+    """Sends the app's own loggers (`ticket_tracker.*`) to stderr at `level`. uvicorn only sets up its own loggers,
+       so without this the scorer's and validator's INFO lines go nowhere. The root and uvicorn loggers are left
+       alone, and a repeated call (one per `create_app`) only updates the level."""
+    log.setLevel(level)
+    if not any(getattr(h, "ticket_tracker", False) for h in log.handlers):
+        handler = logging.StreamHandler()  # sys.stderr
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, "%Y-%m-%d %H:%M:%S"))
+        handler.ticket_tracker = True  # type: ignore[attr-defined]
+        log.addHandler(handler)
 
 
 def fmt_tokens(n) -> str:
@@ -47,7 +62,61 @@ FLASH = {
     "disabled-clone-kept": "Estimates disabled, but the clone couldn't be deleted (see the server log).",
     "token-saved": "Token saved.",
     "token-removed": "Token removed.",
+    "budget-saved": "Budgeting saved.",
+    "effort-saved": "Hours saved.",
 }
+BUDGET_FIELDS = ("budget_model", "usd_per_mtok", "hourly_rate")
+BUDGET_MAX = 10_000.0      # upper bound for the rate (USD per 1M tokens) and the hourly rate (USD)
+BUDGET_MODEL_MAX = 200
+HOURS_MAX = 1000.0         # upper bound for hand-entered hours
+HOURS_TEXT = re.compile(r"-?\d+(\.\d+)?", re.ASCII)  # plain decimal; "-0" passes and is stored as 0
+
+
+def fmt_number(v) -> str:
+    """A stored number as it was typed: 90.0 -> "90", 4.5 -> "4.5"."""
+    text = repr(float(v))
+    return text[:-2] if text.endswith(".0") else text
+
+
+def parse_rate(raw: str | None, label: str) -> float | None:
+    """A budgeting amount from a form field: None when blank, else finite, > 0 and <= BUDGET_MAX."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{label} must be a number.") from None
+    if not math.isfinite(value) or not 0 < value <= BUDGET_MAX:
+        raise ValueError(f"{label} must be more than 0 and at most {BUDGET_MAX:,.0f}.")
+    return value
+
+
+def parse_hours(raw: str | None, label: str) -> float | None:
+    """Hand-entered hours from a form field: None when blank, else a plain ASCII decimal (no exponent, underscore
+       or other digits) from 0 to HOURS_MAX; -0 becomes 0."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    value = float(raw) if HOURS_TEXT.fullmatch(raw) else math.nan
+    if not 0 <= value <= HOURS_MAX:  # also false for NaN
+        raise ValueError(f"{label} must be a number from 0 to {HOURS_MAX:,.0f}.")
+    return value + 0.0  # -0.0 + 0.0 == 0.0
+
+
+def form_values(stored: dict) -> dict[str, str]:
+    """A budgeting form's field values: the model as stored, numbers as typed (`fmt_number`), unset as ""."""
+    return {k: "" if stored.get(k) in (None, "") else stored[k] if k == "budget_model" else fmt_number(stored[k])
+            for k in BUDGET_FIELDS}
+
+
+def parse_budget(data: dict[str, str]) -> tuple[str | None, float | None, float | None]:
+    """(model, USD per 1M tokens, hourly rate) from a budgeting form; blank fields are None."""
+    model = (data.get("budget_model") or "").strip()
+    if len(model) > BUDGET_MODEL_MAX:
+        raise ValueError(f"The budget model can be at most {BUDGET_MODEL_MAX} characters.")
+    return (model or None, parse_rate(data.get("usd_per_mtok"), "The rate"),
+            parse_rate(data.get("hourly_rate"), "The hourly rate"))
 
 
 def origin(url: str | None) -> str | None:
@@ -64,6 +133,7 @@ async def form(request: Request) -> dict[str, str]:
 
 def create_app(settings: Settings | None = None, registry: Registry | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    configure_logging(settings.log_level)
     registry = registry or default_registry(settings)
     pool = make_pool(settings.database_url) if settings.database_url else None
 
@@ -94,6 +164,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
     templates.env.filters["tokens"] = fmt_tokens
     templates.env.filters["usd"] = lambda v: f"${float(v or 0):,.2f}"
+    templates.env.filters["number"] = fmt_number
 
     def db():
         if pool is None:
@@ -144,6 +215,23 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return {"start": f.start, "end": f.end, "totals": queries.totals(conn, f),
                 "tickets": queries.by_ticket(conn, f)}
 
+    @app.get("/api/v1/estimates")
+    def estimates_api(repo: str, ticket: str = "", _: None = Depends(viewer), conn=Depends(db)):
+        """Estimates for a repo's open issues, or for one ticket (`42` / `#42`, normalized by the provider). The
+           repo matches case-insensitively; a name under several providers resolves to the GitHub project."""
+        if not repo.strip():
+            raise HTTPException(422, "repo is required (owner/name)")
+        project = queries.project_by_repo(conn, repo)
+        if not project:
+            raise HTTPException(404, "unknown repo")
+        if not ticket.strip():
+            return views.api_project(conn, settings, project)
+        key = registry.get(project["provider"]).normalize(ticket)
+        ticket_id = queries.ticket_id_by_key(conn, project["project_id"], key)
+        if ticket_id is None:
+            raise HTTPException(404, "unknown ticket")
+        return views.api_ticket(conn, settings, project, ticket_id)
+
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request, _: None = Depends(viewer), f: queries.Filters = Depends(filters),
                   conn=Depends(db)):
@@ -157,14 +245,42 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
             "f": f, "totals": queries.totals(conn, f), "rows": rows, "chart": chart, "projects": projects,
             "settings_projects": [p for p in projects if estimable(p)], "agents": queries.agents(conn)})
 
-    @app.get("/tickets/{ticket_id}", response_class=HTMLResponse)
-    def ticket_page(request: Request, ticket_id: int, _: None = Depends(viewer),
-                    f: queries.Filters = Depends(filters), conn=Depends(db)):
+    def known_ticket(conn, ticket_id: int) -> dict:
         ticket = queries.ticket(conn, ticket_id)
         if not ticket:
             raise HTTPException(404, "no such ticket")
+        return ticket
+
+    def ticket_context(conn, ticket: dict, f: queries.Filters) -> dict:
+        ticket_id = ticket["ticket_id"]
+        return {"f": f, "ticket": ticket, "est": views.ticket_estimate(conn, settings, ticket_id),
+                **queries.ticket_breakdown(conn, ticket_id, f)}
+
+    def ticket_view(request: Request, context: dict, message: str | None = None, error: str | None = None,
+                    status: int = 200):
         return templates.TemplateResponse(request, "ticket.html", {
-            "f": f, "ticket": ticket, **queries.ticket_breakdown(conn, ticket_id, f)})
+            **context, "message": message, "error": error, "can_edit": bool(settings.dashboard_password)},
+            status_code=status)
+
+    @app.get("/tickets/{ticket_id}", response_class=HTMLResponse)
+    def ticket_page(request: Request, ticket_id: int, msg: str = "", _: None = Depends(viewer),
+                    f: queries.Filters = Depends(filters), conn=Depends(db)):
+        return ticket_view(request, ticket_context(conn, known_ticket(conn, ticket_id), f), message=FLASH.get(msg))
+
+    @app.post("/tickets/{ticket_id}/effort", response_class=HTMLResponse)
+    async def set_effort(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
+        ticket = await asyncio.to_thread(known_ticket, conn, ticket_id)
+        data = await form(request)
+        try:
+            review = parse_hours(data.get("review_hours"), "Actual review hours")
+            by_hand = parse_hours(data.get("by_hand_hours"), "Hours by hand")
+        except ValueError as exc:
+            context = await asyncio.to_thread(ticket_context, conn, ticket, queries.Filters.parse())
+            context["effort_form"] = {k: data.get(k, "") for k in ("review_hours", "by_hand_hours")}
+            return ticket_view(request, context, error=str(exc), status=400)
+        await asyncio.to_thread(queries.set_ticket_effort, conn, ticket_id, review, by_hand)
+        await asyncio.to_thread(conn.commit)
+        return RedirectResponse(f"/tickets/{ticket_id}?msg=effort-saved", status_code=303)
 
     def estimable(project: dict) -> bool:
         return isinstance(registry.get(project["provider"]), GitHub)
@@ -182,10 +298,65 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
             raise HTTPException(404, "no such project")
         return project
 
-    def settings_page(request: Request, project: dict, message: str | None = None, error: str | None = None,
-                      status: int = 200):
+    def global_budget(conn) -> dict:
+        """The global budgeting form: stored values, the models seen in any project, their observed rates (the
+           prefill map) and the rate that applies when the rate field is blank."""
+        stored = queries.get_app_settings(conn)
+        rate, source = estimates.pick_rate(None, None, None, queries.observed_rate(conn),
+                                           settings.default_usd_per_mtok)
+        values = form_values({k: stored.get(k) if k == "budget_model" else views.stored_number(stored.get(k))
+                              for k in BUDGET_FIELDS})
+        return {"action": "/settings", "models": queries.models_seen(conn),
+                "rates": queries.observed_rates_by_model(conn), "values": values,
+                "placeholders": {"budget_model": "none", "usd_per_mtok": f"{rate:.2f} ({source})",
+                                 "hourly_rate": "not set"}}
+
+    def project_budget(conn, project_id: int) -> dict:
+        """A project's budgeting form. Blank fields inherit, so the placeholders show what applies instead."""
+        own = queries.project_budgeting(conn, project_id) or {}
+        glob = queries.get_app_settings(conn)
+        inherited = views.rates_for(conn, settings, project_id, own=False)
+        rate, rate_source = inherited["rate"], inherited["rate_source"]
+        hourly, hourly_source = inherited["hourly"], inherited["hourly_source"]
+        values = form_values(own)
+        return {"action": f"/projects/{project_id}/settings/budget", "models": queries.models_seen(conn, project_id),
+                "rates": queries.observed_rates_by_model(conn, project_id), "values": values,
+                "placeholders": {
+                    "budget_model": f"{glob['budget_model']} (global setting)" if glob.get("budget_model") else "none",
+                    "usd_per_mtok": f"{rate:.2f} ({rate_source})",
+                    "hourly_rate": f"{fmt_number(hourly)} ({hourly_source})" if hourly is not None else "not set"}}
+
+    def global_page(request: Request, budget: dict, message: str | None = None, error: str | None = None,
+                    status: int = 200):
+        return templates.TemplateResponse(request, "settings.html", {
+            "budget": budget, "message": message, "error": error, "can_edit": bool(settings.dashboard_password)},
+            status_code=status)
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def global_settings(request: Request, msg: str = "", _: None = Depends(viewer), conn=Depends(db)):
+        return global_page(request, global_budget(conn), message=FLASH.get(msg))
+
+    @app.post("/settings", response_class=HTMLResponse)
+    async def save_global_settings(request: Request, _: None = Depends(editor), conn=Depends(db)):
+        try:
+            values = parse_budget(await form(request))
+        except ValueError as exc:
+            return global_page(request, await asyncio.to_thread(global_budget, conn), error=str(exc), status=400)
+
+        def save():
+            for key, value in zip(BUDGET_FIELDS, values):
+                text = value if value is None or key == "budget_model" else fmt_number(value)
+                queries.set_app_setting(conn, key, text)
+            conn.commit()
+
+        await asyncio.to_thread(save)
+        return RedirectResponse("/settings?msg=budget-saved", status_code=303)
+
+    def settings_page(request: Request, project: dict, budget: dict, message: str | None = None,
+                      error: str | None = None, status: int = 200):
         return templates.TemplateResponse(request, "project.html", {
-            "project": project, "message": message, "error": error, "scan": project["scan_status"] or {},
+            "project": project, "budget": budget, "message": message, "error": error,
+            "scan": project["scan_status"] or {},
             "can_edit": bool(settings.dashboard_password), "can_save_token": bool(settings.secret_key),
             "estimable": estimable(project),
             "missing": [TOKEN_PARTS.get(m, m) for m in project["token_missing"] or []]}, status_code=status)
@@ -193,21 +364,33 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     def done(project_id: int, flash: str) -> RedirectResponse:
         return RedirectResponse(f"/projects/{project_id}/settings?msg={flash}", status_code=303)
 
+    @app.get("/projects/{project_id}/estimates", response_class=HTMLResponse)
+    def project_estimates(request: Request, project_id: int, sort: str = "saving", _: None = Depends(viewer),
+                          conn=Depends(db)):
+        project = settings_project(conn, project_id)
+        return templates.TemplateResponse(request, "estimates.html", {
+            "project": project, **views.estimates_for_project(conn, settings, project_id, sort)})
+
     @app.get("/projects/{project_id}/settings", response_class=HTMLResponse)
     def project_settings(request: Request, project_id: int, msg: str = "", _: None = Depends(viewer),
                          conn=Depends(db)):
-        return settings_page(request, settings_project(conn, project_id), message=FLASH.get(msg))
+        return settings_page(request, settings_project(conn, project_id), project_budget(conn, project_id),
+                             message=FLASH.get(msg))
 
     # The POST handlers are async to read the form body; their database calls go through to_thread.
     @app.post("/projects/{project_id}/settings/estimates", response_class=HTMLResponse)
     async def set_estimates(request: Request, project_id: int, _: None = Depends(editor), conn=Depends(db)):
         project = await asyncio.to_thread(settings_project, conn, project_id)
         enabled = (await form(request)).get("enabled")
+
+        async def reject(error: str):
+            budget = await asyncio.to_thread(project_budget, conn, project_id)
+            return settings_page(request, project, budget, error=error, status=400)
+
         if enabled not in ("0", "1"):
-            return settings_page(request, project, error="enabled must be 0 or 1", status=400)
+            return await reject("enabled must be 0 or 1")
         if enabled == "1" and not estimable(project):
-            return settings_page(request, project, error="Estimates are only available for GitHub projects.",
-                                 status=400)
+            return await reject("Estimates are only available for GitHub projects.")
         await asyncio.to_thread(queries.set_estimates, conn, project_id, enabled == "1")
         await asyncio.to_thread(conn.commit)
         if enabled == "1":
@@ -226,23 +409,36 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         token = (await form(request)).get("token", "").strip()
         provider = registry.get(project["provider"])
 
-        def reject(error: str):
-            return settings_page(request, project, error=error, status=400)
+        async def reject(error: str):
+            budget = await asyncio.to_thread(with_conn, project_budget, project_id)
+            return settings_page(request, project, budget, error=error, status=400)
 
         if not settings.secret_key:
-            return reject("Tokens can't be saved: SECRET_KEY is not set on the server.")
+            return await reject("Tokens can't be saved: SECRET_KEY is not set on the server.")
         if not isinstance(provider, GitHub):
-            return reject("Tokens are only used for GitHub projects.")
+            return await reject("Tokens are only used for GitHub projects.")
         if not token:
-            return reject("Enter a token.")
+            return await reject("Enter a token.")
         async with httpx.AsyncClient(transport=request.app.state.http_transport, timeout=20) as http:
             access = await provider.check_token(project["repo"], token, http)
         if not access.readable:
-            return reject(f"Token rejected: {access.error}")
+            return await reject(f"Token rejected: {access.error}")
         missing = [part for part in TOKEN_PARTS if not getattr(access, part)]
         await asyncio.to_thread(with_conn, queries.set_token, project_id, secrets.encrypt(settings.secret_key, token),
                                 secrets.hint(token), missing)
         return done(project_id, "token-saved")
+
+    @app.post("/projects/{project_id}/settings/budget", response_class=HTMLResponse)
+    async def set_budget(request: Request, project_id: int, _: None = Depends(editor), conn=Depends(db)):
+        project = await asyncio.to_thread(settings_project, conn, project_id)
+        try:
+            values = parse_budget(await form(request))
+        except ValueError as exc:
+            budget = await asyncio.to_thread(project_budget, conn, project_id)
+            return settings_page(request, project, budget, error=str(exc), status=400)
+        await asyncio.to_thread(queries.set_project_budgeting, conn, project_id, *values)
+        await asyncio.to_thread(conn.commit)
+        return done(project_id, "budget-saved")
 
     @app.post("/projects/{project_id}/settings/token/delete", response_class=HTMLResponse)
     async def delete_token(project_id: int, _: None = Depends(editor), conn=Depends(db)):

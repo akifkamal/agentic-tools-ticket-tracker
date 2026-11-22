@@ -24,7 +24,8 @@ from app.providers import Registry
 from app.providers.github import GitHub
 from app.repos import remove_tree
 from app.secrets import encrypt
-from tests.test_repos import git
+from tests import drop_app_log_handler
+from tests.test_repos import bare_and_work, copy_tree, git
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 GIT = shutil.which("git")
@@ -86,6 +87,14 @@ class FakeDecider:
 
 @unittest.skipUnless(TEST_DB and GIT, "set TEST_DATABASE_URL and put git on PATH to run the scorer tests")
 class ScorerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Every project starts as the same bare repo + work tree with FILES committed; built once, copied per
+        # project.
+        cls.template = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(remove_tree, cls.template)
+        bare_and_work(cls.template, FILES)
+
     def setUp(self):
         self.schema = f"tt_test_{uuid.uuid4().hex[:10]}"
         with psycopg.connect(TEST_DB, autocommit=True) as conn:
@@ -118,14 +127,10 @@ class ScorerTest(unittest.TestCase):
 
     def add_project(self, repo, issues, enabled=True, token=None):
         name = repo.replace("/", "_")
-        remote, work = self.tmp / f"{name}.git", self.tmp / f"{name}-work"
-        git(self.tmp, "init", "-q", "--bare", "-b", "main", str(remote))
-        git(self.tmp, "init", "-q", "-b", "main", str(work))
+        remote = copy_tree(self.template / "remote.git", self.tmp / f"{name}.git")
+        work = copy_tree(self.template / "work", self.tmp / f"{name}-work")
         self.remotes[repo], self.works[repo] = remote.as_uri(), work
         self.issues[repo] = {n: (title, body, []) for n, (title, body) in issues.items()}
-        for path, text in FILES.items():
-            (work / path).write_text(text, encoding="utf-8")
-        self.push(repo)
         with self.pool.connection() as conn:
             return conn.execute(
                 "INSERT INTO projects (provider, repo, web_url, estimates_enabled, token_enc) "
@@ -284,20 +289,75 @@ class ScorerTest(unittest.TestCase):
         self.run_pass()
         self.assertEqual(self.new_scores(3), ["#2", "#3"])
 
-    def test_unscored_ticket_with_usage_is_not_scored(self):
+    def use(self, ticket, state=None, uid=None):
+        """Records usage on `ticket`, creating its row (as a client sync would) when it doesn't exist yet."""
         with self.pool.connection() as conn:
-            conn.execute("INSERT INTO clients (client_id) VALUES (%s)", (CLIENT,))
-            ticket = conn.execute("INSERT INTO tickets (project_id, ticket) VALUES (%s, '#2') RETURNING ticket_id",
-                                  (self.project,)).fetchone()["ticket_id"]
+            conn.execute("INSERT INTO clients (client_id) VALUES (%s) ON CONFLICT DO NOTHING", (CLIENT,))
+            ticket_id = conn.execute(
+                "INSERT INTO tickets (project_id, ticket, state) VALUES (%s, %s, %s) ON CONFLICT (project_id, ticket) "
+                "DO UPDATE SET state = COALESCE(EXCLUDED.state, tickets.state) RETURNING ticket_id",
+                (self.project, ticket, state)).fetchone()["ticket_id"]
             conn.execute("INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, "
-                         "recorded_at) VALUES (%s, 'u1', 's1', 'claude', %s, %s, now())",
-                         (CLIENT, self.project, ticket))
-        self.run_pass()
-        self.assertEqual(sorted(t for t, _ in self.scores()), ["#1", "#3"])
+                         "recorded_at) VALUES (%s, %s, 's1', 'claude', %s, %s, now())",
+                         (CLIENT, uid or f"u-{ticket}", self.project, ticket_id))
+        return ticket_id
+
+    def late(self):
+        """{ticket: late} of every score row."""
+        return {r["ticket"]: r["late"] for r in self.query(
+            "SELECT t.ticket, s.late FROM ticket_scores s JOIN tickets t USING (ticket_id) WHERE t.project_id = %s",
+            self.project)}
+
+    def test_unscored_open_ticket_with_usage_gets_one_late_score(self):
+        ticket = self.use("#2")
+        summary = self.run_pass()
+        self.assertEqual(sorted(t for t, _ in self.scores()), ["#1", "#2", "#3"])
+        self.assertEqual(self.late(), {"#1": False, "#2": True, "#3": False})
+        self.assertEqual((summary["scored"], summary["late"]), (3, 1))
+        self.assertEqual((self.scan()["scored"], self.scan()["late"]), (3, 1))
         # The client's row was filled in, not replaced or upgraded.
         row = self.query("SELECT * FROM tickets WHERE ticket_id = %s", ticket)[0]
         self.assertEqual((row["title"], row["state"], row["validation_status"]),
                          ("Welcome email never arrives", "open", "pending"))
+        # Never again, whatever changes.
+        self.issues["acme/widgets"][2] = (ISSUES[2][0], "Rewritten body for mailer.py.", [])
+        self.decider.model = "decider-b"
+        self.run_pass()
+        self.assertEqual(self.new_scores(3), ["#1", "#3"])
+        self.assertEqual(self.scan()["late"], 0)
+
+    def test_late_scores_come_after_untouched_issues_and_before_rescores(self):
+        self.use("#1")
+        self.settings.score_max_issues = 2
+        self.run_pass()
+        self.assertEqual(self.new_scores(0), ["#2", "#3"])
+        with self.pool.connection() as conn:
+            conn.execute("UPDATE ticket_scores SET scored_at = now() - interval '40 days'")
+        self.settings.score_max_issues = 1
+        self.run_pass()
+        self.assertEqual(self.new_scores(2), ["#1"])
+        self.assertTrue(self.late()["#1"])
+
+    def test_closed_ticket_with_usage_is_not_scored(self):
+        self.use("#5", state="closed")
+        self.run_pass()
+        self.assertEqual(sorted(t for t, _ in self.scores()), ["#1", "#2", "#3"])
+
+    def test_failed_late_score_is_retried_once_per_pass(self):
+        self.use("#2")
+        self.decider.fail.add("Welcome email")
+        self.run_pass()
+        rows = dict(self.scores())
+        self.assertEqual((sorted(rows), rows["#1"], rows["#3"]), (["#1", "#2", "#3"], None, None))
+        self.assertIn("decider exploded", rows["#2"])
+        self.run_pass()
+        self.assertEqual(self.new_scores(3), ["#2"])
+        self.decider.fail.clear()
+        summary = self.run_pass()
+        self.assertEqual(self.new_scores(4), ["#2"])
+        self.assertEqual((summary["scored"], summary["late"], summary["errors"]), (1, 1, 0))
+        self.assertIsNone(self.scores()[-1][1])
+        self.assertEqual(self.run_pass()["scored"], 0)
 
     def test_cap_and_never_scored_first(self):
         self.settings.score_max_issues = 2
@@ -510,6 +570,21 @@ class ScorerTest(unittest.TestCase):
         self.assertNotIn(TOKEN, "\n".join(logs.output))
         self.assertEqual(len(self.scores()), 3)
 
+    def test_each_project_outcome_is_logged(self):
+        self.add_project("acme/broken", {5: ISSUES[1]})
+        self.broken.add("acme/broken")
+        self.sizes["acme/huge"] = 900 * 1024
+        self.add_project("acme/huge", {6: ISSUES[2]})
+        self.decider.fail.add("Ranking")
+        with self.assertLogs("ticket_tracker.scorer", "INFO") as logs:
+            self.run_pass()
+        text = "\n".join(logs.output)
+        self.assertIn("INFO:ticket_tracker.scorer:acme/widgets: 3 open issues, 3 due", text)
+        self.assertIn("acme/huge: 0 open issues, 0 due; skipped: repo is 900 MB", text)
+        self.assertRegex(text, r"WARNING:ticket_tracker.scorer:acme/broken: 0 open issues, 0 due; error: .*403")
+        for secret in (TOKEN, GLOBAL_TOKEN):
+            self.assertNotIn(secret, text)
+
     def test_no_token_in_any_text(self):
         self.decider.fail.add("Ranking")
         self.broken.add("acme/widgets")
@@ -613,6 +688,7 @@ class LifespanTest(unittest.TestCase):
 
             settings = Settings(database_url=TEST_DB, validate_interval=0, decider_url=decider_url,
                                 score_interval=interval)
+            self.addCleanup(drop_app_log_handler)
             with mock.patch("app.main.run_scorer", fake), mock.patch("app.main.init_schema"):
                 with TestClient(create_app(settings, Registry([]))):
                     pass

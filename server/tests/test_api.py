@@ -1,7 +1,9 @@
 """API tests. The database tests need a Postgres at TEST_DATABASE_URL; each run works in its own schema,
 which is dropped afterwards, so a shared database is left as it was."""
 import asyncio
+import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -14,18 +16,21 @@ import psycopg
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
+from app import queries, views
 from app.config import Settings
 from app.main import create_app
 from app.providers import Registry
 from app.providers.github import GitHub
 from app.secrets import decrypt, encrypt
 from app.validator import validate_due
+from tests import drop_app_log_handler
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 KEY = {"Authorization": "Bearer k1"}
 SAME_ORIGIN = {"Origin": "http://testserver"}
 RAW_TOKEN = "ghp_" + "S3cretTokenValue0123456789abcdWXYZ"
-SETTINGS_ACTIONS = ("estimates", "token", "token/delete")
+SETTINGS_ACTIONS = ("estimates", "token", "token/delete", "budget")
+WRITE_PATHS = tuple(f"/projects/1/settings/{a}" for a in SETTINGS_ACTIONS) + ("/settings",)
 
 
 def body(client_id, usage=(), sessions=()):
@@ -61,20 +66,25 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 401)
         self.assertEqual(self.client.get("/api/v1/summary", auth=("u", "wrong")).status_code, 401)
         self.assertEqual(self.client.get("/projects/1/settings").status_code, 401)
+        self.assertEqual(self.client.get("/projects/1/estimates").status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/estimates", params={"repo": "acme/widgets"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/estimates", params={"repo": "acme/widgets"},
+                                         auth=("u", "wrong")).status_code, 401)
 
     def test_settings_writes_need_login(self):
-        for action in SETTINGS_ACTIONS:
-            path = f"/projects/1/settings/{action}"
+        self.assertEqual(self.client.get("/settings").status_code, 401)
+        for path in WRITE_PATHS:
             self.assertEqual(self.client.post(path, headers=SAME_ORIGIN).status_code, 401)
             self.assertEqual(self.client.post(path, headers=SAME_ORIGIN, auth=("u", "wrong")).status_code, 401)
 
     def test_settings_writes_reject_other_origins(self):
         path = "/projects/1/settings/estimates"
-        for headers in ({}, {"Origin": "https://evil.example"}, {"Referer": "https://evil.example/x"},
-                        {"Origin": "https://testserver"}, {"Origin": "null"},
-                        {"Origin": "https://evil.example", "Referer": "http://testserver/projects/1/settings"}):
-            resp = self.client.post(path, data={"enabled": "1"}, headers=headers, auth=("u", "p"))
-            self.assertEqual(resp.status_code, 403, headers)
+        for write in WRITE_PATHS:
+            for headers in ({}, {"Origin": "https://evil.example"}, {"Referer": "https://evil.example/x"},
+                            {"Origin": "https://testserver"}, {"Origin": "null"},
+                            {"Origin": "https://evil.example", "Referer": "http://testserver/projects/1/settings"}):
+                resp = self.client.post(write, data={"enabled": "1"}, headers=headers, auth=("u", "p"))
+                self.assertEqual(resp.status_code, 403, (write, headers))
         # Same origin gets past the editor check (and then fails only because there is no database).
         resp = self.client.post(path, data={"enabled": "1"}, auth=("u", "p"),
                                 headers={"Referer": "http://testserver/projects/1/settings"})
@@ -82,8 +92,8 @@ class AuthTest(unittest.TestCase):
 
     def test_settings_writes_need_a_password(self):
         client = TestClient(create_app(Settings(api_keys={"k1": "alice"})))
-        for action in SETTINGS_ACTIONS:
-            self.assertEqual(client.post(f"/projects/1/settings/{action}", headers=SAME_ORIGIN).status_code, 403)
+        for path in WRITE_PATHS:
+            self.assertEqual(client.post(path, headers=SAME_ORIGIN).status_code, 403)
 
 
 class DatabaseCase(unittest.TestCase):
@@ -112,6 +122,7 @@ class DatabaseCase(unittest.TestCase):
         self.transport = httpx.MockTransport(github)
         self.registry = Registry([GitHub("tok")])
         self.app = create_app(self.settings(url), self.registry)
+        self.addCleanup(drop_app_log_handler)
         self.client = TestClient(self.app)
         self.client.__enter__()  # runs the lifespan: opens the pool, creates the tables
 
@@ -342,11 +353,16 @@ class SettingsTest(SettingsCase):
     def test_scan_status_is_shown(self):
         with self.app.state.pool.connection() as conn:
             conn.execute("""UPDATE projects SET scan_status = '{"last_pass_at": "2026-11-20T03:00:00+00:00",
-                            "scored": 7, "error": "decider timed out", "skipped": "repo is 812 MB"}'
+                            "scored": 7, "late": 2, "error": "decider timed out", "skipped": "repo is 812 MB"}'
                             WHERE project_id = %s""", (self.gh,))
         page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
         for text in ("2026-11-20", "scored", "7", "decider timed out", "repo is 812 MB"):
             self.assertIn(text, page)
+        # The late count sits right after "scored".
+        scored, late, skipped = (page.index(f'<td class="muted">{k}</td>') for k in ("scored", "late", "skipped"))
+        self.assertLess(scored, late)
+        self.assertLess(late, skipped)
+        self.assertIn('<td class="muted">late</td><td class="title">2</td>', page)
 
     def test_enable_and_disable(self):
         clone = Path(self.data_dir) / str(self.gh)
@@ -418,6 +434,633 @@ class SettingsTest(SettingsCase):
         self.assertEqual(self.seen_auth, [])
 
 
+def rates_map(page: str) -> dict:
+    """The {model: observed rate} prefill map a budgeting form carries."""
+    found = re.search(r'<script type="application/json" id="budget-rates">(.*?)</script>', page, re.S)
+    assert found, "no budget-rates map in the page"
+    return json.loads(found.group(1))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class BudgetingTest(SettingsCase):
+    def big_usage(self):
+        """1.2M priced tokens of claude-sonnet-4-6 on acme/widgets, recorded now (within the 90-day window)."""
+        self.sync(body(str(uuid.uuid4()), sessions=[session("s9", "12")],
+                       usage=[usage("u9", "s9", "12", cost=6.0, model="claude-sonnet-4-6", tokens=600_000)]))
+        with self.app.state.pool.connection() as conn:
+            conn.execute("UPDATE usage SET recorded_at = now()")
+
+    def app_settings(self):
+        with self.app.state.pool.connection() as conn:
+            return queries.get_app_settings(conn)
+
+    def budgeting(self, project_id):
+        with self.app.state.pool.connection() as conn:
+            return dict(queries.project_budgeting(conn, project_id))
+
+    def post_global(self, data):
+        resp = self.client.post("/settings", data=data, auth=("u", "p"), headers=SAME_ORIGIN, follow_redirects=False)
+        if resp.status_code != 303:
+            return resp, None
+        self.assertTrue(resp.headers["location"].startswith("/settings"))
+        return resp, self.client.get(resp.headers["location"], auth=("u", "p"))
+
+    def test_global_page_shows_models_and_rates(self):
+        page = self.client.get("/settings", auth=("u", "p"))
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("3.00", page.text)  # below 1M priced tokens: the default applies
+        self.assertIn("default", page.text)
+        self.big_usage()
+        page = self.client.get("/settings", auth=("u", "p")).text
+        self.assertIn('<datalist id="budget-models">', page)
+        self.assertIn('list="budget-models"', page)
+        for model in ("claude-sonnet-4-6", "claude-opus-5-5"):
+            self.assertIn(f'<option value="{model}">', page)
+        with self.app.state.pool.connection() as conn:
+            observed = queries.observed_rate(conn)
+        self.assertIn(f"{observed:.2f}", page)
+        self.assertIn("observed (all projects)", page)
+        rates = rates_map(page)
+        self.assertAlmostEqual(rates["claude-sonnet-4-6"], 5.0)
+        self.assertNotIn("claude-opus-5-5", rates)  # under 1M tokens: no observed rate to prefill
+        self.assertIn('action="/settings"', page)
+
+    def test_global_save_and_blank_deletes(self):
+        resp, page = self.post_global({"budget_model": " claude-opus-5-5 ", "usd_per_mtok": "4.5",
+                                       "hourly_rate": "90"})
+        self.assertEqual(resp.status_code, 303)
+        self.assertIn("Budgeting saved", page.text)
+        self.assertEqual(self.app_settings(), {"budget_model": "claude-opus-5-5", "usd_per_mtok": "4.5",
+                                               "hourly_rate": "90"})
+        self.assertIn('value="claude-opus-5-5"', page.text)
+        self.assertIn('value="90"', page.text)
+        resp, _ = self.post_global({"budget_model": "claude-opus-5-5", "usd_per_mtok": " ", "hourly_rate": "90"})
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(self.app_settings(), {"budget_model": "claude-opus-5-5", "hourly_rate": "90"})
+        self.post_global({})
+        self.assertEqual(self.app_settings(), {})
+
+    def test_global_invalid_values_are_rejected(self):
+        self.post_global({"usd_per_mtok": "4.5"})
+        bad = [{"usd_per_mtok": v} for v in ("0", "-1", "abc", "nan", "inf", "10001", "1e400")]
+        bad += [{"hourly_rate": v} for v in ("0", "-5", "10001", "NaN")]
+        bad += [{"budget_model": "m" * 201}]
+        for data in bad:
+            resp, _ = self.post_global({"usd_per_mtok": "4.5", **data})
+            self.assertEqual(resp.status_code, 400, data)
+            self.assertIn('class="panel" style="color:var(--bad)', resp.text)
+            self.assertEqual(self.app_settings(), {"usd_per_mtok": "4.5"}, data)
+        resp, _ = self.post_global({"budget_model": " " + "m" * 200 + " ", "usd_per_mtok": "10000",
+                                    "hourly_rate": "10000"})
+        self.assertEqual(resp.status_code, 303)  # the bounds themselves are allowed
+
+    def test_project_budgeting_saves_and_blank_inherits(self):
+        self.post_global({"budget_model": "claude-opus-5-5", "usd_per_mtok": "4.5", "hourly_rate": "90"})
+        for project_id in (self.other, self.gh):  # any project, not only GitHub
+            resp, page = self.post(project_id, "budget", {"budget_model": "", "usd_per_mtok": "2.5",
+                                                          "hourly_rate": " "})
+            self.assertEqual(resp.status_code, 303)
+            self.assertIn("Budgeting saved", page.text)
+            self.assertEqual(self.budgeting(project_id),
+                             {"budget_model": None, "usd_per_mtok": 2.5, "hourly_rate": None})
+            self.assertIn('placeholder="claude-opus-5-5', page.text)  # inherited global values
+            self.assertIn('placeholder="90', page.text)
+        self.post(self.gh, "budget", {"budget_model": "claude-sonnet-4-6", "usd_per_mtok": "", "hourly_rate": "120"})
+        self.assertEqual(self.budgeting(self.gh),
+                         {"budget_model": "claude-sonnet-4-6", "usd_per_mtok": None, "hourly_rate": 120.0})
+        page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
+        self.assertIn('placeholder="4.50', page)  # the rate inherits the global setting
+        self.assertIn("global setting", page)
+
+    def test_project_invalid_values_are_rejected(self):
+        self.post(self.gh, "budget", {"usd_per_mtok": "3"})
+        for data in ({"usd_per_mtok": "0"}, {"usd_per_mtok": "x"}, {"hourly_rate": "20000"},
+                     {"budget_model": "m" * 201}):
+            resp, _ = self.post(self.gh, "budget", {"usd_per_mtok": "3", **data})
+            self.assertEqual(resp.status_code, 400, data)
+            self.assertIn("acme/widgets", resp.text)
+            self.assertEqual(self.budgeting(self.gh),
+                             {"budget_model": None, "usd_per_mtok": 3.0, "hourly_rate": None}, data)
+        resp, _ = self.post(999999, "budget", {"usd_per_mtok": "3"})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_project_page_offers_its_own_models(self):
+        self.big_usage()
+        gh = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
+        other = self.client.get(f"/projects/{self.other}/settings", auth=("u", "p")).text
+        self.assertIn(f'action="/projects/{self.gh}/settings/budget"', gh)
+        self.assertIn(f'action="/projects/{self.other}/settings/budget"', other)
+        self.assertIn('<option value="claude-sonnet-4-6">', gh)
+        self.assertNotIn('<option value="claude-sonnet-4-6">', other)
+        self.assertIn('<option value="claude-opus-5-5">', other)
+        self.assertAlmostEqual(rates_map(gh)["claude-sonnet-4-6"], 5.0)
+        self.assertEqual(rates_map(other), {})
+
+    def test_dashboard_links_to_global_settings(self):
+        dashboard = self.client.get("/", params={"start": "2020-01-01", "end": "2020-01-02"}, auth=("u", "p"))
+        self.assertIn('href="/settings"', dashboard.text)
+
+
+def answers(agent_tier="3", human_tier="2", implement=None, review=None, tokens=None):
+    """Decider answers: agent tier at 60 %, human tier at 70 %; agent_tier None drops that question (implement,
+       review and tokens default to 1-4h, <1h and 200K-1M)."""
+    out = {"human_tier": {human_tier: 0.7, "1": 0.3}, "implement_hours": implement or {"1-4h": 1.0},
+           "review_hours": review or {"<1h": 1.0}, "agent_tokens": tokens or {"200K-1M": 1.0}}
+    if agent_tier is not None:
+        out["agent_tier"] = {agent_tier: 0.6, "5": 0.4}
+    return out
+
+
+def row_order(page: str) -> list[int]:
+    return [int(m) for m in re.findall(r'<tr data-ticket="(\d+)"', page)]
+
+
+class EstimatesCase(SettingsCase):
+    """Helpers to add issues, scores and finished tickets to acme/widgets."""
+
+    def setUp(self):
+        super().setUp()
+        with self.app.state.pool.connection() as conn:
+            self.client_id = conn.execute("SELECT client_id FROM clients").fetchone()["client_id"]
+        self.names = iter(range(100, 1000))
+
+    def sql(self, query, *args):
+        with self.app.state.pool.connection() as conn:
+            cur = conn.execute(query, args)
+            return cur.fetchone() if cur.description else None
+
+    def issue(self, title, state="open"):
+        return self.sql("INSERT INTO tickets (project_id, ticket, title, url, state) VALUES (%s, %s, %s, %s, %s) "
+                        "RETURNING ticket_id", self.gh, f"#{next(self.names)}", title,
+                        "https://github.com/acme/widgets/issues/1", state)["ticket_id"]
+
+    def score(self, ticket_id, ans=None, error=None, late=False, days_ago=0):
+        self.sql("INSERT INTO ticket_scores (ticket_id, scorer_version, answers, error, late, scored_at) "
+                 "VALUES (%s, 'v1', %s, %s, %s, now() - make_interval(days => %s))",
+                 ticket_id, None if ans is None else json.dumps(ans), error, late, days_ago)
+
+    def finished(self, tokens, ans=None, project=None):
+        """A closed ticket scored 30 days ago whose only usage (`tokens` in total) was 20 days ago."""
+        project = project or self.gh
+        ticket_id = self.sql("INSERT INTO tickets (project_id, ticket, title, state) VALUES (%s, %s, 'done', "
+                             "'closed') RETURNING ticket_id", project, f"#{next(self.names)}")["ticket_id"]
+        self.score(ticket_id, ans or answers(), days_ago=30)
+        self.sql("INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, input_tokens, "
+                 "cost_usd, recorded_at) VALUES (%s, %s, 'sf', 'claude', %s, %s, %s, 0.01, "
+                 "now() - interval '20 days')", self.client_id, f"f{ticket_id}", project, ticket_id, tokens)
+        return ticket_id
+
+    def unpriced_call(self, ticket_id, tokens=1000):
+        """One more usage row on the ticket, without a cost (20 days ago, so it stays finished)."""
+        self.sql("INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, input_tokens, "
+                 "recorded_at) SELECT %s, %s, 'sf', 'claude', project_id, ticket_id, %s, now() - interval '20 days' "
+                 "FROM tickets WHERE ticket_id = %s", self.client_id, f"x{ticket_id}", tokens, ticket_id)
+
+    def pr(self, ticket_id, number, hours_to_approval, rounds, comments, additions, deletions):
+        self.sql("INSERT INTO ticket_prs (ticket_id, pr_number, opened_at, first_approved_at, merged_at, "
+                 "review_rounds, review_comments, additions, deletions) VALUES (%s, %s, "
+                 "'2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'::timestamptz + make_interval(hours => %s), "
+                 "'2026-11-02T00:00:00Z', %s, %s, %s, %s)",
+                 ticket_id, number, hours_to_approval, rounds, comments, additions, deletions)
+
+    def page(self, **params):
+        resp = self.client.get(f"/projects/{self.gh}/estimates", params=params, auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.text
+
+    def row(self, page, ticket_id):
+        found = re.search(rf'<tr data-ticket="{ticket_id}".*?</tr>', page, re.S)
+        self.assertIsNotNone(found, f"no row for ticket {ticket_id}")
+        return found.group(0)
+
+    def set_budget(self, rate=None, hourly=None):
+        with self.app.state.pool.connection() as conn:
+            queries.set_project_budgeting(conn, self.gh, None, rate, hourly)
+
+    def data(self, sort="saving"):
+        with self.app.state.pool.connection() as conn:
+            return views.estimates_for_project(conn, self.app.state.settings, self.gh, sort)
+
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class EstimatesViewTest(EstimatesCase):
+    def test_open_issues_with_and_without_scores(self):
+        scored = self.issue("Add dark mode")
+        self.score(scored, answers())
+        unscored = self.issue("Never scored")
+        errored = self.issue("Broken one")
+        self.score(errored, error="decider down")
+        closed = self.issue("Closed already", state="closed")
+        self.score(closed, answers())
+        page = self.page()
+        row = self.row(page, scored)
+        self.assertIn(f'href="/tickets/{scored}"', row)
+        self.assertIn("Add dark mode", row)
+        self.assertIn("3 (60%)", row)           # agent tier
+        self.assertIn("2 (70%)", row)           # human tier
+        self.assertIn("2.5", row)               # implement hours
+        self.assertIn("447.2K", row)            # decider guess: geometric midpoint of 200K-1M
+        self.assertIn("200.0K", row)
+        self.assertIn("1.00M", row)
+        self.assertIn("decider guess", row)
+        self.assertIn("$1.34", row)             # 447K tokens at the default $3 per 1M
+        self.assertIn("not yet scored", self.row(page, unscored))
+        self.assertIn("decider down", self.row(page, errored))
+        self.assertNotIn("Closed already", page)
+        self.assertEqual(row_order(page)[-2:], [unscored, errored])  # unscored issues at the bottom
+        self.assertNotIn(">late<", row)
+        self.assertEqual(self.client.get("/projects/999999/estimates", auth=("u", "p")).status_code, 404)
+
+    def test_late_badge(self):
+        ticket_id = self.issue("Late one")
+        self.score(ticket_id, answers(), late=True)
+        self.assertIn(">late<", self.row(self.page(), ticket_id))
+
+    def test_sort_orders_put_missing_values_last(self):
+        self.set_budget(hourly=100.0)
+        cheap = self.issue("cheap")
+        self.score(cheap, answers(agent_tier="4", tokens={"<200K": 1.0}))
+        dear = self.issue("dear")
+        self.score(dear, answers(agent_tier="2", tokens={">10M": 1.0}))
+        blank = self.issue("blank")
+        self.score(blank, {"human_tier": {"1": 1.0}})
+        unscored = self.issue("unscored")
+        self.assertEqual(row_order(self.page()), [cheap, dear, blank, unscored])
+        self.assertEqual(row_order(self.page(sort="saving")), [cheap, dear, blank, unscored])
+        self.assertEqual(row_order(self.page(sort="cost")), [dear, cheap, blank, unscored])
+        self.assertEqual(row_order(self.page(sort="tier")), [dear, cheap, blank, unscored])
+        self.assertEqual(row_order(self.page(sort="bogus")), [cheap, dear, blank, unscored])
+        self.assertEqual([r["ticket_id"] for r in self.data("cost")["rows"]], [dear, cheap, blank])
+
+    def test_hourly_rate_unset_and_set(self):
+        ticket_id = self.issue("Costs")
+        self.score(ticket_id, answers())
+        page = self.page()
+        self.assertIn("set an hourly rate", page)
+        self.assertIn(f'href="/projects/{self.gh}/settings"', page)
+        row = self.row(page, ticket_id)
+        self.assertNotIn("$250.00", row)        # human cost: 2.5 h x $100
+        self.assertIn("$1.34", row)             # agent cost is still shown
+        self.set_budget(hourly=100.0)
+        row = self.row(self.page(), ticket_id)
+        self.assertIn("$250.00", row)
+        self.assertIn("$50.00", row)            # review: 0.5 h x $100
+        self.assertIn("$198.66", row)           # 250 - 1.34 - 50
+        self.assertNotIn("set an hourly rate", row)
+
+    def test_rate_source(self):
+        self.assertIn("default", self.page())
+        self.assertEqual(self.data()["rate_source"], "default")
+        self.set_budget(rate=2.0)
+        data = self.data()
+        self.assertEqual((data["rate"], data["rate_source"]), (2.0, "project setting"))
+        self.assertIn("project setting", self.page())
+
+    def test_token_source_switches_to_history_at_five(self):
+        ticket_id = self.issue("Open")
+        self.score(ticket_id, answers())
+        for tokens in (100_000, 200_000, 300_000, 400_000):
+            self.finished(tokens)
+        self.finished(50_000, answers(agent_tier="2"))  # another tier: not part of tier 3's history
+        self.assertIn("decider guess", self.row(self.page(), ticket_id))
+        self.finished(500_000)
+        row = self.row(self.page(), ticket_id)
+        self.assertIn("history n=5", row)
+        self.assertIn("300.0K", row)            # median of 100K..500K
+
+    def test_accuracy_and_effort(self):
+        hit = self.finished(500_000)            # actual bucket 200K-1M = the baseline's most probable bucket
+        miss = self.finished(2_000_000)         # actual bucket 1M-3M: a miss
+        with self.app.state.pool.connection() as conn:
+            queries.set_ticket_effort(conn, hit, 1.5, None)
+            queries.set_ticket_effort(conn, self.issue("open, not finished"), 2.0, None)  # not counted
+        data = self.data()
+        acc = data["accuracy"]
+        self.assertEqual((acc["finished"], acc["matched"]), (2, 1))
+        self.assertAlmostEqual(acc["share"], 0.5)
+        expected = (200_000 * 1_000_000) ** 0.5
+        self.assertAlmostEqual(acc["median_ratio"], (500_000 / expected + 2_000_000 / expected) / 2)
+        self.assertEqual(data["effort"], {"with_effort": 1, "finished": 2})
+        page = self.page()
+        self.assertIn("50%", page)
+        self.assertIn("2.80", page)
+        self.assertIn("1 of 2 finished tickets have hand-entered hours", page)
+        with self.app.state.pool.connection() as conn:   # hours by hand alone count too
+            queries.set_ticket_effort(conn, miss, None, 4.0)
+        self.assertEqual(self.data()["effort"], {"with_effort": 2, "finished": 2})
+
+    def test_no_finished_tickets(self):
+        acc = self.data()["accuracy"]
+        self.assertEqual(acc["finished"], 0)
+        self.assertIsNone(acc["share"])
+        self.assertIsNone(acc["median_ratio"])
+        self.assertIn("0 of 0 finished tickets", self.page())
+
+    def test_links(self):
+        dashboard = self.client.get("/", params={"start": "2020-01-01", "end": "2020-01-02"}, auth=("u", "p"))
+        self.assertIn(f'href="/projects/{self.gh}/estimates"', dashboard.text)
+        self.assertNotIn(f'href="/projects/{self.other}/estimates"', dashboard.text)
+        settings_page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
+        self.assertIn(f'href="/projects/{self.gh}/estimates"', settings_page)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class EstimatesApiTest(EstimatesCase):
+    def api(self, status=200, **params):
+        resp = self.client.get("/api/v1/estimates", params=params, auth=("u", "p"))
+        self.assertEqual(resp.status_code, status, resp.text)
+        return resp.json()
+
+    def test_project_shape_and_values(self):
+        self.set_budget(hourly=100.0)
+        scored = self.issue("Add dark mode")
+        self.score(scored, answers())
+        late = self.issue("Late one")
+        self.score(late, answers(), late=True)
+        self.issue("Never scored")
+        errored = self.issue("Broken one")
+        self.score(errored, error="decider down")
+        self.issue("Closed already", state="closed")
+        data = self.api(repo="ACME/Widgets")
+        self.assertEqual((data["repo"], data["project_id"]), ("acme/widgets", self.gh))
+        self.assertEqual(data["rate"], {"usd_per_mtok": 3.0, "source": "default"})
+        self.assertEqual(data["hourly"], {"rate": 100.0, "source": "project setting"})
+        self.assertEqual(data["accuracy"], {"finished": 0, "matched": 0, "share": None, "median_ratio": None})
+        by_ticket = {i["ticket"]: i for i in data["issues"]}
+        self.assertEqual(set(by_ticket), {"#100", "#101"})
+        issue = by_ticket["#100"]
+        self.assertEqual(issue["title"], "Add dark mode")
+        self.assertEqual(issue["url"], "https://github.com/acme/widgets/issues/1")
+        self.assertFalse(issue["late"])
+        self.assertTrue(issue["scored_at"])
+        self.assertEqual(issue["human_tier"], {"tier": "2", "p": 0.7})
+        self.assertEqual(issue["agent_tier"], {"tier": "3", "p": 0.6})
+        self.assertEqual((issue["implement_hours"], issue["review_hours"]), (2.5, 0.5))
+        self.assertEqual(issue["tokens"], {"expected": 447214, "low": 200000, "high": 1000000,
+                                           "source": "decider guess"})
+        self.assertEqual(issue["agent_cost_usd"], 1.34)
+        self.assertEqual((issue["human_cost_usd"], issue["review_cost_usd"], issue["net_saving_usd"]),
+                         (250.0, 50.0, 198.66))
+        self.assertTrue(by_ticket["#101"]["late"])
+        self.assertEqual(data["unscored"], [
+            {"ticket": "#102", "title": "Never scored", "url": "https://github.com/acme/widgets/issues/1",
+             "reason": "not yet scored"},
+            {"ticket": "#103", "title": "Broken one", "url": "https://github.com/acme/widgets/issues/1",
+             "reason": "decider down"}])
+
+    def test_costs_are_null_without_hourly_rate(self):
+        self.score(self.issue("Costs"), answers())
+        data = self.api(repo="acme/widgets")
+        self.assertEqual(data["hourly"], {"rate": None, "source": "not set"})
+        issue = data["issues"][0]
+        self.assertEqual(issue["agent_cost_usd"], 1.34)
+        for key in ("human_cost_usd", "review_cost_usd", "net_saving_usd"):
+            self.assertIsNone(issue[key], key)
+
+    def test_single_ticket(self):
+        ticket_id = self.issue("Add dark mode")
+        self.score(ticket_id, answers())
+        self.score(self.issue("Other"), answers())
+        for key in ("100", "#100", " #100 "):
+            data = self.api(repo="acme/widgets", ticket=key)
+            self.assertEqual((data["repo"], data["project_id"], data["ticket"]), ("acme/widgets", self.gh, "#100"))
+            self.assertEqual(data["tokens"]["expected"], 447214)
+            self.assertEqual(data["rate"]["source"], "default")
+            self.assertIsNone(data["reason"])
+            self.assertIsNone(data["actual"])
+            self.assertIsNone(data["review"])
+        self.issue("Never scored")
+        data = self.api(repo="acme/widgets", ticket="102")
+        self.assertEqual((data["ticket"], data["reason"]), ("#102", "not yet scored"))
+        self.assertIsNone(data["tokens"])
+
+    def test_finished_ticket_has_actual_and_review(self):
+        ticket_id = self.finished(500_000)                     # "#100", closed
+        self.pr(ticket_id, 5, 6, 2, 3, 100, 20)
+        data = self.api(repo="acme/widgets", ticket="#100")
+        self.assertEqual(data["tokens"]["expected"], 447214)   # the closed ticket still returns its estimate
+        self.assertEqual(data["actual"], {"tokens": 500000, "cost_usd": 0.01, "ratio": 1.12, "unpriced_calls": 0})
+        review = data["review"]
+        self.assertEqual(review["predicted_hours"], 0.5)
+        self.assertEqual(review["measured"], {"source": "prs", "hours": None, "merged": 1, "review_rounds": 2,
+                                              "review_comments": 3, "lines": 120, "hours_to_approval": 6.0})
+        with self.app.state.pool.connection() as conn:
+            queries.set_ticket_effort(conn, ticket_id, 1.5, None)
+        measured = self.api(repo="acme/widgets", ticket="100")["review"]["measured"]
+        self.assertEqual((measured["source"], measured["hours"]), ("hand", 1.5))
+        self.unpriced_call(ticket_id)
+        self.assertEqual(self.api(repo="acme/widgets", ticket="100")["actual"]["unpriced_calls"], 1)
+
+    def test_errors(self):
+        self.api(status=422)
+        self.api(status=422, repo="")
+        missing = self.api(status=404, repo="nobody/nothing")
+        self.assertIn("repo", missing["detail"])
+        self.score(self.issue("x"), answers())
+        missing = self.api(status=404, repo="acme/widgets", ticket="#999")
+        self.assertIn("ticket", missing["detail"])
+
+    def test_other_providers_and_github_preferred(self):
+        data = self.api(repo="gitlab.com/team/app")
+        self.assertEqual((data["project_id"], data["issues"], data["unscored"]), (self.other, [], []))
+        self.sql("INSERT INTO projects (provider, repo) VALUES ('unknown', 'acme/widgets')")
+        self.assertEqual(self.api(repo="acme/widgets")["project_id"], self.gh)
+
+
+def section(page: str, name: str) -> str | None:
+    found = re.search(rf'<section id="{name}">.*?</section>', page, re.S)
+    return found.group(0) if found else None
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class TicketPageTest(EstimatesCase):
+    def ticket_page(self, ticket_id, status=200):
+        resp = self.client.get(f"/tickets/{ticket_id}", auth=("u", "p"))
+        self.assertEqual(resp.status_code, status, resp.text)
+        return resp.text
+
+    def data(self, ticket_id):
+        with self.app.state.pool.connection() as conn:
+            return views.ticket_estimate(conn, self.app.state.settings, ticket_id)
+
+    def post_effort(self, ticket_id, data, auth=("u", "p"), headers=SAME_ORIGIN):
+        return self.client.post(f"/tickets/{ticket_id}/effort", data=data, auth=auth, headers=headers,
+                                follow_redirects=False)
+
+    def effort(self, ticket_id):
+        with self.app.state.pool.connection() as conn:
+            return queries.ticket_effort(conn, ticket_id)
+
+    def test_unworked_scored_ticket_shows_its_estimate(self):
+        ticket_id = self.issue("Add dark mode")
+        self.score(ticket_id, answers())
+        data = self.data(ticket_id)
+        self.assertEqual(data["current"]["tokens_source"], "decider guess")
+        self.assertIsNone(data["finished"])
+        page = self.ticket_page(ticket_id)
+        panel = section(page, "estimate")
+        self.assertIsNotNone(panel)
+        for text in ("3 (60%)", "2 (70%)", "447.2K", "200.0K", "1.00M", "decider guess", "$1.34", "default"):
+            self.assertIn(text, panel)
+        self.assertNotIn(">late<", panel)
+        self.assertIsNone(section(page, "actual"))
+        self.assertIsNone(section(page, "prs"))
+        self.assertIn("no usage in this period", page)     # the usage tables' empty state
+        self.ticket_page(999999, status=404)
+        self.assertIsNone(self.data(999999))
+
+    def test_unscored_ticket_says_why(self):
+        never = self.issue("Never scored")
+        self.assertIn("not yet scored", section(self.ticket_page(never), "estimate"))
+        errored = self.issue("Broken one")
+        self.score(errored, error="decider down")
+        data = self.data(errored)
+        self.assertIsNone(data["current"])
+        self.assertEqual(data["error"], "decider down")
+        self.assertIn("decider down", section(self.ticket_page(errored), "estimate"))
+
+    def test_late_score_is_marked(self):
+        ticket_id = self.issue("Late one")
+        self.score(ticket_id, answers(), late=True)
+        self.assertTrue(self.data(ticket_id)["current"]["late"])
+        self.assertIn(">late<", section(self.ticket_page(ticket_id), "estimate"))
+
+    def test_finished_ticket_baseline_vs_actual_and_pr_signals(self):
+        ticket_id = self.finished(500_000)
+        self.score(ticket_id, answers(tokens={">10M": 1.0}), late=True)   # a later late score: current, not baseline
+        self.pr(ticket_id, 5, 6, 2, 3, 100, 20)
+        self.pr(ticket_id, 6, 4, 1, 1, 10, 5)
+        data = self.data(ticket_id)
+        self.assertTrue(data["current"]["late"])
+        done = data["finished"]
+        expected = (200_000 * 1_000_000) ** 0.5
+        self.assertAlmostEqual(done["baseline"]["tokens"], expected)
+        self.assertFalse(done["baseline"]["late"])
+        self.assertEqual(done["tokens"], 500_000)
+        self.assertAlmostEqual(done["cost"], 0.01)
+        self.assertAlmostEqual(done["ratio"], 500_000 / expected)
+        review = done["review"]
+        self.assertAlmostEqual(review["predicted_hours"], 0.5)
+        self.assertEqual(review["source"], "prs")
+        self.assertIsNone(review["hours"])
+        self.assertEqual(review["prs"], {"merged": 2, "review_rounds": 3, "review_comments": 4, "lines": 135,
+                                         "hours_to_approval": 10.0})
+        self.assertEqual([p["pr_number"] for p in data["prs"]], [5, 6])
+        page = self.ticket_page(ticket_id)
+        actual = section(page, "actual")
+        self.assertIsNotNone(actual)
+        for text in ("447.2K", "500.0K", "$0.01", "1.12×", "0.5", "2 merged PRs", "3 review rounds",
+                     "4 review comments", "135 lines", "10.0 h"):
+            self.assertIn(text, actual)
+        prs = section(page, "prs")
+        self.assertIsNotNone(prs)
+        self.assertIn("#5", prs)
+        self.assertIn("120", prs)               # lines changed in PR 5
+        self.assertIn("6.0", prs)               # hours to first approval in PR 5
+        self.assertNotIn("partly unpriced", actual)
+
+    def test_partly_unpriced_actual_cost(self):
+        ticket_id = self.finished(500_000)
+        self.unpriced_call(ticket_id)
+        done = self.data(ticket_id)["finished"]
+        self.assertEqual(done["unpriced_calls"], 1)
+        self.assertIn("partly unpriced", section(self.ticket_page(ticket_id), "actual"))
+
+    def test_leave_one_out_when_own_tokens_are_only_in_global_history(self):
+        # The ticket is its project's only finished one, so the project history is too small and the global one
+        # (other projects plus the ticket itself) applies; the ticket must be left out of it.
+        others = [self.sql("INSERT INTO projects (provider, repo) VALUES ('github', %s) RETURNING project_id",
+                           f"acme/p{i}")["project_id"] for i in range(5)]
+        for i, project in enumerate(others):
+            self.finished(100_000 * (i + 1), project=project)   # 100K..500K, median 300K
+        ticket_id = self.finished(9_000_000)
+        done = self.data(ticket_id)["finished"]
+        self.assertEqual(done["baseline"]["tokens_source"], "history n=5 (all projects)")
+        self.assertEqual(done["baseline"]["tokens"], 300_000)
+        self.assertAlmostEqual(done["ratio"], 30.0)
+
+    def test_hand_entry_overrides_pr_signals(self):
+        ticket_id = self.finished(500_000)
+        self.pr(ticket_id, 5, 6, 2, 3, 100, 20)
+        with self.app.state.pool.connection() as conn:
+            queries.set_ticket_effort(conn, ticket_id, 2.25, 7.0)
+        review = self.data(ticket_id)["finished"]["review"]
+        self.assertEqual((review["source"], review["hours"]), ("hand", 2.25))
+        actual = section(self.ticket_page(ticket_id), "actual")
+        self.assertIn("2.25", actual)
+        self.assertIn("authoritative", actual)
+        self.assertNotIn("review rounds", actual)
+
+    def test_ticket_without_usage_renders(self):
+        ticket_id = self.issue("Nothing yet")
+        page = self.ticket_page(ticket_id)
+        self.assertIn("Nothing yet", page)
+        self.assertEqual(page.count("no usage in this period"), 3)
+        self.assertIn("$0.00", page)
+
+    def test_effort_post_saves_clears_and_deletes(self):
+        ticket_id = self.issue("Hours")
+        resp = self.post_effort(ticket_id, {"review_hours": "1.5", "by_hand_hours": "3"})
+        self.assertEqual(resp.status_code, 303, resp.text)
+        self.assertEqual(resp.headers["location"], f"/tickets/{ticket_id}?msg=effort-saved")
+        stored = self.effort(ticket_id)
+        self.assertEqual((stored["review_hours"], stored["by_hand_hours"]), (1.5, 3.0))
+        page = self.client.get(resp.headers["location"], auth=("u", "p")).text
+        effort = section(page, "effort")
+        self.assertIn("Hours saved.", page)
+        self.assertIn('value="1.5"', effort)
+        self.assertIn('value="3"', effort)
+        self.assertIn(stored["entered_at"].strftime("%Y-%m-%d"), effort)
+        self.assertEqual(self.post_effort(ticket_id, {"review_hours": "", "by_hand_hours": "3"}).status_code, 303)
+        stored = self.effort(ticket_id)
+        self.assertEqual((stored["review_hours"], stored["by_hand_hours"]), (None, 3.0))
+        self.assertEqual(self.post_effort(ticket_id, {"review_hours": " ", "by_hand_hours": ""}).status_code, 303)
+        self.assertIsNone(self.effort(ticket_id))
+        self.assertEqual(self.post_effort(999999, {"review_hours": "1"}).status_code, 404)
+
+    def test_effort_post_validates(self):
+        ticket_id = self.issue("Hours")
+        with self.app.state.pool.connection() as conn:
+            queries.set_ticket_effort(conn, ticket_id, 1.0, None)
+        for bad in ("abc", "-1", "1000.5", "nan", "inf", "1_0", "\u0661", "1e2", "+1", ".5"):
+            resp = self.post_effort(ticket_id, {"review_hours": "2", "by_hand_hours": bad})
+            self.assertEqual(resp.status_code, 400, bad)
+            self.assertIn("1,000", resp.text)
+            self.assertIn("Hours", resp.text)
+            self.assertEqual(self.effort(ticket_id)["review_hours"], 1.0)
+        self.assertEqual(self.post_effort(ticket_id, {"review_hours": "0", "by_hand_hours": "1000"}).status_code,
+                         303)
+        self.assertEqual(self.post_effort(ticket_id, {"review_hours": "-0", "by_hand_hours": " 2.50 "}).status_code,
+                         303)
+        stored = self.effort(ticket_id)
+        self.assertEqual((repr(stored["review_hours"]), stored["by_hand_hours"]), ("0.0", 2.5))
+
+    def test_effort_post_auth(self):
+        ticket_id = self.issue("Hours")
+        data = {"review_hours": "1"}
+        self.assertEqual(self.post_effort(ticket_id, data, auth=None).status_code, 401)
+        self.assertEqual(self.post_effort(ticket_id, data, auth=("u", "wrong")).status_code, 401)
+        for headers in ({}, {"Origin": "https://evil.example"}, {"Referer": "https://evil.example/x"}):
+            self.assertEqual(self.post_effort(ticket_id, data, headers=headers).status_code, 403, headers)
+        self.assertIsNone(self.effort(ticket_id))
+        self.assertIn("<form", section(self.ticket_page(ticket_id), "effort"))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ReadOnlyTicketTest(EstimatesCase):
+    password = None
+
+    def test_effort_is_read_only_without_password(self):
+        ticket_id = self.issue("Hours")
+        resp = self.client.post(f"/tickets/{ticket_id}/effort", data={"review_hours": "1"}, headers=SAME_ORIGIN)
+        self.assertEqual(resp.status_code, 403)
+        page = self.client.get(f"/tickets/{ticket_id}")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn("<form", page.text)
+        self.assertIn("read-only", section(page.text, "effort"))
+
+
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
 class SettingsWithoutSecretKeyTest(SettingsCase):
     secret_key = None
@@ -443,6 +1086,12 @@ class ReadOnlySettingsTest(SettingsCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn("read-only", page.text)
         self.assertNotIn("<form", page.text)
+        page = self.client.get("/settings")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("read-only", page.text)
+        self.assertNotIn("<form", page.text)
+        self.assertEqual(self.client.post("/settings", data={"hourly_rate": "5"}, headers=SAME_ORIGIN).status_code,
+                         403)
         for action in SETTINGS_ACTIONS:
             resp = self.client.post(f"/projects/{self.gh}/settings/{action}", data={"enabled": "1"},
                                     headers=SAME_ORIGIN)

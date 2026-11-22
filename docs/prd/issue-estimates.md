@@ -33,6 +33,10 @@ repo has enough finished tickets, a classifier trained on actual consumption tak
   saw, and the versions that produced it. Scores are append-only (history).
 - **Baseline score**: the last score taken before the ticket's first usage row (`recorded_at`). It is the
   prediction every comparison uses. A ticket with usage is never re-scored, so the baseline is fixed.
+- **Late score**: an open ticket that already had usage before it was ever scored (typically work in progress when
+  estimates were turned on) gets exactly one score against the current code, flagged `late`. It gives the ticket
+  an estimate, but it is never a baseline: it is excluded from estimate-vs-actual comparisons and from classifier
+  training, because the code may already contain part of the fix. It is never re-scored.
 - **Finished ticket**: provider state `closed` and no usage for 7 days. Reopening removes it from the finished
   set until both hold again. Finished tickets with less than 10K total tokens are excluded from token labels.
 
@@ -112,6 +116,9 @@ stored as tokens and priced at display time.
       last context changed (blob sha); `scorer_version` changed; or its last score is 30+ days old. Never-scored
       issues go first; at most `SCORE_MAX_ISSUES` per pass.
 - [ ] A ticket with any usage is never re-scored, and its baseline score is retrievable.
+- [ ] An open ticket with usage and no successful score gets one late score (`late = true`), scored after
+      untouched never-scored issues; late scores are never baselines and are never re-scored.
+- [ ] The server logs each pass's summary and per-project outcome at INFO (`LOG_LEVEL`), never a token.
 - [ ] A score stores all question answers with probabilities, features, retriever, context files and symbols,
       repo commit, decider model and `scorer_version`.
 - [ ] A failure on one issue (decider error, CodeGraph crash, bad issue text) is saved on that issue's score
@@ -122,16 +129,60 @@ stored as tokens and priced at display time.
 
 ### Stage 2: portal and API
 
-- [ ] An Estimates view lists open issues of a project with tiers, implement/review hours, human cost (hours ×
-      `HOURLY_RATE`, per project, global default), expected agent cost with range and source, and net saving
-      (human cost − agent cost − review cost), sortable by net saving.
-- [ ] The ticket page shows an estimate-vs-actual panel for finished tickets: baseline prediction vs actual tokens,
-      predicted vs measured review effort, plus per-repo accuracy.
-- [ ] PR signals (review rounds, review comments, lines changed, time to first approval) are collected for finished
-      tickets via linked PRs; a missing PR-read permission is reported, not fatal.
-- [ ] Optional hand-entered "actual review hours" and "hours by hand" fields on the ticket page (write-protected
-      like stage 1); hand entries override PR signals. The portal shows how many finished tickets have them.
-- [ ] `GET /api/v1/estimates?repo=&ticket=` returns the estimate, its source and range.
+Decided for stage 2: one dashboard login keeps full access (no viewer/admin split). Money is USD.
+
+Definitions:
+- **Expected hours** = Σ p(bucket) × bucket midpoint, midpoints `<1h` 0.5, `1-4h` 2.5, `4h-1d` 6, `1-3d` 16,
+  `>3d` 32 (8-hour days).
+- **Human cost** = expected implement hours × hourly rate. **Review cost** = expected review hours × hourly rate.
+  **Agent cost** = expected tokens × rate. **Net saving** = human cost − agent cost − review cost.
+- **Budget pricing**: a budget model and a blended rate in USD per 1M tokens. The rate used is the first of:
+  project setting → global setting → the project's observed blended rate (Σ `cost_usd` ÷ Σ tokens over the last
+  90 days, needs ≥ 1M priced tokens) → the observed rate across all projects (same rule) → `DEFAULT_USD_PER_MTOK`
+  (default 3). The hourly rate is project setting → global setting; when neither is set, cost and saving columns
+  say "set an hourly rate" instead of a number.
+- **Finished ticket** as defined above, plus: it has a non-late baseline score and ≥ 10K tokens.
+- **Decider guess** details: the open buckets are closed at half the first boundary and twice the last, both for
+  the geometric midpoints and for the reported range; probabilities are normalized over the known options; ties
+  between equally short 80 % spans go to the one with more probability, then the lower one. History quartiles use
+  linear interpolation. Most-probable ties go to the smallest option.
+
+Criteria:
+- [ ] A global `/settings` page (linked from the dashboard header) and a "Budgeting" section on each project's
+      settings page let the dashboard user set budget model, rate and hourly rate. The model field offers the models
+      seen in usage (global: all projects; project: that project) and accepts free text; choosing a model prefills
+      its observed blended rate, which stays editable. Project fields left blank inherit the global ones. Writes use
+      the stage-1 `editor` protection.
+      *As built:* prefill only offers rates for models with ≥ 1M priced tokens in the last 90 days, and never
+      overwrites a rate the user typed.
+      *As built:* the `/settings` link is the `global` entry of the "settings:" line under the dashboard's filters,
+      next to the per-project settings and estimates links, not in the page's top bar.
+- [ ] A project Estimates view lists the project's open issues (including issues with no usage) with: tiers (most
+      probable + probability), expected implement and review hours, human cost, review cost, expected agent tokens
+      with range, agent cost, net saving, the token estimate's source (`history n=12` / `decider guess`) and the
+      rate's source, and a "late" marker for late scores. Sortable by net saving, agent cost and tier. Issues
+      without a successful score show why (not yet scored / last error).
+      *As built:* the rate (and hourly rate) and their sources are shown once in the view's header, since one rate
+      applies to the whole project; the per-row source column is the token source (`history n=12 (project)` /
+      `history n=12 (all projects)` / `decider guess`). The API repeats the rate source at the top level.
+- [ ] Expected tokens use history (median and p25-p75 of finished tickets with the same most-probable agent tier:
+      project when it has ≥ 5, else all projects when ≥ 5) and fall back to the decider guess (probability-weighted
+      geometric midpoints of the token buckets; range = smallest contiguous bucket span covering 80 %).
+- [ ] Every ticket page (reachable from the Estimates view, including unworked issues) shows the current estimate.
+      For finished tickets it also shows baseline prediction vs actual tokens and cost, and predicted vs measured
+      review effort. The Estimates view header shows per-repo accuracy over finished tickets (share whose actual
+      token bucket equals the baseline's most probable bucket; median actual ÷ expected tokens).
+- [ ] PR signals (linked merged PRs; per PR: review rounds, review comments, lines changed, time from opened to
+      first approval) are collected for finished tickets and shown on the ticket page; a token without Pull requests
+      read access is reported on the project settings page, not fatal.
+      *As built:* "linked" means the issue timeline's `cross-referenced` events, which include merged PRs that
+      merely mention the issue, not only those that close it. Only the project's own token is reported on the
+      settings page (cleared after a successful fetch with it); a global `GITHUB_TOKEN` without access is logged.
+- [ ] Optional hand-entered "actual review hours" and "hours by hand" on the ticket page (editor-protected, with
+      entered-at time); hand entries are shown as authoritative over PR signals. The Estimates view shows how many
+      finished tickets have them (either field counts).
+- [ ] `GET /api/v1/estimates?repo=&ticket=` (dashboard login) returns, per open issue or for one ticket, the
+      estimate fields above with sources and ranges, as JSON.
 
 ### Stage 3: classifier
 

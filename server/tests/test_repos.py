@@ -22,19 +22,40 @@ def git(cwd, *args):
     return out.stdout.strip()
 
 
+def bare_and_work(root: Path, files: dict[str, str]) -> tuple[Path, Path]:
+    """A bare repo `root/remote.git` and a work tree `root/work` with `files` committed and pushed to it. The work
+       tree has no remote configured (pushes name the bare repo's path), so a copied pair works the same."""
+    remote, work = root / "remote.git", root / "work"
+    git(root, "init", "-q", "--bare", "-b", "main", str(remote))
+    git(root, "init", "-q", "-b", "main", str(work))
+    for path, text in files.items():
+        (work / path).write_text(text, encoding="utf-8")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "first")
+    git(work, "push", "-q", str(remote), "HEAD:main")
+    return remote, work
+
+
+def copy_tree(src: Path, dest: Path) -> Path:
+    """Copies a fixture built once per class (git calls cost about 0.1 s each on Windows)."""
+    shutil.copytree(src, dest)
+    return dest
+
+
 @unittest.skipUnless(GIT, "git is not on PATH")
 class ReposTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(repos.remove_tree, cls.template)
+        bare_and_work(cls.template, {"a.py": "print('a')\n", "b.py": "print('b')\n"})
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(repos.remove_tree, self.tmp)
-        self.remote = self.tmp / "remote.git"
-        self.work = self.tmp / "work"
+        self.remote = copy_tree(self.template / "remote.git", self.tmp / "remote.git")
+        self.work = copy_tree(self.template / "work", self.tmp / "work")
         self.data = self.tmp / "data"
-        git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.remote))
-        git(self.tmp, "init", "-q", "-b", "main", str(self.work))
-        (self.work / "a.py").write_text("print('a')\n")
-        (self.work / "b.py").write_text("print('b')\n")
-        self.commit("first")
         self.url = self.remote.as_uri()
 
     def commit(self, msg):

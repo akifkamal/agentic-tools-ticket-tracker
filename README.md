@@ -154,6 +154,7 @@ ticket, per project.
 
 To run it, see [Development setup](#development-setup) or [Production deployment](#production-deployment).
 The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` returns the same numbers as JSON.
+`GET /api/v1/estimates` returns issue estimates (see "Issue estimates" below).
 
 **Server settings** (environment variables, or `server/.env` when using Compose):
 
@@ -161,7 +162,7 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 |---|---|
 | `DATABASE_URL` | Postgres connection string (set by the compose file) |
 | `API_KEYS` | comma-separated `name:key` pairs that clients authenticate with. A client is bound to the key it first synced with, and other keys can't write as it. Once that key is removed from the list, the client's next key takes it over |
-| `GITHUB_TOKEN` | token used to look tickets up. Required for private repos: a fine-grained token with "Issues: read-only" on them |
+| `GITHUB_TOKEN` | token used to look tickets up. Required for private repos: a fine-grained token with "Issues: read-only" on them ("Pull requests: read-only" too for PR signals) |
 | `DASHBOARD_USER`, `DASHBOARD_PASSWORD` | optional basic auth for the dashboard and the summary API |
 | `VALIDATE_INTERVAL_SECONDS` | how often the background validator runs (default `60`; `0` turns it off) |
 | `GITHUB_API_URL` | GitHub API base URL (default `https://api.github.com`) |
@@ -176,6 +177,8 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `SCORE_MAX_ISSUES` | issues scored per pass, across all projects (default `100`) |
 | `SCORE_MAX_REPO_MB` | larger clones are skipped and flagged (default `500`) |
 | `AGENT_TOKEN_BUCKETS` | bucket boundaries for the agent-token question (default `200K,1M,3M,10M`) |
+| `DEFAULT_USD_PER_MTOK` | blended USD per 1M tokens for agent cost when no rate is set or observed (default `3`) |
+| `LOG_LEVEL` | level of the server's own log lines (scoring and validation) in `docker compose logs api` (default `INFO`) |
 | `SCORE_DATA_DIR`, `CODEGRAPH_BIN` | where clones live (default `/data/repos`) and the CodeGraph binary (default `codegraph`) |
 
 **How clients sync.** Set `sync_url` and `sync_api_key` in the client config (see
@@ -214,14 +217,15 @@ and an agent, hours, token buckets, and yes/no questions such as "needs a migrat
 the issue text (no comments), the files it names, and the five files a code-aware BM25 search ranks highest,
 with caller counts from [CodeGraph](https://github.com/colbymchenry/codegraph). Answers are stored with their
 probabilities as history. Nothing leaves the server: the decider and CodeGraph run locally, and CodeGraph's
-telemetry is turned off. There is no estimates view yet; scores are in the `ticket_scores` table.
+telemetry is turned off. Scores are turned into hours, tokens and costs on an Estimates view, on each ticket's
+page and through an API (below).
 
 - **Opt-in per project.** The project's settings page (the `settings:` links under the dashboard's filters list
   every GitHub project, with or without usage) shows the last pass, issues scored and the last error. Turning estimates off deletes the clone and keeps the scores.
   Settings can only be changed when `DASHBOARD_PASSWORD` is set, after logging in, and from the dashboard's own
   origin.
 - **Per-project token.** Optional; `GITHUB_TOKEN` is the fallback. A fine-grained token with "Contents:
-  read-only" (to clone) and "Issues: read-only" (later stages will also need "Pull requests: read-only"). It is
+  read-only" (to clone), "Issues: read-only" and "Pull requests: read-only" (for PR signals). It is
   checked when saved, and the page lists any permission it lacks. It's stored encrypted with `SECRET_KEY` and
   shown only as a hint like `ghp_...a1b2`. `SECRET_KEY` is hashed with plain SHA-256, not a slow key-derivation
   function, so use a long random value (`python -c "import secrets; print(secrets.token_urlsafe(32))"`), not a
@@ -240,6 +244,92 @@ telemetry is turned off. There is no estimates view yet; scores are in the `tick
 
   For a GPU, add `-f server/docker-compose.gpu.yml` to every `docker compose` command (needs the NVIDIA
   container toolkit). The decider's tier answers are soft and coarse; treat them as advisory.
+- **What the tiers mean.** Each issue gets two tiers from 1 to 5. The decider picks one option per question and
+  returns a probability for each, so a tier is shown as the most probable option with its probability (`3, p
+  0.44`). The option text below is exactly what the decider is given (`server/app/questions.py`; changing any of it
+  re-versions the scores, so every issue is scored again).
+
+  | Tier | Human tier: complexity for a developer who knows the codebase | Agent tier: difficulty for an autonomous coding agent |
+  |---|---|---|
+  | 1 | trivial: minutes, a one-line or text-only change | trivial: a single obvious edit, done in one step |
+  | 2 | easy: an hour or two, a small local change | easy: a few edits in files the issue points to |
+  | 3 | moderate: about a day, several related changes | moderate: needs exploring the code and running tests |
+  | 4 | hard: several days, design work across components | hard: many files, unclear approach, several iterations |
+  | 5 | very hard: weeks, architectural or cross-cutting work | very hard: likely to fail or need heavy human guidance |
+
+  The two scales are separate on purpose: a tedious change across 30 files can be human tier 3 but agent tier 2,
+  and a vague two-line UI bug the reverse. The human tier is for reading; the hour questions (`implement_hours`,
+  `review_hours`: `<1h`, `1-4h`, `4h-1d`, `1-3d`, `>3d`) drive the human and review costs. The agent tier groups
+  finished tickets for the token history, so it decides which past tickets an issue's token estimate comes from.
+  A probability near 0.2 on every option means the decider couldn't tell, not that the issue is tier 3.
+- **Estimates view.** `/projects/{id}/estimates` (the `estimates` links next to each project under the dashboard's
+  filters, and on its settings page) lists the project's open issues, worked on or not, sortable by net saving,
+  agent cost or tier. Each row has the most probable human and agent tier with its probability, expected implement
+  and review hours, human cost, review cost, expected agent tokens with a range, agent cost, net saving, where the
+  token figure came from, and a `late` marker for issues scored after work started. Issues without a successful
+  score say why (not yet scored, or the last error). The header shows the rate and hourly rate in use with their
+  sources, the repo's accuracy over finished tickets (share whose actual token bucket matched the baseline's most
+  probable one, and the median of actual ÷ expected tokens), and how many finished tickets have hand-entered
+  hours (review or by hand). A finished ticket is closed, has had no usage for 7 days, used at least 10K tokens and has a non-late
+  baseline score.
+  - Hours are the probability-weighted midpoints of the hour buckets (`<1h` 0.5, `1-4h` 2.5, `4h-1d` 6, `1-3d`
+    16, `>3d` 32). Human cost = implement hours × hourly rate, review cost = review hours × hourly rate, agent
+    cost = tokens × rate, net saving = human − agent − review cost.
+  - Tokens come from history once at least 5 finished tickets share the issue's most probable agent tier: the
+    median and p25-p75 of their actual tokens, from the project if it has 5, else from all projects (`history n=12
+    (project)`). Otherwise it's the `decider guess`: probability-weighted geometric midpoints of the token
+    buckets, with the smallest run of buckets covering 80 % as the range.
+- **Ticket page panels.** Every ticket page shows its current estimate. A finished ticket also shows its baseline
+  prediction against actual tokens and cost, predicted against measured review hours, and its merged PRs. When
+  some of the ticket's calls had no price, the actual cost is marked "partly unpriced" (a lower bound).
+- **Budgeting.** `/settings` (the `global` link under the dashboard's filters) and a "budgeting" section on each
+  project's settings page take a budget model, a rate in USD per 1M tokens and an hourly rate in USD. The model
+  field suggests the models seen in usage (all projects on `/settings`, that project on its page) and accepts free
+  text; picking a listed model fills in its observed rate, which stays editable. Only models with at least 1M
+  priced tokens in the last 90 days have an observed rate to offer, and the prefill never overwrites a rate you
+  typed (it only replaces an empty field or its own earlier prefill). Project fields left blank inherit
+  the global ones, and the placeholders show what applies. The rate used is the first of: project setting, global
+  setting, the project's observed blended rate (cost ÷ tokens of priced usage over the last 90 days, once there
+  are at least 1M priced tokens), the same across all projects, then `DEFAULT_USD_PER_MTOK`. The hourly rate is
+  the project setting, then the global one; with neither, the cost and saving columns say "set an hourly rate".
+  Writes need the same login and origin as the other settings.
+- **PR signals.** For finished GitHub tickets, the validator loop collects the merged PRs in the same repo that
+  reference the issue (its timeline's cross-references), five tickets per pass, refreshed weekly: review rounds,
+  review comments, lines changed and hours from opening to first approval. It uses the project token, else
+  `GITHUB_TOKEN`. A token without "Pull requests: read-only" doesn't stop anything: when it is the project's own
+  token, the project's settings page lists "pull requests" among what the token can't read (cleared again after
+  a successful fetch); when it is `GITHUB_TOKEN`, the server log says so. A rate limit (429, `Retry-After`, or no
+  requests left) stops the pass until the next one; any other failure skips that ticket for a week. The
+  cross-references include PRs that merely mention the issue, not only those that close it.
+- **Hand-entered hours.** The ticket page has an optional form for actual review hours and hours by hand (blank
+  clears; saved with the time entered; same write protection as settings). A hand entry is shown as
+  authoritative over the PR signals.
+- **Estimates API.** `GET /api/v1/estimates?repo=owner/name` (dashboard login) returns the same figures for every
+  open issue as JSON, sorted by net saving; add `&ticket=42` (or `%2342`) for one ticket, open or not, which for a
+  finished ticket also includes `actual` (with `unpriced_calls`, the calls without a cost) and `review`
+  (`measured.source` is `hand` or `prs`). An unknown repo or ticket is a 404.
+
+  ```
+  curl -u "$DASHBOARD_USER:$DASHBOARD_PASSWORD" "https://tracker.example.com/api/v1/estimates?repo=acme/widgets"
+  ```
+
+  ```json
+  {
+    "repo": "acme/widgets", "project_id": 3,
+    "rate": {"usd_per_mtok": 2.41, "source": "observed (project)"},
+    "hourly": {"rate": 90.0, "source": "global setting"},
+    "accuracy": {"finished": 14, "matched": 6, "share": 0.43, "median_ratio": 1.38},
+    "issues": [{
+      "ticket": "#42", "title": "Export to CSV", "url": "https://github.com/acme/widgets/issues/42",
+      "late": false, "scored_at": "2026-11-20T03:12:09Z",
+      "human_tier": {"tier": "3", "p": 0.61}, "agent_tier": {"tier": "2", "p": 0.55},
+      "implement_hours": 4.3, "review_hours": 1.1,
+      "tokens": {"expected": 820000, "low": 410000, "high": 1500000, "source": "history n=9 (project)"},
+      "agent_cost_usd": 1.98, "human_cost_usd": 387.0, "review_cost_usd": 99.0, "net_saving_usd": 286.02
+    }],
+    "unscored": [{"ticket": "#57", "title": "Dark mode", "url": "...", "reason": "not yet scored"}]
+  }
+  ```
 
 **Providers.** GitHub is built in. Other trackers plug in as a `Provider` subclass in
 `server/app/providers/` (see `github.py`). A provider recognises its remotes, normalises ticket keys and

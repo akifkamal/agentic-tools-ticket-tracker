@@ -13,7 +13,92 @@
   {% if ticket.validation_error %} · {{ ticket.validation_error }}{% endif %}
 </div>
 
-<div class="tiles" style="margin-top:16px">
+{% if message %}<p class="panel" style="color:var(--ok);margin-top:16px">{{ message }}</p>{% endif %}
+{% if error %}<p class="panel" style="color:var(--bad);margin-top:16px">{{ error }}</p>{% endif %}
+
+{% from "_macros.html" import hours, money, tier %}
+{% macro tokens_or_dash(e) %}{% if e.tokens is none %}<span class="muted">—</span>{% else %}{{ e.tokens | tokens }}{% endif %}{% endmacro %}
+
+<section id="estimate">
+<h2>estimate</h2>
+{% set cur = est.current %}
+{% if cur %}
+<div class="tiles">
+  <div class="panel tile"><div class="label">Agent tier</div><div class="value">{{ tier(cur.agent_tier, cur.agent_tier_p) }}</div>
+    <div class="muted">human tier {{ tier(cur.human_tier, cur.human_tier_p) }}</div></div>
+  <div class="panel tile"><div class="label">Expected tokens</div><div class="value">{{ tokens_or_dash(cur) }}</div>
+    <div class="muted">{% if cur.tokens is not none %}{{ cur.tokens_low | tokens }}–{{ cur.tokens_high | tokens }} · {% endif %}{{ cur.tokens_source }}</div></div>
+  <div class="panel tile"><div class="label">Agent cost</div>
+    <div class="value">{% if cur.agent_cost is none %}—{% else %}{{ cur.agent_cost | usd }}{% endif %}</div>
+    <div class="muted">{{ cur.rate | usd }} per 1M tokens · {{ cur.rate_source }}</div></div>
+  <div class="panel tile"><div class="label">Hours</div><div class="value">{{ hours(cur.implement_hours) }}</div>
+    <div class="muted">implement · review {{ hours(cur.review_hours) }}</div></div>
+  <div class="panel tile"><div class="label">Human cost</div><div class="value">{{ money(cur.human_cost, est.hourly) }}</div>
+    <div class="muted">review {{ money(cur.review_cost, est.hourly) }}{% if est.hourly is not none %} · {{ est.hourly | usd }}/h, {{ est.hourly_source }}{% endif %}</div></div>
+  <div class="panel tile"><div class="label">Net saving</div><div class="value">{{ money(cur.net_saving, est.hourly) }}</div>
+    <div class="muted">human − agent − review</div></div>
+</div>
+<p class="comment">scored {{ cur.scored_at.strftime("%Y-%m-%d %H:%M UTC") }}{% if cur.late %} <span class="badge pending" title="scored after work on the ticket started">late</span>{% endif %}</p>
+{% elif est.error %}
+<p class="panel" style="color:var(--bad)">no estimate: last error: {{ est.error }}</p>
+{% else %}
+<p class="panel muted">no estimate: not yet scored</p>
+{% endif %}
+</section>
+
+{% set done = est.finished %}
+{% if done %}
+<section id="actual">
+<h2>estimate vs actual</h2>
+<div class="tiles">
+  <div class="panel tile"><div class="label">Tokens</div><div class="value">{{ done.tokens | tokens }}</div>
+    <div class="muted">baseline {{ tokens_or_dash(done.baseline) }} · {{ done.baseline.tokens_source }}</div></div>
+  <div class="panel tile"><div class="label">Actual ÷ expected</div>
+    <div class="value">{% if done.ratio is none %}—{% else %}{{ "%.2f" % done.ratio }}×{% endif %}</div>
+    <div class="muted">tokens, against the baseline score</div></div>
+  <div class="panel tile"><div class="label">Cost</div>
+    <div class="value">{% if done.cost is none %}—{% else %}{{ done.cost | usd }}{% endif %}</div>
+    <div class="muted">{% if done.unpriced_calls %}partly unpriced ({{ done.unpriced_calls }} calls without a cost) · {% endif %}baseline {% if done.baseline.agent_cost is none %}—{% else %}{{ done.baseline.agent_cost | usd }}{% endif %}</div></div>
+  <div class="panel tile"><div class="label">Review hours</div>
+    {% if done.review.source == "hand" %}
+    <div class="value">{{ "%g" % done.review.hours }}</div>
+    <div class="muted">hand entry (authoritative) · predicted {{ hours(done.review.predicted_hours) }}</div>
+    {% else %}
+    <div class="value">{{ hours(done.review.predicted_hours) }}</div>
+    <div class="muted">predicted · no hand entry</div>
+    {% endif %}</div>
+</div>
+{% if done.review.source != "hand" %}
+{% set s = done.review.prs %}
+<p class="comment">pr signals: {{ s.merged }} merged PRs · {{ s.review_rounds }} review rounds · {{ s.review_comments }} review comments · {{ s.lines }} lines changed · {% if s.hours_to_approval is none %}no approvals{% else %}{{ "%.1f" % s.hours_to_approval }} h opened → first approval{% endif %}</p>
+{% endif %}
+</section>
+{% endif %}
+
+{% if est.prs %}
+<section id="prs">
+<h2>pull requests</h2>
+<div class="panel table-wrap">
+<table>
+  <thead><tr><th>PR</th><th>Merged</th><th class="num">Review rounds</th><th class="num">Review comments</th>
+    <th class="num">Lines changed</th><th class="num">Hours to approval</th></tr></thead>
+  <tbody>
+  {% for p in est.prs %}
+    <tr><td>{% if ticket.project_url %}<a href="{{ ticket.project_url }}/pull/{{ p.pr_number }}">#{{ p.pr_number }}</a>{% else %}#{{ p.pr_number }}{% endif %}</td>
+      <td>{{ p.merged_at.strftime("%Y-%m-%d") if p.merged_at else "—" }}</td>
+      <td class="num">{{ p.review_rounds if p.review_rounds is not none else "—" }}</td>
+      <td class="num">{{ p.review_comments if p.review_comments is not none else "—" }}</td>
+      <td class="num">{{ p.lines if p.lines is not none else "—" }}</td>
+      <td class="num">{{ hours(p.hours_to_approval) }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+</section>
+{% endif %}
+
+<h2>usage</h2>
+<div class="tiles">
   <div class="panel tile"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>
   <div class="panel tile"><div class="label">Tokens</div><div class="value">{{ totals.tokens | tokens }}</div></div>
   <div class="panel tile"><div class="label">Model calls</div><div class="value">{{ totals.calls }}</div></div>
@@ -46,4 +131,29 @@
 {{ usage_table(users, ("user_name", "User"), ("host", "Host")) }}
 <h2>by day</h2>
 {{ usage_table(days, ("day", "Day"), none) }}
+
+<section id="effort">
+<h2>hand-entered hours</h2>
+{% set effort = est.effort %}
+<div class="panel">
+  <p style="margin-top:0" class="muted">{% if effort %}entered {{ effort.entered_at.strftime("%Y-%m-%d %H:%M UTC") }} · shown as authoritative over PR signals{% else %}nothing entered yet{% endif %}</p>
+  {% if can_edit %}
+  {% set typed = effort_form or {} %}
+  {% macro stored(key) %}{% if key in typed %}{{ typed[key] }}{% elif effort and effort[key] is not none %}{{ effort[key] | number }}{% endif %}{% endmacro %}
+  <form method="post" action="/tickets/{{ ticket.ticket_id }}/effort" style="display:flex;flex-direction:column;gap:10px;max-width:560px">
+    <label style="display:flex;flex-direction:column;gap:4px" class="muted">actual review hours
+      <input name="review_hours" inputmode="decimal" autocomplete="off" value="{{ stored('review_hours') }}" placeholder="blank: none">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px" class="muted">hours by hand
+      <input name="by_hand_hours" inputmode="decimal" autocomplete="off" value="{{ stored('by_hand_hours') }}" placeholder="blank: none">
+    </label>
+    <span class="comment">0 to 1,000 hours; blank clears a field, both blank removes the entry</span>
+    <div><button type="submit">save</button></div>
+  </form>
+  {% else %}
+  <p class="comment" style="margin:0">read-only: set DASHBOARD_PASSWORD on the server to enter hours</p>
+  {% if effort %}<p style="margin-bottom:0">review {{ effort.review_hours | number if effort.review_hours is not none else "—" }} h · by hand {{ effort.by_hand_hours | number if effort.by_hand_hours is not none else "—" }} h</p>{% endif %}
+  {% endif %}
+</div>
+</section>
 {% endblock %}

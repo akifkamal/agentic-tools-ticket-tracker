@@ -102,3 +102,41 @@ CREATE TABLE IF NOT EXISTS ticket_scores (
     error           text
 );
 CREATE INDEX IF NOT EXISTS ticket_scores_ticket_time ON ticket_scores (ticket_id, scored_at);
+-- A late score was taken after the ticket's first usage (it had none before): never a baseline, never re-scored.
+ALTER TABLE ticket_scores ADD COLUMN IF NOT EXISTS late boolean NOT NULL DEFAULT false;
+
+-- Budgeting (stage 2 of docs/prd/issue-estimates.md). Global values: keys budget_model, usd_per_mtok, hourly_rate.
+CREATE TABLE IF NOT EXISTS app_settings (
+    key         text PRIMARY KEY,
+    value       text,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+-- Per-project overrides; NULL inherits the global setting.
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS budget_model text;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS usd_per_mtok double precision;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS hourly_rate double precision;
+
+-- Hand-entered effort for a ticket; authoritative over PR signals. NULL hours = not entered.
+CREATE TABLE IF NOT EXISTS ticket_effort (
+    ticket_id      integer PRIMARY KEY REFERENCES tickets,
+    review_hours   double precision,
+    by_hand_hours  double precision,
+    entered_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- Merged pull requests linked to a ticket's issue, with their review signals as last fetched from GitHub.
+CREATE TABLE IF NOT EXISTS ticket_prs (
+    ticket_id          integer NOT NULL REFERENCES tickets,
+    pr_number          integer NOT NULL,
+    merged_at          timestamptz,
+    opened_at          timestamptz,
+    first_approved_at  timestamptz,
+    review_rounds      integer,
+    review_comments    integer,
+    additions          integer,
+    deletions          integer,
+    fetched_at         timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (ticket_id, pr_number)
+);
+-- When the ticket's PRs were last collected (NULL = never).
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS prs_fetched_at timestamptz;

@@ -2,7 +2,7 @@
 {% block title %}{{ project.repo }} settings{% endblock %}
 {% block crumb %}dashboard/{{ project.repo }}/settings{% endblock %}
 {% block content %}
-<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}">cd ..</a> · {{ project.provider }}</div>
+<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}">cd ..</a> · {{ project.provider }}{% if estimable %} · <a href="/projects/{{ project.project_id }}/estimates">estimates</a>{% endif %}</div>
 <h1>{% if project.web_url %}<a href="{{ project.web_url }}">{{ project.repo }}</a>{% else %}{{ project.repo }}{% endif %} · settings</h1>
 <div class="comment">{% if can_edit %}changes need the dashboard login{% else %}read-only: set DASHBOARD_PASSWORD on the server to change settings{% endif %}</div>
 
@@ -22,13 +22,20 @@
   {% endif %}
 </div>
 
+<h2>budgeting</h2>
+<p class="comment">blank fields inherit the <a href="/settings">global settings</a></p>
+{% include "_budget.html" %}
+
 <h2>last scoring pass</h2>
 <div class="panel">
   {% if scan %}
   <table>
     <tbody>
-    {% for key, value in scan | dictsort %}
+    {% for key, value in scan | dictsort if key != "late" %}
       <tr><td class="muted">{{ key | replace("_", " ") }}</td><td class="title">{{ value }}</td></tr>
+      {% if key == "scored" and "late" in scan %}
+      <tr><td class="muted">late</td><td class="title">{{ scan.late }}</td></tr>
+      {% endif %}
     {% endfor %}
     </tbody>
   </table>
