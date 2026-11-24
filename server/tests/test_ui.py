@@ -638,7 +638,7 @@ class TicketPageUxTest(EstimatesCase):
         page = self.page(**self.OCTOBER)
         summary = section(page, "summary")
         self.assertRegex(summary, r'<div class="label">Turns</div><div class="value">2</div>\s*'
-                                  r'<div class="muted">1 session (subagents not counted) · 1h 05m session time · all time</div>')
+                                  r'<div class="muted">1 session \(subagents not counted\) · 1h 05m session time · all time</div>')
         self.assertRegex(section(page, "usage"), r'<div class="label">Turns</div><div class="value">0</div>')
         usage_tiles = section(self.page(start="2026-11-01", end="2026-11-30"), "usage")
         self.assertRegex(usage_tiles, r'<div class="label">Turns</div><div class="value">2</div>')
