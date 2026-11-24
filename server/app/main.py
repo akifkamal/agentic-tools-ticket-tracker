@@ -9,6 +9,7 @@ import hmac
 import logging
 import math
 import re
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -53,6 +54,16 @@ def fmt_tokens(n) -> str:
     if n >= 1_000:
         return f"{n / 1_000:.1f}K"
     return str(n)
+
+
+def duration(seconds) -> str:
+    """Session time as hours and minutes: 3900 -> "1h 05m", 2700 -> "45m", under a minute "<1m", None "—"."""
+    if seconds is None:
+        return "—"
+    hours, minutes = divmod(max(int(seconds), 0) // 60, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m" if minutes else "<1m"
 
 
 SOURCE_TERMS = re.compile(r"\bdecider(?: guess)?\b")
@@ -150,8 +161,47 @@ def usd(v) -> str:
     return f"${float(v or 0):,.2f}"
 
 
+# The trends page's charts: metric -> (name in the aria-label summary, how a value reads there).
+TREND_METRICS = {
+    "turns": ("turns", lambda v: fmt_number(round(v, 1))),
+    "tokens": ("tokens", fmt_tokens),
+    "sessions": ("sessions", lambda v: fmt_number(round(v, 1))),
+    "hours": ("session time", lambda v: duration(round(v * 3600))),
+}
+
+
+TREND_MAX_DAYS = 5 * 366  # the trends page draws one point per week; longer ranges are refused
+
+
+def trend_chart(rows: list[dict], start: date, end: date) -> dict:
+    """Chart data for `queries.ticket_trends` rows: `weeks` (ISO Mondays, every week from start's Monday to end)
+       and per metric `p50` / `p75` lists aligned with them (None where no ticket finished: a gap, not a zero) plus
+       an aria-label `summary` comparing the first and last week with data."""
+    by_week = {r["week"]: r for r in rows}
+    first = start - timedelta(days=start.weekday())
+    # Counted, not stepped, so a range ending in date.max's week never adds a week past it.
+    weeks = [first + timedelta(weeks=i) for i in range((end - first).days // 7 + 1)] if end >= first else []
+    series = {}
+    for metric, (name, fmt) in TREND_METRICS.items():
+        def value(row, q):
+            v = row[f"{metric}_{q}"] if row else None
+            if v is None:
+                return None
+            return int(round(v)) if metric == "tokens" else round(float(v), 2)
+        p50 = [value(by_week.get(w), "p50") for w in weeks]
+        seen = [(w, by_week[w][f"{metric}_p50"]) for w in weeks if w in by_week]
+        summary = f"Median {name} per finished ticket by week"
+        if len(seen) == 1:
+            summary += f"; week of {seen[0][0]} {fmt(seen[0][1])}"
+        elif seen:
+            (first, a), (last, b) = seen[0], seen[-1]
+            summary += f"; first week ({first}) {fmt(a)}, last week ({last}) {fmt(b)}"
+        series[metric] = {"p50": p50, "p75": [value(by_week.get(w), "p75") for w in weeks], "summary": summary}
+    return {"weeks": [w.isoformat() for w in weeks], "series": series}
+
+
 TEMPLATE_FILTERS = {"tokens": fmt_tokens, "usd": usd, "number": fmt_number, "source_label": source_label,
-                    "error_pct": error_pct, "query": filter_query, "filter_fields": filter_fields}
+                    "error_pct": error_pct, "duration": duration, "query": filter_query, "filter_fields": filter_fields}
 
 
 class FieldError(ValueError):
@@ -319,6 +369,16 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         except ValueError:
             raise HTTPException(422, "start/end must be YYYY-MM-DD and project a number") from None
 
+    def trend_filters(start: str = "", end: str = "", project: str = "") -> queries.Filters:
+        """The trends page's finish-date range (default the last 12 weeks) and project; no agent filter."""
+        try:
+            f = queries.Filters.parse(start, end, project, "", days=84)
+        except ValueError:
+            raise HTTPException(422, "start/end must be YYYY-MM-DD and project a number") from None
+        if (f.end - f.start).days > TREND_MAX_DAYS:
+            raise HTTPException(422, f"the range can span at most {TREND_MAX_DAYS} days")
+        return f
+
     @app.post("/api/v1/sync", response_model=SyncResponse)
     def sync(req: SyncRequest, key: tuple[str, str] = Depends(client_key), conn=Depends(db)):
         try:
@@ -368,6 +428,14 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return templates.TemplateResponse(request, "dashboard.html", {
             "f": f, "totals": queries.totals(conn, f), "rows": rows, "groups": list(groups.values()), "chart": chart,
             "projects": queries.projects(conn), "agents": queries.agents(conn)})
+
+    @app.get("/trends", response_class=HTMLResponse)
+    def trends(request: Request, _: None = Depends(viewer), f: queries.Filters = Depends(trend_filters),
+               conn=Depends(db)):
+        rows = queries.ticket_trends(conn, f)
+        return templates.TemplateResponse(request, "trends.html", {
+            "f": f, "rows": rows, "summary": queries.trend_summary(conn, f), "chart": trend_chart(rows, f.start, f.end),
+            "projects": queries.projects(conn)})
 
     def known_ticket(conn, ticket_id: int) -> dict:
         ticket = queries.ticket(conn, ticket_id)

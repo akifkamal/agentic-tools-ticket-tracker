@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}delivery trends{% endblock %}
+{% block crumbs %}<a href="/">dashboard</a>/<a href="/trends" aria-current="page">trends</a>{% endblock %}
+{% block content %}
+{# A per-ticket median or p75 as the page shows it: tokens compact, session hours as "1h 05m", counts to one decimal. #}
+{% macro stat(v, kind) -%}
+{%- if v is none %}—{% elif kind == "tokens" %}{{ v | tokens }}{% elif kind == "hours" %}{{ (v * 3600) | round | duration }}{% else %}{{ v | round(1) | number }}{% endif -%}
+{%- endmacro %}
+{% set metrics = [("turns", "turns"), ("tokens", "tokens"), ("sessions", "sessions"), ("hours", "session time")] %}
+<h1>delivery trends<span class="cursor" aria-hidden="true"></span></h1>
+<div class="comment">tickets finished {{ f.start }} → {{ f.end }} (UTC) · per-ticket effort by finish week</div>
+
+<form class="filters" method="get">
+  <label>--from <input type="date" name="start" value="{{ f.start }}" aria-label="From date"></label>
+  <label>--to <input type="date" name="end" value="{{ f.end }}" aria-label="To date"></label>
+  <label>--project
+    <select name="project" aria-label="Project">
+      <option value="" aria-label="all">*</option>
+      {% for p in projects %}
+      <option value="{{ p.project_id }}" {% if f.project_id == p.project_id %}selected{% endif %}>{{ p.repo }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="submit" aria-label="Apply filters">run ↵</button>
+</form>
+
+<div class="tiles">
+  <div class="panel tile primary"><div class="label">Finished tickets</div><div class="value">{{ summary.tickets }}</div></div>
+  <div class="panel tile"><div class="label">Median turns</div><div class="value">{{ stat(summary.turns_p50, "turns") }}</div></div>
+  <div class="panel tile"><div class="label">Median tokens</div><div class="value">{{ stat(summary.tokens_p50, "tokens") }}</div></div>
+  <div class="panel tile"><div class="label">Median sessions</div><div class="value">{{ stat(summary.sessions_p50, "sessions") }}</div></div>
+  <div class="panel tile"><div class="label">Median session time</div><div class="value">{{ stat(summary.hours_p50, "hours") }}</div></div>
+</div>
+
+{% if rows %}
+<p class="comment">solid line: median ticket · dashed line: 75th percentile · gaps: weeks without a finished ticket</p>
+{% for key, name in metrics %}
+<h2>{{ name }} per ticket</h2>
+<div class="panel"><div class="chart-box"><canvas id="{{ key }}Chart" role="img" aria-label="{{ chart.series[key].summary }}"></canvas></div></div>
+{% endfor %}
+
+<h2>by finish week</h2>
+<div class="panel table-wrap">
+<table>
+  <caption class="sr-only">Median and 75th percentile per-ticket turns, tokens, sessions and session time, by the week the tickets finished</caption>
+  <thead><tr>
+    <th>Week of</th><th class="num">Tickets</th>
+    {% for key, name in metrics %}<th class="num">Median {{ name }}</th><th class="num">p75 {{ name }}</th>{% endfor %}
+  </tr></thead>
+  <tbody>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.week }}</td>
+      <td class="num">{{ r.tickets }}</td>
+      {% for key, name in metrics %}<td class="num">{{ stat(r[key ~ "_p50"], key) }}</td><td class="num">{{ stat(r[key ~ "_p75"], key) }}</td>{% endfor %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="comment">no finished tickets in this period</p>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if rows %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+  const data = {{ chart | tojson }};
+  const css = getComputedStyle(document.documentElement);
+  const color = (name) => css.getPropertyValue(name).trim();
+  Chart.defaults.font.family = color("--mono");
+  Chart.defaults.font.size = 11;
+  const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+  // How each chart's values read on the axis and in the tooltip.
+  const formats = {
+    turns: (v) => v.toLocaleString(), sessions: (v) => v.toLocaleString(), tokens: (v) => compact.format(v),
+    hours: (v) => { const m = Math.round(v * 60); return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m` : `${m}m`; },
+  };
+  // Colours come from the theme tokens, so the charts are redrawn when the theme switch changes them.
+  let charts = draw();
+  document.addEventListener("themechange", () => { charts.forEach((c) => c.destroy()); charts = draw(); });
+  function draw() { return Object.keys(formats).map((key) => {
+    const s = data.series[key], fmt = formats[key];
+    const line = (label, values, token, dash) => ({
+      label, data: values, borderColor: color(token), backgroundColor: color(token), borderWidth: 2,
+      borderDash: dash, pointRadius: 3, pointHoverRadius: 5, spanGaps: false, tension: 0 });
+    return new Chart(document.getElementById(key + "Chart"), {
+      type: "line",
+      data: { labels: data.weeks, datasets: [line("Median", s.p50, "--accent", []),
+                                             line("75th percentile", s.p75, "--link", [6, 4])] },
+      options: {
+        maintainAspectRatio: false, spanGaps: false, interaction: { mode: "index", intersect: false },
+        plugins: { legend: { labels: { color: color("--text"), usePointStyle: false } },
+                   tooltip: { backgroundColor: color("--panel"), borderColor: color("--line-strong"), borderWidth: 1,
+                              titleColor: color("--text"), bodyColor: color("--text"),
+                              callbacks: { title: (items) => `week of ${items[0].label}`,
+                                           label: (c) => `${c.dataset.label}: ${fmt(c.parsed.y)}` } } },
+        scales: { x: { ticks: { color: color("--muted") }, grid: { display: false },
+                       border: { color: color("--line-strong") } },
+                  y: { beginAtZero: true, ticks: { color: color("--muted"), callback: (v) => fmt(v) },
+                       grid: { color: color("--line") }, border: { color: color("--line-strong") } } },
+      },
+    });
+  }); }
+</script>
+{% endif %}
+{% endblock %}

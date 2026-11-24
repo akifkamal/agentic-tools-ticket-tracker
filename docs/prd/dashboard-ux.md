@@ -1,6 +1,6 @@
 # PRD: Dashboard usability, accessibility and simplicity
 
-Status: shipped (plan in `docs/plan.md`, 2026-11-23). Source: the front-end review of 2026-11-23 (items 1-18, 20-23;
+Status: shipped (plan in `docs/archive/plan-dashboard-ux.md`, 2026-11-23). Source: the front-end review of 2026-11-23 (items 1-18, 20-23;
 item 19, "drop the terminal styling", is out of scope).
 
 ## Problem
@@ -70,8 +70,8 @@ Each criterion is pass/fail and, where it can be, checked by a test on the rende
 - **C2 Project pages are reachable.** The topbar has links to `dashboard`, `settings`; the dashboard group row of
   a project links to its settings and (for GitHub projects) estimates. The muted per-project settings line on the
   dashboard is removed.
-- **C3 Narrower tables.** Dashboard: Ticket, Title, Status, Sessions, Calls, Total tokens, Est. cost (the token
-  breakdown stays on the ticket page). Estimates: Ticket, Title, Budget, Agent tier, Expected tokens, Agent cost,
+- **C3 Narrower tables.** Dashboard: Ticket, Title, Status, Sessions, Turns, Calls, Total tokens, Est. cost (the
+  token breakdown stays on the ticket page; Turns counts top-level sessions only, see `delivery-trends.md`). Estimates: Ticket, Title, Budget, Agent tier, Expected tokens, Agent cost,
   Net saving, Flags; the remaining figures are in a per-row `<details>` ("more") or on the ticket page.
 - **C4 Sticky headers work.** Long tables keep their header row visible while scrolling (the scroll container
   is the table wrapper, with a max height, or the wrapper no longer clips vertically).

@@ -230,6 +230,188 @@ class RateTest(DbCase):
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class SessionSumsTest(DbCase):
+    """Turns, top-level sessions and session time per ticket (docs/prd/delivery-trends.md, Definitions)."""
+    NOVEMBER = queries.Filters.parse("2026-11-01", "2026-11-30")
+
+    def session(self, sid, turns, minutes, parent=None, start=None):
+        start = start or at(18)
+        self.conn.execute(
+            "INSERT INTO sessions (client_id, session_id, agent, project_id, parent_id, started_at, last_seen_at, "
+            "turns) VALUES (%s, %s, 'claude', %s, %s, %s, %s, %s)",
+            (CLIENT, sid, self.project, parent, start, start + timedelta(minutes=minutes), turns))
+
+    def setUp(self):
+        super().setUp()
+        self.session("s1", 3, 60)
+        self.session("s2", 4, 5)
+        self.session("sub", 9, 30, parent="s1")  # a subagent: its tokens count, not its turns or time
+        self.use("u1", at(18), session="s1", tokens=10)
+        self.use("u2", at(18, 11), session="s1", tokens=10)  # two calls in one session: its turns count once
+        self.use("u3", at(18), session="s2", tokens=10)
+        self.use("u4", at(18), session="sub", tokens=10, subagent=True)
+        self.session("o1", 5, 10)
+        self.use("o1", at(18), session="o1", ticket=self.other)
+
+    def test_by_ticket_turns(self):
+        rows = {r["ticket_id"]: r for r in queries.by_ticket(self.conn, self.NOVEMBER)}
+        self.assertEqual(rows[self.ticket]["turns"], 7)
+        self.assertEqual(rows[self.ticket]["sessions"], 3)  # the column keeps counting subagent sessions
+        self.assertEqual(rows[self.ticket]["tokens"], 40)
+        self.assertEqual(rows[self.other]["turns"], 5)
+
+    def test_by_ticket_without_ticket_or_session_row(self):
+        self.use("n1", at(18), session="s2", ticket=None)
+        self.conn.execute("UPDATE usage SET ticket_id = NULL WHERE usage_id = 'n1'")
+        self.use("m1", at(18), session="missing", ticket=self.other)  # usage whose session never synced
+        rows = {r["ticket_id"]: r for r in queries.by_ticket(self.conn, self.NOVEMBER)}
+        self.assertEqual(rows[None]["turns"], 4)
+        self.assertEqual(rows[self.other]["turns"], 5)
+
+    def test_inverted_session_counts_no_time(self):
+        # A client clock that sends last_seen_at before started_at adds 0 seconds, not a negative time.
+        self.session("skew", 1, -30)
+        self.use("k1", at(18), session="skew", ticket=self.other)
+        lifetime = queries.ticket_lifetime(self.conn, self.other)
+        self.assertEqual(lifetime["session_seconds"], 600)
+
+    def test_totals_turns(self):
+        self.assertEqual(queries.totals(self.conn, self.NOVEMBER)["turns"], 12)
+        october = queries.Filters.parse("2026-10-01", "2026-10-31")
+        self.assertEqual(queries.totals(self.conn, october)["turns"], 0)
+
+    def test_range_decides_which_sessions_count(self):
+        self.session("s3", 6, 5, start=at(2))
+        self.use("u5", at(2), session="s3")
+        late = queries.Filters.parse("2026-11-10", "2026-11-30")
+        rows = {r["ticket_id"]: r for r in queries.by_ticket(self.conn, late)}
+        self.assertEqual(rows[self.ticket]["turns"], 7)
+        self.assertEqual(queries.ticket_breakdown(self.conn, self.ticket, late)["totals"]["turns"], 7)
+        self.assertEqual(queries.ticket_breakdown(self.conn, self.ticket, self.NOVEMBER)["totals"]["turns"], 13)
+
+    def test_ticket_lifetime(self):
+        life = queries.ticket_lifetime(self.conn, self.ticket)
+        self.assertEqual((life["turns"], life["sessions"], life["tokens"]), (7, 2, 40))
+        self.assertEqual(life["session_seconds"], 65 * 60)
+
+    def test_ticket_without_usage(self):
+        third = self.new_ticket("14")
+        life = queries.ticket_lifetime(self.conn, third)
+        self.assertEqual((life["turns"], life["sessions"], life["session_seconds"]), (0, 0, None))
+        october = queries.Filters.parse("2026-10-01", "2026-10-31")
+        self.assertEqual(queries.ticket_breakdown(self.conn, self.ticket, october)["totals"]["turns"], 0)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class TrendsTest(DbCase):
+    """Per-ticket effort by finish week (docs/prd/delivery-trends.md, M3 and M8)."""
+    AUTUMN = queries.Filters.parse("2026-10-01", "2026-11-30")
+
+    def done(self, name, when, turns=1, minutes=60, tokens=100, project=None, sid=None):
+        """A ticket with one top-level session of `turns` turns and `minutes` long, and one usage row at `when`."""
+        ticket = self.conn.execute(
+            "INSERT INTO tickets (project_id, ticket) VALUES (%s, %s) RETURNING ticket_id",
+            (project or self.project, name)).fetchone()["ticket_id"]
+        self.session(sid or f"s-{name}", turns, minutes, project=project)
+        self.use(f"u-{name}", when, session=sid or f"s-{name}", ticket=ticket, tokens=tokens, project=project)
+        return ticket
+
+    def session(self, sid, turns, minutes, parent=None, project=None):
+        start = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        self.conn.execute(
+            "INSERT INTO sessions (client_id, session_id, agent, project_id, parent_id, started_at, last_seen_at, "
+            "turns) VALUES (%s, %s, 'claude', %s, %s, %s, %s, %s)",
+            (CLIENT, sid, project or self.project, parent, start, start + timedelta(minutes=minutes), turns))
+
+    def weeks(self, f=AUTUMN):
+        return {r["week"].isoformat(): r for r in queries.ticket_trends(self.conn, f)}
+
+    def test_weeks_start_on_monday(self):
+        self.done("a", datetime(2026, 11, 1, 23, tzinfo=timezone.utc))   # a Sunday
+        self.done("b", datetime(2026, 11, 2, 1, tzinfo=timezone.utc))    # the Monday after
+        rows = queries.ticket_trends(self.conn, self.AUTUMN)
+        self.assertEqual([(r["week"].isoformat(), r["tickets"]) for r in rows],
+                         [("2026-10-26", 1), ("2026-11-02", 1)])
+
+    def test_recently_used_ticket_is_not_finished(self):
+        self.done("a", at(2))
+        recent = self.done("b", at(3))
+        self.use("u-b2", ago(2), session="s-b", ticket=recent)
+        self.assertEqual({w: r["tickets"] for w, r in self.weeks().items()}, {"2026-11-02": 1})
+        self.assertEqual(queries.trend_summary(self.conn, self.AUTUMN)["tickets"], 1)
+
+    def test_untracked_and_ticketless_usage_excluded(self):
+        self.done("a", at(2))
+        untracked = self.done("UNTRACKED", at(3))
+        self.conn.execute("UPDATE tickets SET validation_status = 'none' WHERE ticket_id = %s", (untracked,))
+        self.use("n1", at(4), session="s-a")
+        self.conn.execute("UPDATE usage SET ticket_id = NULL WHERE usage_id = 'n1'")
+        week = self.weeks()["2026-11-02"]
+        self.assertEqual((week["tickets"], week["tokens_p50"]), (1, 100))
+
+    def test_project_filter(self):
+        other = self.conn.execute(
+            "INSERT INTO projects (provider, repo) VALUES ('github', 'acme/other') RETURNING project_id"
+        ).fetchone()["project_id"]
+        self.done("a", at(2))
+        self.done("b", at(3), project=other)
+        mine = queries.Filters.parse("2026-10-01", "2026-11-30", str(self.project))
+        self.assertEqual(self.weeks(mine)["2026-11-02"]["tickets"], 1)
+        self.assertEqual(self.weeks()["2026-11-02"]["tickets"], 2)
+        self.assertEqual(queries.trend_summary(self.conn, mine)["tickets"], 1)
+
+    def test_subagent_tokens_count_but_not_its_turns(self):
+        ticket = self.done("a", at(2), turns=3, minutes=90, tokens=100)
+        self.session("sub", 9, 30, parent="s-a")
+        self.use("u-sub", at(2), session="sub", ticket=ticket, tokens=50, subagent=True)
+        week = self.weeks()["2026-11-02"]
+        self.assertEqual((week["turns_p50"], week["sessions_p50"], week["hours_p50"], week["tokens_p50"]),
+                         (3, 1, 1.5, 150))
+
+    def test_whole_ticket_counts_when_it_finished_in_range(self):
+        ticket = self.done("a", at(3), turns=3, tokens=100)
+        self.session("early", 2, 30)
+        self.use("u-early", datetime(2026, 10, 20, tzinfo=timezone.utc), session="early", ticket=ticket, tokens=40)
+        november = queries.Filters.parse("2026-11-01", "2026-11-30")
+        week = self.weeks(november)["2026-11-02"]
+        self.assertEqual((week["turns_p50"], week["sessions_p50"], week["tokens_p50"], week["hours_p50"]),
+                         (5, 2, 140, 1.5))
+        october = queries.Filters.parse("2026-10-01", "2026-10-31")
+        self.assertEqual(queries.ticket_trends(self.conn, october), [])  # finished in November, not October
+
+    def test_ticket_without_session_rows(self):
+        ticket = self.new_ticket("a")
+        self.use("u-a", at(2), session="never-synced", ticket=ticket, tokens=70)
+        week = self.weeks()["2026-11-02"]
+        self.assertEqual((week["turns_p50"], week["sessions_p50"], week["hours_p50"], week["tokens_p50"]),
+                         (0, 0, 0, 70))
+
+    def test_median_and_p75(self):
+        self.done("a", at(2), turns=1, minutes=60, tokens=100)
+        self.done("b", at(3), turns=2, minutes=120, tokens=200)
+        self.done("c", at(4), turns=10, minutes=360, tokens=400)
+        week = self.weeks()["2026-11-02"]
+        self.assertEqual(week["tickets"], 3)
+        self.assertEqual((week["turns_p50"], week["turns_p75"]), (2, 6))
+        self.assertEqual((week["tokens_p50"], week["tokens_p75"]), (200, 300))
+        self.assertEqual((week["sessions_p50"], week["sessions_p75"]), (1, 1))
+        self.assertEqual((week["hours_p50"], week["hours_p75"]), (2, 4))
+        self.assertIsInstance(week["turns_p50"], float)
+        summary = queries.trend_summary(self.conn, self.AUTUMN)
+        self.assertEqual((summary["tickets"], summary["turns_p50"], summary["tokens_p50"], summary["sessions_p50"],
+                          summary["hours_p50"]), (3, 2, 200, 1, 2))
+
+    def test_summary_over_weeks_and_empty(self):
+        self.done("a", at(2), turns=1)
+        self.done("b", at(9), turns=3)
+        self.assertEqual(queries.trend_summary(self.conn, self.AUTUMN)["turns_p50"], 2)
+        empty = queries.trend_summary(self.conn, queries.Filters.parse("2026-09-01", "2026-09-30"))
+        self.assertEqual(empty, {"tickets": 0, "turns_p50": None, "tokens_p50": None, "sessions_p50": None,
+                                 "hours_p50": None})
+        self.assertEqual(queries.ticket_trends(self.conn, queries.Filters.parse("2026-09-01", "2026-09-30")), [])
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
 class LatestScoresTest(DbCase):
     def test_latest_scores(self):
         self.conn.execute("UPDATE tickets SET state = 'open'")

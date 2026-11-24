@@ -107,7 +107,7 @@ services:
     ports:
       # Localhost only by default: in production a TLS reverse proxy on this host forwards to it.
       # BIND_ADDRESS=0.0.0.0 exposes it directly (e.g. to test from another machine on a trusted network).
-      - "${BIND_ADDRESS:-127.0.0.1}:8000:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
 
 volumes:
   pgdata:

@@ -31,6 +31,8 @@
 <div class="tiles">
   <div class="panel tile primary"><div class="label">Spent</div><div class="value">{{ lifetime.cost | usd }}</div>
     <div class="muted">{{ lifetime.tokens | tokens }} tokens · {{ plural(lifetime.calls, "call") }} · all time{% if lifetime.unpriced %} · {{ plural(lifetime.unpriced, "unpriced call") }}{% endif %}</div></div>
+  <div class="panel tile"><div class="label">Turns</div><div class="value">{{ lifetime.turns }}</div>
+    <div class="muted">{{ plural(lifetime.sessions, "session") }} (subagents not counted) · {{ lifetime.session_seconds | duration }} session time · all time</div></div>
   <div class="panel tile"><div class="label">Budget</div>
     <div class="value">{% if now %}{{ budget_value(now) }}{% else %}<span class="muted">no budget set</span>{% endif %}</div>
     <div class="muted">{% if budget.is_admin %}<span class="badge info">admin</span> locked on every client{% elif now %}set on a client ({{ now.source }}){% else %}clients set their own{% endif %}</div></div>
@@ -52,6 +54,7 @@
   <div class="panel tile"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>
   <div class="panel tile"><div class="label">Tokens</div><div class="value">{{ totals.tokens | tokens }}</div></div>
   <div class="panel tile"><div class="label">Model calls</div><div class="value">{{ totals.calls }}</div></div>
+  <div class="panel tile"><div class="label">Turns</div><div class="value">{{ totals.turns }}</div></div>
   <div class="panel tile"><div class="label">Unpriced calls</div><div class="value">{{ totals.unpriced }}</div></div>
 </div>
 

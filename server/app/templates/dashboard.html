@@ -28,6 +28,7 @@
   <div class="panel tile primary"><div class="label">Estimated cost</div><div class="value">{{ totals.cost | usd }}</div></div>
   <div class="panel tile primary"><div class="label">Tokens</div><div class="value">{{ totals.tokens | tokens }}</div></div>
   <div class="panel tile"><div class="label">Model calls</div><div class="value">{{ totals.calls }}</div></div>
+  <div class="panel tile"><div class="label">Turns</div><div class="value">{{ totals.turns }}</div></div>
   <div class="panel tile"><div class="label">Tickets</div><div class="value">{{ totals.tickets }}</div></div>
   <div class="panel tile"><div class="label">Projects</div><div class="value">{{ totals.projects }}</div></div>
   <div class="panel tile"><div class="label">Clients</div><div class="value">{{ totals.clients }}</div></div>
@@ -42,7 +43,7 @@
 <table>
   <caption class="sr-only">Token usage and estimated cost by ticket, grouped by project</caption>
   <thead><tr>
-    <th>Ticket</th><th>Title</th><th>Status</th><th class="num">Sessions</th><th class="num">Calls</th>
+    <th>Ticket</th><th>Title</th><th>Status</th><th class="num">Sessions</th><th class="num">Turns</th><th class="num">Calls</th>
     <th class="num">Total tokens</th><th class="num">Est. cost</th>
   </tr></thead>
   {# One tbody per project, so each group row's scope="rowgroup" covers only that project's tickets. #}
@@ -50,7 +51,7 @@
     {% set p = items[0] %}
   <tbody>
     <tr class="group">
-      <th scope="rowgroup" colspan="5">
+      <th scope="rowgroup" colspan="6">
         {% if p.project_url %}{{ ext(p.project_url, p.repo, p.provider if p.provider != "github" else "GitHub") }}{% else %}{{ p.repo }}{% endif %}
         <span class="muted">· {{ p.provider }} · {{ items | length }} ticket{{ "s" if items | length != 1 }} · <a href="/projects/{{ p.project_id }}/settings">settings</a>{% if p.estimable %} · <a href="/projects/{{ p.project_id }}/estimates">estimates</a>{% endif %}</span>
       </th>
@@ -64,6 +65,7 @@
       <td>{% if r.validation_status %}<span class="badge {{ r.validation_status }}" title="{{ r.validation_error or '' }}">{{ r.validation_status }}</span>{% if r.validation_error %}
         <div class="muted wrap">{{ r.validation_error }}</div>{% endif %}{% endif %}</td>
       <td class="num">{{ r.sessions }}</td>
+      <td class="num">{{ r.turns }}</td>
       <td class="num">{{ r.calls }}</td>
       <td class="num">{{ r.tokens | tokens }}</td>
       <td class="num">{{ r.cost | usd }}{% if r.unpriced %} <span class="muted" title="calls on models with no known price">+{{ r.unpriced }} unpriced</span>{% endif %}</td>

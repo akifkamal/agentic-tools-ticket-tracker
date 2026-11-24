@@ -71,7 +71,7 @@
   .topbar .path { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .topbar .path b { color: var(--accent); font-weight: 500; }
   .topbar .path a, .topbar .nav { color: var(--muted); }
-  .topbar .nav { margin-left: auto; }
+  .topbar .path + .nav { margin-left: auto; }  /* the nav links sit together on the right */
   .topbar button.theme { height: auto; padding: 0; border: 0; color: var(--muted); background: none; }
   .topbar button.theme:hover { color: var(--text); background: none; text-decoration: underline; }
   main { max-width: 1240px; margin: 0 auto; padding: 28px 16px 56px; }
@@ -167,6 +167,7 @@
 <header class="topbar">
   <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
   <nav class="path" aria-label="Breadcrumb"><b>ticket-tracker</b> ~/{% block crumbs %}<a href="/" aria-current="page">dashboard</a>{% endblock %}</nav>
+  <a class="nav" href="/trends">trends</a>
   <a class="nav" href="/settings">settings</a>
   <button class="theme" id="theme" type="button">theme: auto</button>
 </header>

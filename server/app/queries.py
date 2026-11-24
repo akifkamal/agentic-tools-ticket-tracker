@@ -58,23 +58,44 @@ SUMS = f"""COUNT(*) AS calls,
   COUNT(*) FILTER (WHERE u.cost_usd IS NULL) AS unpriced"""
 
 
+def session_sums(rows: str, keys: tuple[str, ...] = ()) -> str:
+    """A query giving `sessions`, `turns` and `session_seconds` per `keys` (no keys: exactly one row, over all of
+       `rows`) from `rows`, a CTE of usage rows with `client_id`, `session_id` and the `keys` columns. Each distinct
+       session counts once, and only top-level ones (`parent_id IS NULL`): subagent turns and time are not counted
+       twice. Usage whose session row never synced adds nothing, and a session whose
+       `last_seen_at` is before its `started_at` (client clock skew) adds no time. `session_seconds` is NULL without
+       a session."""
+    picked = "".join(f"k.{c}, " for c in keys)
+    return f"""SELECT {picked}COUNT(s.session_id) AS sessions, COALESCE(SUM(s.turns), 0)::bigint AS turns,
+                  EXTRACT(EPOCH FROM SUM(GREATEST(s.last_seen_at - s.started_at, interval '0')))::double precision
+                    AS session_seconds
+           FROM (SELECT DISTINCT {"".join(f"{c}, " for c in keys)}client_id, session_id FROM {rows}) k
+           JOIN sessions s ON s.client_id = k.client_id AND s.session_id = k.session_id AND s.parent_id IS NULL
+           GROUP BY {", ".join(f"k.{c}" for c in keys) or "()"}"""
+
+
 def totals(conn: psycopg.Connection, f: Filters) -> dict:
     return conn.execute(
-        f"""SELECT {SUMS}, COUNT(DISTINCT u.ticket_id) AS tickets, COUNT(DISTINCT u.client_id) AS clients,
-                   COUNT(DISTINCT u.project_id) AS projects
-            FROM usage u WHERE {WHERE}""", f.params()).fetchone()
+        f"""WITH f AS (SELECT u.* FROM usage u WHERE {WHERE}), ss AS ({session_sums("f")})
+            SELECT {SUMS}, COUNT(DISTINCT u.ticket_id) AS tickets, COUNT(DISTINCT u.client_id) AS clients,
+                   COUNT(DISTINCT u.project_id) AS projects, (SELECT turns FROM ss) AS turns
+            FROM f u""", f.params()).fetchone()
 
 
 def by_ticket(conn: psycopg.Connection, f: Filters) -> list[dict]:
-    """One row per project and ticket (ticket fields are NULL for usage recorded without a ticket)."""
+    """One row per project and ticket (ticket fields are NULL for usage recorded without a ticket). `sessions`
+       counts every session, subagents included; `turns` only top-level ones (`session_sums`)."""
     return conn.execute(
-        f"""SELECT p.project_id, p.provider, p.repo, p.web_url AS project_url,
+        f"""WITH f AS (SELECT u.* FROM usage u WHERE {WHERE}),
+                 ss AS ({session_sums("f", ("project_id", "ticket_id"))})
+            SELECT p.project_id, p.provider, p.repo, p.web_url AS project_url,
                    t.ticket_id, t.ticket, t.title, t.url AS ticket_url, t.state, t.validation_status,
-                   t.validation_error, COUNT(DISTINCT (u.client_id, u.session_id)) AS sessions, {SUMS}
-            FROM usage u JOIN projects p ON p.project_id = u.project_id
+                   t.validation_error, COUNT(DISTINCT (u.client_id, u.session_id)) AS sessions,
+                   COALESCE(ss.turns, 0) AS turns, {SUMS}
+            FROM f u JOIN projects p ON p.project_id = u.project_id
             LEFT JOIN tickets t ON t.ticket_id = u.ticket_id
-            WHERE {WHERE}
-            GROUP BY p.project_id, t.ticket_id
+            LEFT JOIN ss ON ss.project_id = u.project_id AND ss.ticket_id IS NOT DISTINCT FROM u.ticket_id
+            GROUP BY p.project_id, t.ticket_id, ss.turns
             ORDER BY p.repo, cost DESC, tokens DESC""", f.params()).fetchall()
 
 
@@ -111,7 +132,9 @@ def ticket_breakdown(conn: psycopg.Connection, ticket_id: int, f: Filters) -> di
     params = {**f.params(), "ticket": ticket_id}
     where = f"u.ticket_id = %(ticket)s AND {WHERE}"
     return {
-        "totals": conn.execute(f"SELECT {SUMS} FROM usage u WHERE {where}", params).fetchone(),
+        "totals": conn.execute(
+            f"""WITH f AS (SELECT u.* FROM usage u WHERE {where}), ss AS ({session_sums("f")})
+                SELECT {SUMS}, (SELECT turns FROM ss) AS turns FROM f u""", params).fetchone(),
         "models": conn.execute(
             f"""SELECT COALESCE(u.model, '?') AS model, u.agent, {SUMS} FROM usage u WHERE {where}
                 GROUP BY 1, 2 ORDER BY cost DESC""", params).fetchall(),
@@ -126,8 +149,12 @@ def ticket_breakdown(conn: psycopg.Connection, ticket_id: int, f: Filters) -> di
 
 
 def ticket_lifetime(conn: psycopg.Connection, ticket_id: int) -> dict:
-    """`SUMS` over all of the ticket's usage: no date, project or agent filter (the ticket page's summary)."""
-    return conn.execute(f"SELECT {SUMS} FROM usage u WHERE u.ticket_id = %s", (ticket_id,)).fetchone()
+    """`SUMS` and `session_sums` over all of the ticket's usage: no date, project or agent filter (the ticket
+       page's summary)."""
+    return conn.execute(
+        f"""WITH f AS (SELECT u.* FROM usage u WHERE u.ticket_id = %s), ss AS ({session_sums("f")})
+            SELECT sums.*, ss.* FROM (SELECT {SUMS} FROM f u) sums, ss""",
+        (ticket_id,)).fetchone()
 
 
 def baseline_score(conn: psycopg.Connection, ticket_id: int) -> dict | None:
@@ -234,6 +261,45 @@ def finished_tickets(conn: psycopg.Connection, project_id: int | None = None,
               AND (t.prs_fetched_at IS NULL OR t.prs_fetched_at < now() - make_interval(days => %(refetch_days)s))
             ORDER BY t.prs_fetched_at NULLS FIRST, t.ticket_id LIMIT %(limit)s""",
         _finished_params(project_id, refetch_days=PRS_REFETCH_DAYS, limit=prs_due_limit)).fetchall()
+
+
+TRENDS = f"""WITH per_ticket AS (
+                SELECT u.ticket_id, MAX(u.recorded_at) AS finished_at, SUM({TOKENS})::bigint AS tokens
+                FROM usage u JOIN tickets t ON t.ticket_id = u.ticket_id
+                WHERE t.validation_status <> 'none' AND (%(project)s::integer IS NULL OR t.project_id = %(project)s)
+                GROUP BY u.ticket_id
+                HAVING MAX(u.recorded_at) >= %(start)s AND MAX(u.recorded_at) < %(end)s
+                   AND MAX(u.recorded_at) <= now() - make_interval(days => %(days)s)),
+            tu AS (SELECT u.* FROM usage u JOIN per_ticket USING (ticket_id)),
+            ss AS ({session_sums("tu", ("ticket_id",))}),
+            finished AS (
+                SELECT p.finished_at, p.tokens, COALESCE(ss.sessions, 0) AS sessions, COALESCE(ss.turns, 0) AS turns,
+                       COALESCE(ss.session_seconds, 0) / 3600 AS hours
+                FROM per_ticket p LEFT JOIN ss USING (ticket_id))"""
+
+
+def _percentiles(*fractions: float) -> str:
+    return ", ".join(f"percentile_cont({q}) WITHIN GROUP (ORDER BY {c})::double precision AS {c}_p{round(q * 100)}"
+                     for c in ("turns", "tokens", "sessions", "hours") for q in fractions)
+
+
+def ticket_trends(conn: psycopg.Connection, f: Filters) -> list[dict]:
+    """Per-ticket effort by finish week (Monday, UTC), for weeks with a finished ticket: `week` (a date),
+       `tickets`, and `<turns|tokens|sessions|hours>_<p50|p75>`. A ticket is finished after FINISHED_DAYS without
+       usage and its finish date (its last usage) must fall in `f`'s range; its effort is over all of its usage,
+       whatever the range. UNTRACKED tickets and ticket-less usage are left out; `f.agent` is ignored.
+       Sessions, turns and hours follow `session_sums` (top-level sessions only; none counts as 0)."""
+    return conn.execute(
+        f"""{TRENDS}
+            SELECT date_trunc('week', finished_at AT TIME ZONE 'UTC')::date AS week, COUNT(*) AS tickets,
+                   {_percentiles(0.5, 0.75)}
+            FROM finished GROUP BY 1 ORDER BY 1""", {**f.params(), "days": FINISHED_DAYS}).fetchall()
+
+
+def trend_summary(conn: psycopg.Connection, f: Filters) -> dict:
+    """`ticket_trends`' tickets over the whole range: `tickets` and the `_p50` medians (None without tickets)."""
+    return conn.execute(f"{TRENDS} SELECT COUNT(*) AS tickets, {_percentiles(0.5)} FROM finished",
+                        {**f.params(), "days": FINISHED_DAYS}).fetchone()
 
 
 def history_by_tier(conn: psycopg.Connection, project_id: int) -> tuple[dict[str, list[int]], dict[str, list[int]]]:

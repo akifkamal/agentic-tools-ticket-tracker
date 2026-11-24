@@ -3,11 +3,12 @@
 import re
 import unittest
 import uuid
+from datetime import date
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from app.main import TEMPLATE_FILTERS, error_pct, source_label
+from app.main import TEMPLATE_FILTERS, duration, error_pct, source_label, trend_chart
 from app import queries
 from tests.test_api import (RAW_TOKEN, SAME_ORIGIN, TEST_DB, EstimatesCase, SettingsCase, answers, body, section,
                             session, usage)
@@ -165,6 +166,62 @@ class MarkupTest(unittest.TestCase):
         self.assertEqual(error_pct(0.25), "±28 %")
         self.assertEqual(error_pct(0.75), "±112 %")
         self.assertEqual(error_pct(0.0), "±0 %")
+
+    def test_duration(self):
+        # T3: session time as hours and minutes.
+        self.assertEqual(duration(3900), "1h 05m")
+        self.assertEqual(duration(3600), "1h 00m")
+        self.assertEqual(duration(26 * 3600 + 60), "26h 01m")
+        self.assertEqual(duration(45 * 60 + 59), "45m")
+        self.assertEqual(duration(60), "1m")
+        self.assertEqual(duration(59.9), "<1m")
+        self.assertEqual(duration(0), "<1m")
+        self.assertEqual(duration(-300), "<1m")  # clock skew never shows a negative time
+        self.assertEqual(duration(None), "—")
+        self.assertIs(TEMPLATE_FILTERS["duration"], duration)
+
+    def test_topbar_links_trends(self):
+        # M1: dashboard (crumb) -> trends -> settings.
+        self.assertRegex(BASE, r'<a class="nav" href="/trends">trends</a>\s*<a class="nav" href="/settings">settings</a>')
+
+
+def trend_row(week, tickets=1, **values):
+    row = {"week": week, "tickets": tickets}
+    for metric in ("turns", "tokens", "sessions", "hours"):
+        row[f"{metric}_p50"] = values.get(f"{metric}_p50", 1.0)
+        row[f"{metric}_p75"] = values.get(f"{metric}_p75", 2.0)
+    return row
+
+
+class TrendChartTest(unittest.TestCase):
+    """M3, M5: the chart's weeks are continuous, weeks without finished tickets are gaps (None)."""
+
+    def test_weeks_fill_gaps_with_none(self):
+        rows = [trend_row(date(2026, 10, 12), turns_p50=12.0, turns_p75=15.5, tokens_p50=2500.4),
+                trend_row(date(2026, 10, 26), turns_p50=7.0, hours_p50=1.0833)]
+        chart = trend_chart(rows, date(2026, 10, 8), date(2026, 11, 3))  # a Thursday to a Tuesday
+        self.assertEqual(chart["weeks"], ["2026-10-05", "2026-10-12", "2026-10-19", "2026-10-26", "2026-11-02"])
+        turns = chart["series"]["turns"]
+        self.assertEqual(turns["p50"], [None, 12.0, None, 7.0, None])
+        self.assertEqual(turns["p75"], [None, 15.5, None, 2.0, None])
+        self.assertEqual(chart["series"]["tokens"]["p50"], [None, 2500, None, 1, None])
+        self.assertEqual(chart["series"]["hours"]["p50"], [None, 1.0, None, 1.08, None])
+        self.assertEqual(turns["summary"], "Median turns per finished ticket by week; "
+                                           "first week (2026-10-12) 12, last week (2026-10-26) 7")
+        self.assertIn("first week (2026-10-12) 2.5K", chart["series"]["tokens"]["summary"])
+        self.assertIn("last week (2026-10-26) 1h 05m", chart["series"]["hours"]["summary"])
+
+    def test_one_week(self):
+        chart = trend_chart([trend_row(date(2026, 10, 12), sessions_p50=1.5)], date(2026, 10, 12),
+                            date(2026, 10, 18))
+        self.assertEqual(chart["weeks"], ["2026-10-12"])
+        self.assertEqual(chart["series"]["sessions"]["summary"],
+                         "Median sessions per finished ticket by week; week of 2026-10-12 1.5")
+
+    def test_no_rows(self):
+        chart = trend_chart([], date(2026, 10, 1), date(2026, 10, 31))
+        self.assertEqual(len(chart["weeks"]), 5)
+        self.assertTrue(all(v is None for v in chart["series"]["turns"]["p50"]))
 
     def test_flash_macro(self):
         # A5
@@ -412,6 +469,23 @@ class DashboardPageTest(SettingsCase):
         self.assertEqual(page.count('<option value="" aria-label="all">*</option>'), 2)
         self.assertIn('<button type="submit" aria-label="Apply filters">run ↵</button>', page)
 
+    def test_turns_column_and_tile(self):
+        # T1, T2: #12 has two sessions (3 + 4 turns) and a subagent session whose turns are left out.
+        self.sync(body(str(uuid.uuid4()),
+                       sessions=[dict(session("s3", "12"), turns=3), dict(session("s4", "12"), turns=4),
+                                 dict(session("s5", "12"), turns=9, parent_id="s3")],
+                       usage=[usage("u3", "s3", "12"), usage("u4", "s4", "12"),
+                              dict(usage("u5", "s5", "12"), is_subagent=1)]))
+        page = self.page()
+        self.assertRegex(page, r'<th class="num">Sessions</th><th class="num">Turns</th><th class="num">Calls</th>')
+        row = re.search(r'<tr>\s*<td><a href="/tickets/\d+\?[^"]*">#12</a>.*?</tr>', page, re.S).group(0)
+        nums = re.findall(r'<td class="num">([^<]*)', row)
+        self.assertEqual(nums[:3], ["4", "9", "4"])  # sessions (incl. s1 and the subagent), turns (2 + 3 + 4), calls
+        self.assertEqual(page.count('colspan="6"'), 2)  # the group rows still line up
+        self.assertNotIn('colspan="5"', page)
+        self.assertRegex(page, r'<div class="label">Model calls</div><div class="value">5</div></div>\s*'
+                               r'<div class="panel tile"><div class="label">Turns</div><div class="value">11</div>')
+
     def test_chart_and_tiles(self):
         # A7, E2
         page = self.page()
@@ -420,6 +494,88 @@ class DashboardPageTest(SettingsCase):
         self.assertRegex(canvas, r'aria-label="[^"]*acme/widgets #12[^"]*\$0\.50')
         self.assertEqual(page.count('class="panel tile primary"'), 2)
         self.assertRegex(page, r'class="panel tile primary"><div class="label">Estimated cost')
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class TrendsPageTest(SettingsCase):
+    """#12 (acme/widgets) finished on 2026-10-14: one session, 2 turns, 5 minutes, 2000 tokens."""
+    PERIOD = {"start": "2026-10-01", "end": "2026-10-31"}
+
+    def setUp(self):
+        super().setUp()
+        with self.app.state.pool.connection() as conn:
+            conn.execute("UPDATE usage SET recorded_at = '2026-10-14T10:00:00Z' WHERE usage_id = 'u1'")
+
+    def page(self, **params):
+        resp = self.client.get("/trends", params={**self.PERIOD, **params}, auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200)
+        return resp.text
+
+    def test_charts_tiles_and_table(self):
+        # M1, M4, M5, M6
+        page = self.page()
+        self.assertIn('<a href="/trends" aria-current="page">trends</a>', page)
+        self.assertIn("2026-10-01 → 2026-10-31", page)
+        tiles = dict(re.findall(r'<div class="label">([^<]+)</div><div class="value">([^<]+)</div>', page))
+        self.assertEqual(tiles["Finished tickets"], "1")
+        self.assertEqual(tiles["Median turns"], "2")
+        self.assertEqual(tiles["Median tokens"], "2.0K")
+        self.assertEqual(tiles["Median sessions"], "1")
+        self.assertEqual(tiles["Median session time"], "5m")
+        canvases = re.findall(r"<canvas[^>]*>", page)
+        self.assertEqual(len(canvases), 4)
+        for canvas, name in zip(canvases, ("turns", "tokens", "sessions", "session time")):
+            self.assertIn('role="img"', canvas)
+            self.assertIn(f'aria-label="Median {name} per finished ticket by week; week of 2026-10-12', canvas)
+        self.assertIn("cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js", page)
+        self.assertIn("themechange", page)
+        self.assertIn("spanGaps: false", page)
+        self.assertIn("borderDash", page)
+        self.assertEqual(uncaptioned(page), [])
+        self.assertRegex(page, r'<caption class="sr-only">[^<]+</caption>')
+        row = re.search(r"<tr>\s*<td>2026-10-12</td>.*?</tr>", page, re.S).group(0)
+        self.assertEqual(re.findall(r'<td class="num">([^<]*)', row),
+                         ["1", "2", "2", "2.0K", "2.0K", "1", "1", "5m", "5m"])
+        self.assertNotIn("2026-10-19</td>", page)  # weeks without finished tickets have no row
+
+    def test_filters(self):
+        # M2: from/to/project, no agent; a project without finished tickets is empty.
+        page = self.page()
+        self.assertRegex(page, r'--from <input[^>]*aria-label="From date"')
+        self.assertRegex(page, r'--to <input[^>]*aria-label="To date"')
+        self.assertRegex(page, r'<select name="project" aria-label="Project">')
+        self.assertNotIn('name="agent"', page)
+        self.assertIn('<button type="submit" aria-label="Apply filters">run ↵</button>', page)
+        self.assertIn("no finished tickets in this period", self.page(project=str(self.other)))
+
+    def test_empty_state_has_no_chart_script(self):
+        # M7
+        page = self.page(start="2026-09-01", end="2026-09-30")
+        self.assertIn('<p class="comment">no finished tickets in this period</p>', page)
+        self.assertNotIn("<canvas", page)
+        self.assertNotIn("<table", page)
+        self.assertNotRegex(page, r"<script src=[^>]*chart")
+
+    def test_default_range_is_12_weeks(self):
+        resp = self.client.get("/trends", auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200)
+        start, end = re.search(r"(\d{4}-\d\d-\d\d) → (\d{4}-\d\d-\d\d)", resp.text).groups()
+        self.assertEqual((date.fromisoformat(end) - date.fromisoformat(start)).days, 83)
+
+    def test_bad_filters_are_422(self):
+        # Ranges over TREND_MAX_DAYS are refused: the page draws one point per week.
+        for params in ({"start": "nope"}, {"end": "9999-12-31"}, {"project": "x"}, {"project": "0"},
+                       {"start": "0001-01-01", "end": "9999-12-25"}):
+            resp = self.client.get("/trends", params=params, auth=("u", "p"))
+            self.assertEqual(resp.status_code, 422, params)
+
+    def test_range_ending_near_date_max(self):
+        # The week list stops at the end without stepping past date.max.
+        resp = self.client.get("/trends", params={"start": "9999-12-27", "end": "9999-12-30"}, auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200)
+
+    def test_needs_login(self):
+        self.assertEqual(self.client.get("/trends").status_code, 401)
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
@@ -475,6 +631,17 @@ class TicketPageUxTest(EstimatesCase):
             self.assertIn(text, summary)
         self.assertIn("no usage in this period", section(page, "usage"))
         self.assertNotIn("<meter", summary)
+
+    def test_summary_turns_sessions_and_time(self):
+        # T3: lifetime turns, top-level sessions and session time; the usage tiles show the range's turns.
+        self.sql("UPDATE sessions SET last_seen_at = started_at + interval '65 minutes' WHERE session_id = 's1'")
+        page = self.page(**self.OCTOBER)
+        summary = section(page, "summary")
+        self.assertRegex(summary, r'<div class="label">Turns</div><div class="value">2</div>\s*'
+                                  r'<div class="muted">1 session (subagents not counted) · 1h 05m session time · all time</div>')
+        self.assertRegex(section(page, "usage"), r'<div class="label">Turns</div><div class="value">0</div>')
+        usage_tiles = section(self.page(start="2026-11-01", end="2026-11-30"), "usage")
+        self.assertRegex(usage_tiles, r'<div class="label">Turns</div><div class="value">2</div>')
 
     def test_summary_meters(self):
         # B1: one meter per limit, warn at 80 % or more, bad over 100 %.
@@ -701,7 +868,7 @@ class TableCaptionTest(ModelCase):
     def pages(self):
         return {path: self.client.get(path, auth=("u", "p")) for path in (
             f"/tickets/{self.done}", f"/projects/{self.gh}/settings", "/settings", f"/projects/{self.gh}/estimates",
-            "/?start=2026-11-01&end=2026-11-30")}
+            "/?start=2026-11-01&end=2026-11-30", "/trends")}
 
     def test_every_table_has_a_caption(self):
         pages = self.pages()
