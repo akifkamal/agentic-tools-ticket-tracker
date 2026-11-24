@@ -3,3 +3,7 @@
 {% macro hours(v) %}{% if v is none %}<span class="muted">—</span>{% else %}{{ "%.1f" % v }}{% endif %}{% endmacro %}
 {% macro money(v, hourly) %}{% if hourly is none %}<span class="muted">set an hourly rate</span>{% elif v is none %}<span class="muted">—</span>{% else %}{{ v | usd }}{% endif %}{% endmacro %}
 {% macro tier(name, p) %}{% if name is none %}<span class="muted">—</span>{% else %}{{ name }} ({{ "%.0f" % (p * 100) }}%){% endif %}{% endmacro %}
+{% macro suggested(e) %}{% if e.tokens_suggested is none %}<span class="muted">—</span>{% else %}{{ e.tokens_suggested | tokens }} <span class="muted">(p{{ e.suggested_pct }})</span>{% endif %}{% endmacro %}
+{% macro review_hours(e) %}{{ hours(e.review_hours) }}{% if e.review_source and e.review_source != "decider" %} <span class="muted">({{ e.review_source }})</span>{% endif %}{% endmacro %}
+{# A budget row (budget_usd, budget_tokens; None = no limit of that kind), as "$25.00 · 2.00M tokens". #}
+{% macro budget_value(b) %}{% if b is none %}<span class="muted">—</span>{% elif b.budget_usd is none and b.budget_tokens is none %}<span class="muted">no limit</span>{% else %}{% if b.budget_usd is not none %}{{ b.budget_usd | usd }}{% endif %}{% if b.budget_usd is not none and b.budget_tokens is not none %} · {% endif %}{% if b.budget_tokens is not none %}{{ b.budget_tokens | tokens }} tokens{% endif %}{% endif %}{% endmacro %}

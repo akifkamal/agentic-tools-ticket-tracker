@@ -140,3 +140,68 @@ CREATE TABLE IF NOT EXISTS ticket_prs (
 );
 -- When the ticket's PRs were last collected (NULL = never).
 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS prs_fetched_at timestamptz;
+
+-- Classifier models (stage 3 of docs/prd/issue-estimates.md): every trained version, promoted or not, and failed
+-- trainings (error set, no blob). project_id NULL = the pooled model. n_rows: finished tickets the training saw
+-- (the next one is due at n_rows + TRAIN_EVERY); n_train / n_holdout: the candidate's split, a promoted model's blob
+-- is refitted on all n_rows. error_*: median |log(expected / actual)| on the held-out tickets. At most one active
+-- model per kind and scope; the blob is a pickle tied to sklearn_version.
+CREATE TABLE IF NOT EXISTS ticket_models (
+    model_id         serial PRIMARY KEY,
+    kind             text NOT NULL CHECK (kind IN ('tokens', 'review')),
+    project_id       integer REFERENCES projects,
+    version          integer NOT NULL,
+    scorer_version   text NOT NULL,
+    trained_at       timestamptz NOT NULL DEFAULT now(),
+    n_rows           integer NOT NULL,
+    n_train          integer,
+    n_holdout        integer,
+    error_candidate  double precision,
+    error_current    double precision,
+    current_source   text,
+    promoted         boolean NOT NULL DEFAULT false,
+    active           boolean NOT NULL DEFAULT false,
+    sklearn_version  text NOT NULL,
+    blob             bytea,
+    meta             jsonb,           -- edges, medians, feature names
+    error            text
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ticket_models_version ON ticket_models (kind, coalesce(project_id, 0), version);
+CREATE UNIQUE INDEX IF NOT EXISTS ticket_models_active ON ticket_models (kind, coalesce(project_id, 0)) WHERE active;
+
+-- Budgets (stage 5 of docs/prd/issue-estimates.md). budget_events is the append-only history of a ticket's budgets:
+-- clients' own changes (user, default, auto; keyed by client + the client's event id, so a resend is harmless) and
+-- the admin's (admin, admin cleared; client_id NULL). NULL budget = no limit of that kind. set_by: the admin's login
+-- or the client's user@host.
+CREATE TABLE IF NOT EXISTS budget_events (
+    event_id         serial PRIMARY KEY,
+    ticket_id        integer NOT NULL REFERENCES tickets,
+    client_id        uuid REFERENCES clients,
+    client_event_id  text,
+    session_id       text,
+    source           text NOT NULL CHECK (source IN ('user', 'default', 'auto', 'admin', 'admin cleared')),
+    budget_usd       double precision,
+    budget_tokens    bigint,
+    set_at           timestamptz NOT NULL DEFAULT now(),
+    set_by           text,
+    UNIQUE (client_id, client_event_id)
+);
+CREATE INDEX IF NOT EXISTS budget_events_ticket_time ON budget_events (ticket_id, set_at);
+
+-- The admin budget in force on a ticket (locked on every client); clearing it deletes the row.
+CREATE TABLE IF NOT EXISTS ticket_admin_budgets (
+    ticket_id      integer PRIMARY KEY REFERENCES tickets,
+    budget_usd     double precision,
+    budget_tokens  bigint,
+    set_at         timestamptz NOT NULL DEFAULT now(),
+    set_by         text
+);
+
+-- The last "retrain now" outcome per scope (project_id, 0 = pooled): the settings page shows it after the
+-- POST/redirect/GET, so a reload doesn't train again.
+CREATE TABLE IF NOT EXISTS retrain_outcomes (
+    scope       integer PRIMARY KEY,
+    message     text,
+    error       text,
+    at          timestamptz NOT NULL DEFAULT now()
+);

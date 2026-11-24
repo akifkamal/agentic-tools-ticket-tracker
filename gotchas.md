@@ -7,14 +7,30 @@ Behavior that tends to surprise people, why it happens, and what to do about it.
 
 **`12` and `#12` are two tickets locally, but one ticket on the server.** The plugin stores a ticket exactly
 as you typed it, so local budgets and `report` treat them separately. The server normalizes GitHub issue
-numbers, so the dashboard merges them. Pick one style per team.
+numbers, so the dashboard merges them. Admin budgets and estimates from the server do match either style
+locally. Pick one style per team.
 
-**Budgets are local.** `budget 50` is stored only in that machine's SQLite file and isn't synced. Two
-developers on the same ticket each have their own budget and alerts. The dashboard shows spend, not budgets.
+**Your own budgets apply to your machine only.** `budget 50` is enforced only by that machine. It is synced as
+budget history, so the ticket page shows each client's budget, but two developers on the same ticket each have
+their own budget and alerts. Only an admin budget (set on the ticket page) applies to everyone.
+
+**An admin budget reaches a client only at its next sync.** Hooks never call the server. A budget set or raised
+on the ticket page applies after the client's next sync (after a turn, throttled by `sync_interval_seconds`, or at
+session end); until then the old budget, or the client's own, stays in force. With `hard_budget`, a developer
+stopped by an admin budget waits for that sync after the admin raises it: each prompt turned away by it starts a
+background sync (still throttled), and the pause message names the `sync` command to fetch it at once. An offline
+client keeps its own budget.
 
 **A ticket belongs to a repo on the server.** `#12` in `acme/api` and `#12` in `acme/web` are different
 tickets on the dashboard, though locally they share one entry. If a ticket name is used in more than one
-repo, the local `report` shows it without a title rather than guess which one.
+repo, the local `report` shows it without a title rather than guess which one, and its local spend and budget
+percentages add up both repos' usage.
+
+**When the repo isn't known, the lowest admin budget wins.** The client matches a ticket against the admin
+budgets of the repos its sessions worked in, as learned from earlier syncs. If it was worked in several repos, or
+its folder has never synced (or has no remote), every repo with an admin budget for that name counts, and each
+limit (USD, tokens) is the lowest of them. Estimates are stricter: with an unknown repo and the name in more than
+one repo, no estimate is shown.
 
 **Forks are checked against the fork.** The project comes from the `origin` remote. If `origin` is your fork
 and the issues live in the upstream repo, tickets are looked up in the fork and show as `invalid`.
@@ -125,6 +141,25 @@ late estimate (marked `late`) while open.
 recompute the baseline with that ticket's tokens removed from the history, so the comparison isn't flattered by
 the answer. The current estimate on the same page uses the full history and can differ.
 
+**Classifier models are tied to the scikit-learn version.** Models are pickled into `ticket_models` with
+`sklearn.__version__`. After an upgrade that changes it, saved models aren't loaded: estimates fall back to the
+pooled model, history or the decider guess, and the next training check retrains that scope once. If that
+retrained version isn't promoted (it has to beat the fallback), the scope stays on the fallback until a later
+version is. "Retrain now" forces it sooner.
+
+**Accuracy is in-sample for tickets an active model trained on.** A promoted model is refitted on every finished
+ticket, and the baseline panel and accuracy figures use it for those same tickets (only the history leaves the
+ticket out). Read accuracy as optimistic once a classifier is active; the held-out errors on the model list are
+the honest comparison.
+
+**A model can be promoted by luck.** Promotion only needs a lower median error on the held-out tickets (at least
+10). With few tickets and noisy labels, a candidate can win by chance. Each later training compares against it,
+so a lucky model is replaced when a better one comes along.
+
+**Estimates on clients can be stale, never wiped by a server error.** If the server fails to build estimates
+for a sync response it sends `estimates: null`, and the client keeps the ones it has. An old server sends none.
+A repo's estimates are replaced only by a response that carries them.
+
 **PRs that never reference their issue aren't found.** PR signals come from the issue's timeline: merged PRs in
 the same repo that cross-reference it ("Fixes #12" in the PR, or a mention). A squash merge that names the issue
 only in the commit message, a PR in another repo, or an unmerged PR is missing, and the ticket shows no PRs.
@@ -136,6 +171,14 @@ settings page and the ticket is skipped until its next refresh.
 **Nothing appears in the agent when a sync fails.** Background syncs never interrupt the agent. Failures
 go to `~/.ticket-tracker/sync.log`, and the rows stay pending until a sync succeeds. Hook errors go to
 `errors.log`. Run `python scripts/ticket_tracker.py sync` to see the result directly.
+
+**Budget changes sent to a server from before admin budgets are lost to it.** A server older than stage 5
+ignores the request's `budgets`, but the request succeeds, so the client marks those events synced and never
+sends them again. Upgrading the server later doesn't bring that history back; only later changes reach it.
+
+**A budget change waits while its session is rejected.** The server files a budget change under its session's
+project. If the server rejects that session, the change stays pending and goes with the session once the server
+accepts it; it is only dropped (and logged in `sync.log`) when the server rejects the change itself.
 
 **Syncs are throttled.** Hooks sync at most once per `sync_interval_seconds` (60), and a session's end
 always syncs. In OpenCode there is no session-end event, so steps from the last minute of a session wait
@@ -157,6 +200,10 @@ by a proxy, or by a server running a different version) skips nothing. To re-sen
 **Sessions outside a git repo are grouped per machine and folder** (`local/<host>/<folder>`). If you add
 a remote later, sync re-checks the folder at most every 10 minutes, then re-sends that session's usage under
 the real repo.
+
+**A budget set before any session waits.** The server files a budget change under its session's project, so a
+`set-budget` for a ticket no session has used yet stays local until a session picks the ticket, then goes with
+that session's next sync.
 
 **Which repo counts is decided at sync time, not at session start.** A remote added, changed or removed
 before the first sync is what the session gets.

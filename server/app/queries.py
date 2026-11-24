@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from . import estimates
 
@@ -123,9 +124,11 @@ def baseline_score(conn: psycopg.Connection, ticket_id: int) -> dict | None:
 
 
 LATEST_SCORE = """SELECT t.ticket_id, t.project_id, t.ticket, t.title, t.url, t.state, ok.score_id, ok.answers,
-                  ok.late, ok.scored_at, CASE WHEN ok.score_id IS NULL THEN err.error END AS error
+                  ok.features, ok.scorer_version, ok.late, ok.scored_at,
+                  CASE WHEN ok.score_id IS NULL THEN err.error END AS error
            FROM tickets t
-           LEFT JOIN LATERAL (SELECT s.score_id, s.answers, s.late, s.scored_at FROM ticket_scores s
+           LEFT JOIN LATERAL (SELECT s.score_id, s.answers, s.features, s.scorer_version, s.late, s.scored_at
+                              FROM ticket_scores s
                               WHERE s.ticket_id = t.ticket_id AND s.error IS NULL
                               ORDER BY s.scored_at DESC, s.score_id DESC LIMIT 1) ok ON true
            LEFT JOIN LATERAL (SELECT s.error FROM ticket_scores s
@@ -134,10 +137,25 @@ LATEST_SCORE = """SELECT t.ticket_id, t.project_id, t.ticket, t.title, t.url, t.
 
 
 def latest_scores(conn: psycopg.Connection, project_id: int) -> list[dict]:
-    """Every open ticket of the project with its latest successful score (answers, late, scored_at; error NULL),
-    or, without one, its latest error (answers NULL); tickets never scored have both NULL."""
+    """Every open ticket of the project with its latest successful score (answers, features, scorer_version, late,
+    scored_at; error NULL), or, without one, its latest error (answers NULL); tickets never scored have both NULL."""
     return conn.execute(f"{LATEST_SCORE} WHERE t.project_id = %s AND t.state = 'open' ORDER BY t.ticket_id",
                         (project_id,)).fetchall()
+
+
+def open_scored_issues(conn: psycopg.Connection, project_id: int, limit: int) -> list[dict]:
+    """`latest_scores`' rows of the project's open tickets that have a successful score, newest tickets first, at
+    most `limit` (the sync response's estimates)."""
+    return conn.execute(f"{LATEST_SCORE} WHERE t.project_id = %s AND t.state = 'open' AND ok.score_id IS NOT NULL "
+                        "ORDER BY t.ticket_id DESC LIMIT %s", (project_id, limit)).fetchall()
+
+
+def sync_estimate_projects(conn: psycopg.Connection, project_ids) -> list[dict]:
+    """Of these projects, the GitHub ones with estimates enabled (project_id, repo), by repo."""
+    if not project_ids:
+        return []
+    return conn.execute("SELECT project_id, repo FROM projects WHERE project_id = ANY(%s) AND provider = 'github' "
+                        "AND estimates_enabled ORDER BY repo", (list(project_ids),)).fetchall()
 
 
 def latest_score(conn: psycopg.Connection, ticket_id: int) -> dict | None:
@@ -162,7 +180,7 @@ FINISHED = f"""SELECT {{columns}}
                   FROM usage u JOIN tickets ct ON ct.ticket_id = u.ticket_id AND ct.state = 'closed'
                   WHERE (%(project)s::integer IS NULL OR ct.project_id = %(project)s)
                   GROUP BY u.ticket_id) u USING (ticket_id)
-            JOIN LATERAL (SELECT s.answers FROM ticket_scores s
+            JOIN LATERAL (SELECT s.answers, s.features, s.scorer_version FROM ticket_scores s
                           WHERE s.ticket_id = t.ticket_id AND s.error IS NULL AND NOT s.late
                             AND s.scored_at < u.first_used
                           ORDER BY s.scored_at DESC, s.score_id DESC LIMIT 1) b ON true
@@ -180,14 +198,15 @@ def finished_tickets(conn: psycopg.Connection, project_id: int | None = None,
                      prs_due_limit: int | None = None) -> list[dict]:
     """Finished tickets (closed, no usage for 7 days, >= 10K tokens incl. subagents) with a baseline score, as
     `baseline_score` picks it: the last successful non-late score before the first usage. Rows carry the ticket
-    name, the project's provider and repo, the baseline answers, actual tokens, cost and `unpriced` (usage rows
+    name, the project's provider and repo, the baseline answers, features and scorer_version, actual tokens, cost and `unpriced` (usage rows
     without a cost, so the cost is a lower bound). Only closed tickets' usage is aggregated, and with `project_id`
     only that project's.
 
     With `prs_due_limit`, only GitHub tickets whose PR signals were never fetched or are older than 7 days, at
     most that many, least recently fetched first (the PR signals collector's queue); those rows also carry the
     project's encrypted token."""
-    columns = "t.ticket_id, t.ticket, t.project_id, p.provider, p.repo, b.answers, u.tokens, u.cost, u.unpriced"
+    columns = ("t.ticket_id, t.ticket, t.project_id, p.provider, p.repo, b.answers, b.features, b.scorer_version, "
+               "u.tokens, u.cost, u.unpriced")
     if prs_due_limit is None:
         return conn.execute(FINISHED.format(columns=columns) + " ORDER BY t.ticket_id",
                             _finished_params(project_id)).fetchall()
@@ -215,6 +234,109 @@ def history_by_tier(conn: psycopg.Connection, project_id: int) -> tuple[dict[str
         if row["project_id"] == project_id:
             project.setdefault(tier, []).append(row["tokens"])
     return project, everywhere
+
+
+def training_rows(conn: psycopg.Connection, project_id: int | None, kind: str,
+                  scorer_version: str | None) -> list[dict]:
+    """The classifier's training rows (shape in `classifier`'s docstring, plus ticket_id and project_id): the
+    finished tickets of a project (None = every project, the pooled model) whose baseline score, as
+    `finished_tickets` picks it, has `scorer_version`. Kind "review" keeps only tickets with hand-entered review
+    hours above 0. Oldest finish first."""
+    if scorer_version is None:
+        return []
+    columns = """t.ticket_id, t.project_id, b.answers, b.features, b.scorer_version, u.tokens,
+                 u.last_used AS finished_at,
+                 (SELECT e.review_hours FROM ticket_effort e WHERE e.ticket_id = t.ticket_id) AS review_hours"""
+    review = (" AND EXISTS (SELECT 1 FROM ticket_effort e WHERE e.ticket_id = t.ticket_id AND e.review_hours > 0)"
+              if kind == "review" else "")
+    return conn.execute(FINISHED.format(columns=columns) + " AND b.scorer_version = %(version)s" + review
+                        + " ORDER BY u.last_used, t.ticket_id",
+                        _finished_params(project_id, version=scorer_version)).fetchall()
+
+
+def projects_with_finished(conn: psycopg.Connection) -> list[int]:
+    """Projects that have at least one finished ticket (any baseline version)."""
+    return [r["project_id"] for r in conn.execute(
+        FINISHED.format(columns="DISTINCT t.project_id") + " ORDER BY t.project_id", _finished_params(None))]
+
+
+def latest_scorer_version(conn: psycopg.Connection) -> str | None:
+    """The `scorer_version` of the newest successful score anywhere."""
+    row = conn.execute("""SELECT scorer_version FROM ticket_scores WHERE error IS NULL
+                          ORDER BY scored_at DESC, score_id DESC LIMIT 1""").fetchone()
+    return row["scorer_version"] if row else None
+
+
+MODEL_COLUMNS = """model_id, kind, project_id, version, scorer_version, trained_at, n_rows, n_train, n_holdout,
+                   error_candidate, error_current, current_source, promoted, active, sklearn_version, meta, error"""
+SCOPE = "kind = %(kind)s AND project_id IS NOT DISTINCT FROM %(project)s"
+
+
+def active_model(conn: psycopg.Connection, kind: str, project_id: int | None) -> dict | None:
+    """The active model of a kind and scope (project_id None = pooled), with its blob; None without one."""
+    return conn.execute(f"SELECT {MODEL_COLUMNS}, blob FROM ticket_models WHERE {SCOPE} AND active",
+                        {"kind": kind, "project": project_id}).fetchone()
+
+
+def last_model(conn: psycopg.Connection, kind: str, project_id: int | None, scorer_version: str) -> dict | None:
+    """The newest model row (failed trainings included) of a kind and scope for `scorer_version`, without its
+    blob: its `n_rows` is what the next training is counted from."""
+    return conn.execute(
+        f"""SELECT {MODEL_COLUMNS} FROM ticket_models WHERE {SCOPE} AND scorer_version = %(version)s
+            ORDER BY version DESC LIMIT 1""",
+        {"kind": kind, "project": project_id, "version": scorer_version}).fetchone()
+
+
+def save_retrain_outcome(conn: psycopg.Connection, project_id: int | None, message: str | None,
+                         error: str | None) -> None:
+    """Store a scope's (project_id None = pooled) latest "retrain now" outcome lines."""
+    conn.execute("""INSERT INTO retrain_outcomes (scope, message, error) VALUES (%s, %s, %s)
+                    ON CONFLICT (scope) DO UPDATE SET message = EXCLUDED.message, error = EXCLUDED.error,
+                                                      at = now()""", (project_id or 0, message, error))
+
+
+def retrain_outcome(conn: psycopg.Connection, project_id: int | None) -> dict | None:
+    """A scope's latest "retrain now" outcome (message, error, at); None when there was none."""
+    return conn.execute("SELECT message, error, at FROM retrain_outcomes WHERE scope = %s",
+                        (project_id or 0,)).fetchone()
+
+
+def models_for(conn: psycopg.Connection, project_id: int | None) -> list[dict]:
+    """Every model row of one scope (project_id None = the pooled models), without blobs: by kind, newest first."""
+    return conn.execute(
+        f"""SELECT {MODEL_COLUMNS} FROM ticket_models WHERE project_id IS NOT DISTINCT FROM %(project)s
+            ORDER BY kind DESC, version DESC""", {"project": project_id}).fetchall()
+
+
+def save_model(conn: psycopg.Connection, *, kind: str, project_id: int | None, scorer_version: str, n_rows: int,
+               sklearn_version: str, n_train: int | None = None, n_holdout: int | None = None,
+               error_candidate: float | None = None, error_current: float | None = None,
+               current_source: str | None = None, promoted: bool = False, blob: bytes | None = None,
+               meta: dict | None = None, error: str | None = None) -> dict:
+    """Store a model row as the next version of its kind and scope; returns its model_id and version. A promoted
+    model becomes the active one: the previous active model of that kind and scope is deactivated in the same
+    transaction (an advisory lock per kind and scope serialises concurrent saves)."""
+    scope = {"kind": kind, "project": project_id}
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('ticket_models:' || %(kind)s), coalesce(%(project)s::integer, 0))",
+                     scope)
+        if promoted:
+            conn.execute(f"UPDATE ticket_models SET active = false WHERE {SCOPE} AND active", scope)
+        return conn.execute(
+            f"""INSERT INTO ticket_models (kind, project_id, version, scorer_version, n_rows, n_train, n_holdout,
+                    error_candidate, error_current, current_source, promoted, active, sklearn_version, blob, meta,
+                    error)
+                SELECT %(kind)s, %(project)s::integer, COALESCE(MAX(version), 0) + 1, %(scorer_version)s,
+                       %(n_rows)s::integer, %(n_train)s::integer, %(n_holdout)s::integer,
+                       %(error_candidate)s::double precision, %(error_current)s::double precision,
+                       %(current_source)s::text, %(promoted)s::boolean, %(promoted)s::boolean,
+                       %(sklearn_version)s, %(blob)s::bytea, %(meta)s::jsonb, %(error)s::text
+                FROM ticket_models WHERE {SCOPE}
+                RETURNING model_id, version""",
+            {**scope, "scorer_version": scorer_version, "n_rows": n_rows, "n_train": n_train,
+             "n_holdout": n_holdout, "error_candidate": error_candidate, "error_current": error_current,
+             "current_source": current_source, "promoted": promoted, "sklearn_version": sklearn_version,
+             "blob": blob, "meta": None if meta is None else Jsonb(meta), "error": error}).fetchone()
 
 
 PRICED_RECENT = """u.cost_usd IS NOT NULL AND u.recorded_at >= now() - make_interval(days => %(days)s)
@@ -329,3 +451,86 @@ def set_token(conn: psycopg.Connection, project_id: int, token_enc: bytes | None
         """UPDATE projects SET token_enc = %s, token_hint = %s, token_missing = %s,
                   token_set_at = CASE WHEN %s::bytea IS NULL THEN NULL ELSE now() END
            WHERE project_id = %s""", (token_enc, hint, missing, token_enc, project_id))
+
+
+# Budgets (stage 5). An admin budget is the row in ticket_admin_budgets; every change, the admin's and the clients',
+# is also a budget_events row.
+BUDGET_EVENT = "source, budget_usd, budget_tokens, set_at, set_by"
+
+
+def set_admin_budget(conn: psycopg.Connection, ticket_id: int, usd: float | None, tokens: int | None,
+                     set_by: str | None) -> None:
+    """Set (or replace) a ticket's admin budget and record it in the history, in one transaction."""
+    with conn.transaction():
+        conn.execute(
+            """INSERT INTO ticket_admin_budgets (ticket_id, budget_usd, budget_tokens, set_at, set_by)
+               VALUES (%s, %s, %s, now(), %s)
+               ON CONFLICT (ticket_id) DO UPDATE SET budget_usd = EXCLUDED.budget_usd,
+                   budget_tokens = EXCLUDED.budget_tokens, set_at = EXCLUDED.set_at, set_by = EXCLUDED.set_by""",
+            (ticket_id, usd, tokens, set_by))
+        conn.execute("""INSERT INTO budget_events (ticket_id, source, budget_usd, budget_tokens, set_at, set_by)
+                        VALUES (%s, 'admin', %s, %s, now(), %s)""", (ticket_id, usd, tokens, set_by))
+
+
+def clear_admin_budget(conn: psycopg.Connection, ticket_id: int, set_by: str | None) -> bool:
+    """Remove a ticket's admin budget and record 'admin cleared'; False (and nothing recorded) when it had none."""
+    with conn.transaction():
+        gone = conn.execute("DELETE FROM ticket_admin_budgets WHERE ticket_id = %s RETURNING ticket_id",
+                            (ticket_id,)).fetchone()
+        if gone:
+            conn.execute("""INSERT INTO budget_events (ticket_id, source, set_at, set_by)
+                            VALUES (%s, 'admin cleared', now(), %s)""", (ticket_id, set_by))
+    return gone is not None
+
+
+def ticket_budget(conn: psycopg.Connection, ticket_id: int) -> dict:
+    """The ticket's budget in force and where it comes from:
+
+    - in_force: the admin budget while one is active (source 'admin'), else the latest client event; None when
+      neither exists (source, budget_usd, budget_tokens, set_at, set_by; None budgets = no limit of that kind)
+    - is_admin: whether in_force is the admin budget
+    - clients: each client's latest event (newest first) — the budgets an active admin budget overrides"""
+    admin = conn.execute("""SELECT 'admin' AS source, budget_usd, budget_tokens, set_at, set_by
+                            FROM ticket_admin_budgets WHERE ticket_id = %s""", (ticket_id,)).fetchone()
+    clients = conn.execute(
+        f"""SELECT * FROM (SELECT DISTINCT ON (client_id) client_id, {BUDGET_EVENT} FROM budget_events
+                           WHERE ticket_id = %s AND client_id IS NOT NULL
+                           ORDER BY client_id, set_at DESC, event_id DESC) latest
+            ORDER BY set_at DESC""", (ticket_id,)).fetchall()
+    return {"in_force": admin or (clients[0] if clients else None), "is_admin": admin is not None,
+            "clients": clients}
+
+
+def budget_history(conn: psycopg.Connection, ticket_id: int) -> list[dict]:
+    """Every budget event of the ticket, newest first."""
+    return conn.execute(f"""SELECT event_id, client_id, {BUDGET_EVENT} FROM budget_events WHERE ticket_id = %s
+                            ORDER BY set_at DESC, event_id DESC""", (ticket_id,)).fetchall()
+
+
+def budgets_for_project(conn: psycopg.Connection, project_id: int) -> dict[int, dict]:
+    """ticket_id -> the budget in force (as `ticket_budget` picks it: budget_usd, budget_tokens, source, is_admin)
+    for every ticket of the project that has one, in one query."""
+    rows = conn.execute(
+        """SELECT t.ticket_id, a.ticket_id IS NOT NULL AS is_admin,
+                  CASE WHEN a.ticket_id IS NULL THEN e.budget_usd ELSE a.budget_usd END AS budget_usd,
+                  CASE WHEN a.ticket_id IS NULL THEN e.budget_tokens ELSE a.budget_tokens END AS budget_tokens,
+                  CASE WHEN a.ticket_id IS NULL THEN e.source ELSE 'admin' END AS source
+           FROM tickets t
+           LEFT JOIN ticket_admin_budgets a ON a.ticket_id = t.ticket_id
+           LEFT JOIN LATERAL (SELECT be.budget_usd, be.budget_tokens, be.source FROM budget_events be
+                              WHERE be.ticket_id = t.ticket_id AND be.client_id IS NOT NULL
+                              ORDER BY be.set_at DESC, be.event_id DESC LIMIT 1) e ON true
+           WHERE t.project_id = %s AND (a.ticket_id IS NOT NULL OR e.source IS NOT NULL)""",
+        (project_id,)).fetchall()
+    return {r["ticket_id"]: r for r in rows}
+
+
+def admin_budgets_for_projects(conn: psycopg.Connection, project_ids) -> list[dict]:
+    """The active admin budgets of every ticket of these projects (ticket, repo, budget_usd, budget_tokens, set_at,
+    set_by), by repo and ticket."""
+    if not project_ids:
+        return []
+    return conn.execute(
+        """SELECT t.ticket, p.repo, a.budget_usd, a.budget_tokens, a.set_at, a.set_by
+           FROM ticket_admin_budgets a JOIN tickets t USING (ticket_id) JOIN projects p USING (project_id)
+           WHERE t.project_id = ANY(%s) ORDER BY p.repo, t.ticket""", (list(project_ids),)).fetchall()

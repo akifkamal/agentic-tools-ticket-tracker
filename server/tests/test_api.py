@@ -29,8 +29,10 @@ TEST_DB = os.environ.get("TEST_DATABASE_URL")
 KEY = {"Authorization": "Bearer k1"}
 SAME_ORIGIN = {"Origin": "http://testserver"}
 RAW_TOKEN = "ghp_" + "S3cretTokenValue0123456789abcdWXYZ"
-SETTINGS_ACTIONS = ("estimates", "token", "token/delete", "budget")
-WRITE_PATHS = tuple(f"/projects/1/settings/{a}" for a in SETTINGS_ACTIONS) + ("/settings",)
+SETTINGS_ACTIONS = ("estimates", "token", "token/delete", "budget", "retrain")
+TICKET_ACTIONS = ("effort", "budget", "budget/clear")
+WRITE_PATHS = (tuple(f"/projects/1/settings/{a}" for a in SETTINGS_ACTIONS) + ("/settings", "/settings/retrain")
+               + tuple(f"/tickets/1/{a}" for a in TICKET_ACTIONS))
 
 
 def body(client_id, usage=(), sessions=()):
@@ -100,7 +102,7 @@ class DatabaseCase(unittest.TestCase):
     """A fresh schema and app per test; subclasses add the tests."""
 
     def settings(self, url):
-        return Settings(database_url=url, api_keys={"k1": "alice"}, validate_interval=0)
+        return Settings(database_url=url, api_keys={"k1": "alice"}, validate_interval=0, train_check_seconds=0)
 
     def setUp(self):
         self.schema = f"tt_test_{uuid.uuid4().hex[:10]}"
@@ -271,7 +273,8 @@ class SettingsCase(DatabaseCase):
         self.data_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.data_dir, True)
         return Settings(database_url=url, api_keys={"k1": "alice"}, validate_interval=0, dashboard_user="u",
-                        dashboard_password=self.password, secret_key=self.secret_key, score_data_dir=self.data_dir)
+                        dashboard_password=self.password, secret_key=self.secret_key, score_data_dir=self.data_dir,
+                        train_check_seconds=0)
 
     def setUp(self):
         super().setUp()
@@ -665,6 +668,8 @@ class EstimatesViewTest(EstimatesCase):
         self.assertIn("1.00M", row)
         self.assertIn("decider guess", row)
         self.assertIn("$1.34", row)             # 447K tokens at the default $3 per 1M
+        self.assertIn("668.7K", row)            # suggested budget: p75 of 200K-1M, 200K x 5^0.75
+        self.assertIn("(p75)", row)
         self.assertIn("not yet scored", self.row(page, unscored))
         self.assertIn("decider down", self.row(page, errored))
         self.assertNotIn("Closed already", page)
@@ -728,6 +733,7 @@ class EstimatesViewTest(EstimatesCase):
         row = self.row(self.page(), ticket_id)
         self.assertIn("history n=5", row)
         self.assertIn("300.0K", row)            # median of 100K..500K
+        self.assertIn("400.0K", row)            # suggested budget: p75 of 100K..500K
 
     def test_accuracy_and_effort(self):
         hit = self.finished(500_000)            # actual bucket 200K-1M = the baseline's most probable bucket
@@ -798,7 +804,7 @@ class EstimatesApiTest(EstimatesCase):
         self.assertEqual(issue["agent_tier"], {"tier": "3", "p": 0.6})
         self.assertEqual((issue["implement_hours"], issue["review_hours"]), (2.5, 0.5))
         self.assertEqual(issue["tokens"], {"expected": 447214, "low": 200000, "high": 1000000,
-                                           "source": "decider guess"})
+                                           "suggested": 668740, "suggested_pct": 75, "source": "decider guess"})
         self.assertEqual(issue["agent_cost_usd"], 1.34)
         self.assertEqual((issue["human_cost_usd"], issue["review_cost_usd"], issue["net_saving_usd"]),
                          (250.0, 50.0, 198.66))
@@ -901,7 +907,8 @@ class TicketPageTest(EstimatesCase):
         page = self.ticket_page(ticket_id)
         panel = section(page, "estimate")
         self.assertIsNotNone(panel)
-        for text in ("3 (60%)", "2 (70%)", "447.2K", "200.0K", "1.00M", "decider guess", "$1.34", "default"):
+        for text in ("3 (60%)", "2 (70%)", "447.2K", "200.0K", "1.00M", "decider guess", "$1.34", "default",
+                     "Suggested budget", "668.7K", "p75"):
             self.assertIn(text, panel)
         self.assertNotIn(">late<", panel)
         self.assertIsNone(section(page, "actual"))

@@ -3,13 +3,17 @@ no HTML."""
 from __future__ import annotations
 
 import statistics
-from dataclasses import asdict
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import asdict, dataclass
 from typing import Mapping, Sequence
 
 import psycopg
 
-from . import estimates, queries
+from . import classifier, estimates, queries
 from .config import Settings
+from .questions import question_set, scorer_version
 
 SORTS = ("saving", "cost", "tier")
 
@@ -61,33 +65,108 @@ def rates_for(conn: psycopg.Connection, settings: Settings, project_id: int, own
     return {"rate": rate, "rate_source": rate_source, "hourly": hourly, "hourly_source": hourly_source}
 
 
+def current_scorer_version(conn: psycopg.Connection, settings: Settings) -> str | None:
+    """The `scorer_version` new scores carry: computed from the question set when DECIDER_MODEL is set (as the
+       scorer does), else the version of the newest successful score (the model id otherwise comes from the
+       decider's /health, which neither the views nor the trainer ask). None when nothing was scored yet."""
+    if settings.decider_model:
+        return scorer_version(question_set(settings), settings.decider_model)
+    return queries.latest_scorer_version(conn)
+
+
+MODEL_SCOPES = ("project", "pooled")
+
+
+@dataclass
+class ActiveModel:
+    trained: classifier.Trained
+    version: int
+    scope: str                     # "project" or "pooled"
+
+    @property
+    def label(self) -> str:
+        return f"classifier v{self.version} ({self.scope})"
+
+
+def load_active(conn: psycopg.Connection, kind: str, project_id: int | None, version: str | None,
+                scopes: Sequence[str] = MODEL_SCOPES) -> ActiveModel | None:
+    """The classifier that applies to a project's estimates of `kind`: its own active model, else the pooled one
+       (only the scopes in `scopes`), when it was trained for the current scorer `version` and loads under this
+       scikit-learn; None otherwise (history or the decider guess apply)."""
+    if version is None:
+        return None
+    for scope in scopes:
+        row = queries.active_model(conn, kind, project_id if scope == "project" else None)
+        if row is None or row["scorer_version"] != version or row["blob"] is None:
+            continue
+        trained = classifier.load(bytes(row["blob"]), row["sklearn_version"])
+        if trained is not None and trained.kind == kind:
+            return ActiveModel(trained, row["version"], scope)
+    return None
+
+
 class Engine:
     """The estimate engine set up for one project: the rate and hourly rate in use (with their sources), the
-       project's finished tickets and the token history (project and all projects) by most probable agent tier."""
+       project's finished tickets, the token history (project and all projects) by most probable agent tier, the
+       current scorer version and the classifiers that apply (tokens and review, `load_active`).
 
-    def __init__(self, conn: psycopg.Connection, settings: Settings, project_id: int):
+       Token precedence for a score: the project's model, the pooled model, history, the decider guess; a model
+       only applies to a score with the current `scorer_version`. A review model replaces the decider's expected
+       review hours. `scopes` limits the models considered (the trainer's pooled comparison: only the pooled one).
+       This is the one path for the Estimates view, the ticket page, the API and the trainer's current predictor."""
+
+    def __init__(self, conn: psycopg.Connection, settings: Settings, project_id: int,
+                 scopes: Sequence[str] = MODEL_SCOPES):
         self.bounds = settings.agent_token_buckets
         self._rates = rates_for(conn, settings, project_id)
         self.rate, self.rate_source = self._rates["rate"], self._rates["rate_source"]
         self.hourly, self.hourly_source = self._rates["hourly"], self._rates["hourly_source"]
         self.finished = queries.finished_tickets(conn, project_id)
         self.history_project, self.history_global = queries.history_by_tier(conn, project_id)
+        self.scorer_version = current_scorer_version(conn, settings)
+        self.models = {kind: load_active(conn, kind, project_id, self.scorer_version, scopes)
+                       for kind in classifier.KINDS}
 
-    def run(self, answers, late: bool) -> estimates.Estimate:
-        """A score's estimate with the full history."""
-        return self._run(answers, late, self.history_project, self.history_global)
+    def run(self, score: Mapping) -> estimates.Estimate:
+        """A score's estimate with the full history (`score`: answers, late, features, scorer_version)."""
+        return self._run(score, bool(score.get("late")), self.history_project, self.history_global)
 
-    def baseline(self, row: dict) -> estimates.Estimate:
-        """What a finished ticket's baseline answers give, with the ticket itself left out of the history."""
+    def baseline(self, row: Mapping) -> estimates.Estimate:
+        """What a finished ticket's baseline (answers, features, scorer_version; actual tokens) gives, with the
+           ticket itself left out of the history. Models are not refitted without it: an active model may have
+           seen this ticket in training, so its figure here is in-sample (and flatters the accuracy figures)."""
         answers = row["answers"] or {}
         tier, _ = estimates.most_probable(answers.get("agent_tier"), estimates.options_for("agent_tier"))
-        return self._run(answers, False, _without(self.history_project, tier, row["tokens"]),
+        return self._run(row, False, _without(self.history_project, tier, row["tokens"]),
                          _without(self.history_global, tier, row["tokens"]))
 
-    def _run(self, answers, late, history_project, history_global) -> estimates.Estimate:
-        return estimates.estimate(answers, late=late, history_project=history_project,
+    def model_label(self, kind: str) -> str | None:
+        """The label of the classifier that applies to current-version scores of `kind`; None without one."""
+        model = self.models.get(kind)
+        return model.label if model else None
+
+    def _predict(self, kind: str, score: Mapping) -> tuple[ActiveModel, classifier.Prediction] | None:
+        model = self.models.get(kind)
+        if model is None or score.get("scorer_version") != self.scorer_version:
+            return None
+        prediction = classifier.predict(model.trained, score.get("answers"), score.get("features"))
+        return None if prediction.expected is None else (model, prediction)
+
+    def _run(self, score: Mapping, late: bool, history_project, history_global) -> estimates.Estimate:
+        model_tokens = model_review = None
+        found = self._predict("tokens", score)
+        if found:
+            model, p = found
+            model_tokens = estimates.ModelTokens(p.expected, p.low, p.high, p.suggested, p.suggested_pct,
+                                                 model.label)
+        found = self._predict("review", score)
+        if found:
+            model, p = found
+            model_review = (p.expected, model.label)
+        return estimates.estimate(score.get("answers"), late=late, history_project=history_project,
                                   history_global=history_global, rate=self.rate, rate_source=self.rate_source,
-                                  hourly=self.hourly, hourly_source=self.hourly_source, bounds=self.bounds)
+                                  hourly=self.hourly, hourly_source=self.hourly_source, bounds=self.bounds,
+                                  model_tokens=model_tokens, model_review=model_review)
 
     def rates(self) -> dict:
         return dict(self._rates)
@@ -103,7 +182,8 @@ def estimates_for_project(conn: psycopg.Connection, settings: Settings, project_
     - accuracy: over the project's finished tickets, `matched` (actual token bucket = the baseline's most probable
       `agent_tokens` bucket), `share`, and `median_ratio` of actual ÷ expected tokens, where expected is what the
       baseline gave through the same engine (history without the ticket itself, else the decider guess)
-    - effort: finished tickets with hand-entered hours, review or by hand (`with_effort`), out of `finished`"""
+    - effort: finished tickets with hand-entered hours, review or by hand (`with_effort`), out of `finished`
+    - budgets: ticket_id -> the budget in force (`queries.budgets_for_project`; `is_admin` marks an admin budget)"""
     sort = sort if sort in SORTS else "saving"
     engine = Engine(conn, settings, project_id)
 
@@ -113,7 +193,7 @@ def estimates_for_project(conn: psycopg.Connection, settings: Settings, project_
         if issue["score_id"] is None:
             unscored.append({**base, "error": issue["error"]})
             continue
-        rows.append({**base, "scored_at": issue["scored_at"], **asdict(engine.run(issue["answers"], issue["late"]))})
+        rows.append({**base, "scored_at": issue["scored_at"], **asdict(engine.run(issue))})
 
     matched, ratios = 0, []
     mine = engine.finished
@@ -132,6 +212,7 @@ def estimates_for_project(conn: psycopg.Connection, settings: Settings, project_
                      "median_ratio": statistics.median(ratios) if ratios else None},
         "effort": {"with_effort": queries.count_with_effort(conn, [r["ticket_id"] for r in mine]),
                    "finished": len(mine)},
+        "budgets": queries.budgets_for_project(conn, project_id),
     }
 
 
@@ -157,7 +238,8 @@ def api_issue(ticket: Mapping, scored_at=None, est: Mapping | None = None) -> di
     tokens = None
     if est.get("tokens") is not None:
         tokens = {"expected": _round(est["tokens"], None), "low": _round(est["tokens_low"], None),
-                  "high": _round(est["tokens_high"], None), "source": est["tokens_source"]}
+                  "high": _round(est["tokens_high"], None), "suggested": _round(est["tokens_suggested"], None),
+                  "suggested_pct": est["suggested_pct"], "source": est["tokens_source"]}
     tier = lambda name: None if est.get(name) is None else {  # noqa: E731
         "tier": est[name], "p": _round(est[f"{name}_p"], P)}
     return {
@@ -165,11 +247,86 @@ def api_issue(ticket: Mapping, scored_at=None, est: Mapping | None = None) -> di
         "late": est.get("late"), "scored_at": scored_at,
         "human_tier": tier("human_tier"), "agent_tier": tier("agent_tier"),
         "implement_hours": _round(est.get("implement_hours"), HOURS),
-        "review_hours": _round(est.get("review_hours"), HOURS), "tokens": tokens,
+        "review_hours": _round(est.get("review_hours"), HOURS), "review_source": est.get("review_source"),
+        "tokens": tokens,
         "agent_cost_usd": _round(est.get("agent_cost"), USD), "human_cost_usd": _round(est.get("human_cost"), USD),
         "review_cost_usd": _round(est.get("review_cost"), USD),
         "net_saving_usd": _round(est.get("net_saving"), USD),
     }
+
+
+# A client's sync pass sends several requests, each answered with the covered projects' estimates; building an
+# Engine (rates, finished tickets, history, model unpickling) for each would make the sync hot path heavy. So
+# `sync_estimates` keeps each project's list for SYNC_CACHE_SECONDS, at most SYNC_CACHE_SIZE projects (least
+# recently used dropped), reused only while `_sync_fingerprint` is unchanged.
+SYNC_CACHE_SECONDS = 60.0
+SYNC_CACHE_SIZE = 256
+_SYNC_CACHE: OrderedDict[tuple, tuple[float, tuple, Settings, list[dict]]] = OrderedDict()
+_SYNC_CACHE_LOCK = threading.Lock()   # sync requests run in a threadpool
+
+# Everything that changes the estimates at once: any new or removed score (the current scorer version can come from
+# another project's), the active models of the project and the pooled scope, the project's and the global budgeting
+# settings, and the project's tickets (opened, closed or added). The where (database, schema) is part of it, so one
+# process serving several schemas (the tests) can't mix them up. What drifts slowly is left to the TTL: finished
+# tickets and the token history, and the observed rate (both follow usage, which every sync adds to).
+FINGERPRINT = """SELECT current_database() AS db, current_schema() AS schema,
+    (SELECT row(max(score_id), count(*))::text FROM ticket_scores) AS scores,
+    (SELECT array_agg(model_id ORDER BY model_id)::text FROM ticket_models
+      WHERE active AND (project_id = %(project)s OR project_id IS NULL)) AS models,
+    (SELECT row(budget_model, usd_per_mtok, hourly_rate)::text FROM projects WHERE project_id = %(project)s) AS own,
+    (SELECT string_agg(key || '=' || coalesce(value, ''), ',' ORDER BY key) FROM app_settings) AS glob,
+    (SELECT row(count(*) FILTER (WHERE state = 'open'), max(ticket_id))::text FROM tickets
+      WHERE project_id = %(project)s) AS tickets"""
+
+
+def _sync_fingerprint(conn: psycopg.Connection, project_id: int) -> tuple:
+    return tuple(conn.execute(FINGERPRINT, {"project": project_id}).fetchone().values())
+
+
+def clear_sync_cache() -> None:
+    with _SYNC_CACHE_LOCK:
+        _SYNC_CACHE.clear()
+
+
+def sync_estimates(conn: psycopg.Connection, settings: Settings, project: Mapping, limit: int) -> list[dict]:
+    """The estimates a sync response carries for one project (`project`: project_id and repo): its open issues
+       with a successful score, newest first, at most `limit`, through the same `Engine` as the Estimates view
+       (one per project). Ticket names are the server's; tokens are whole numbers.
+
+       Cached per project for SYNC_CACHE_SECONDS while `_sync_fingerprint` is unchanged (see FINGERPRINT for what
+       may lag by up to that long); the result is then the one the uncached path gave at that time."""
+    fingerprint = _sync_fingerprint(conn, project["project_id"])
+    key = (fingerprint[:2], project["project_id"], project["repo"], limit, id(settings))
+    now = time.monotonic()
+    with _SYNC_CACHE_LOCK:
+        hit = _SYNC_CACHE.get(key)
+        if hit is not None and hit[0] > now and hit[1] == fingerprint and hit[2] is settings:
+            _SYNC_CACHE.move_to_end(key)
+            return [dict(e) for e in hit[3]]
+    out = _sync_estimates(conn, settings, project, limit)
+    with _SYNC_CACHE_LOCK:
+        # `settings` is kept in the entry, so its id can't be reused by another Settings while cached.
+        _SYNC_CACHE[key] = (now + SYNC_CACHE_SECONDS, fingerprint, settings, out)
+        _SYNC_CACHE.move_to_end(key)
+        while len(_SYNC_CACHE) > SYNC_CACHE_SIZE:
+            _SYNC_CACHE.popitem(last=False)
+    return [dict(e) for e in out]
+
+
+def _sync_estimates(conn: psycopg.Connection, settings: Settings, project: Mapping, limit: int) -> list[dict]:
+    issues = queries.open_scored_issues(conn, project["project_id"], limit)
+    if not issues:
+        return []
+    engine = Engine(conn, settings, project["project_id"])
+    out = []
+    for issue in issues:
+        est = engine.run(issue)
+        out.append({"ticket": issue["ticket"], "repo": project["repo"], "agent_tier": est.agent_tier,
+                    "agent_tier_p": _round(est.agent_tier_p, P), "tokens": _round(est.tokens, None),
+                    "tokens_low": _round(est.tokens_low, None), "tokens_high": _round(est.tokens_high, None),
+                    "tokens_suggested": _round(est.tokens_suggested, None), "suggested_pct": est.suggested_pct,
+                    "rate": _round(est.rate, RATE), "source": est.tokens_source})
+    return out
 
 
 def unscored_reason(error: str | None) -> str:
@@ -207,7 +364,8 @@ def api_ticket(conn: psycopg.Connection, settings: Settings, project: Mapping, t
         review, prs = done["review"], done["review"]["prs"]
         out["actual"] = {"tokens": _round(done["tokens"], None), "cost_usd": _round(done["cost"], USD),
                          "ratio": _round(done["ratio"], RATIO), "unpriced_calls": done["unpriced_calls"]}
-        out["review"] = {"predicted_hours": _round(review["predicted_hours"], HOURS), "measured": {
+        out["review"] = {"predicted_hours": _round(review["predicted_hours"], HOURS),
+                         "predicted_source": review["predicted_source"], "measured": {
             "source": review["source"], "hours": _round(review["hours"], HOURS),
             "merged": prs["merged"], "review_rounds": prs["review_rounds"],
             "review_comments": prs["review_comments"], "lines": prs["lines"],
@@ -256,7 +414,7 @@ def ticket_estimate(conn: psycopg.Connection, settings: Settings, ticket_id: int
     engine = Engine(conn, settings, latest["project_id"])
     current = None
     if latest["score_id"] is not None:
-        current = {"scored_at": latest["scored_at"], **asdict(engine.run(latest["answers"], latest["late"]))}
+        current = {"scored_at": latest["scored_at"], **asdict(engine.run(latest))}
     effort = queries.ticket_effort(conn, ticket_id)
     prs = pr_rows(queries.ticket_prs(conn, ticket_id))
 
@@ -269,7 +427,8 @@ def ticket_estimate(conn: psycopg.Connection, settings: Settings, ticket_id: int
             "baseline": asdict(baseline), "tokens": row["tokens"], "cost": row["cost"],
             "unpriced_calls": row["unpriced"],
             "ratio": row["tokens"] / baseline.tokens if baseline.tokens else None,
-            "review": {"predicted_hours": baseline.review_hours, "hours": hand,
+            "review": {"predicted_hours": baseline.review_hours, "predicted_source": baseline.review_source,
+                       "hours": hand,
                        "source": "hand" if hand is not None else "prs", "prs": pr_summary(prs)},
         }
     return {"ticket_id": ticket_id, "project_id": latest["project_id"], "current": current,

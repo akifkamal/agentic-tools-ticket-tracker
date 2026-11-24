@@ -16,7 +16,7 @@
 {% if message %}<p class="panel" style="color:var(--ok);margin-top:16px">{{ message }}</p>{% endif %}
 {% if error %}<p class="panel" style="color:var(--bad);margin-top:16px">{{ error }}</p>{% endif %}
 
-{% from "_macros.html" import hours, money, tier %}
+{% from "_macros.html" import budget_value, hours, money, suggested, tier %}
 {% macro tokens_or_dash(e) %}{% if e.tokens is none %}<span class="muted">—</span>{% else %}{{ e.tokens | tokens }}{% endif %}{% endmacro %}
 
 <section id="estimate">
@@ -28,11 +28,13 @@
     <div class="muted">human tier {{ tier(cur.human_tier, cur.human_tier_p) }}</div></div>
   <div class="panel tile"><div class="label">Expected tokens</div><div class="value">{{ tokens_or_dash(cur) }}</div>
     <div class="muted">{% if cur.tokens is not none %}{{ cur.tokens_low | tokens }}–{{ cur.tokens_high | tokens }} · {% endif %}{{ cur.tokens_source }}</div></div>
+  <div class="panel tile"><div class="label">Suggested budget</div><div class="value">{{ suggested(cur) }}</div>
+    <div class="muted">tokens{% if cur.suggested_pct is not none %} · p{{ cur.suggested_pct }} of the estimate{% endif %}</div></div>
   <div class="panel tile"><div class="label">Agent cost</div>
     <div class="value">{% if cur.agent_cost is none %}—{% else %}{{ cur.agent_cost | usd }}{% endif %}</div>
     <div class="muted">{{ cur.rate | usd }} per 1M tokens · {{ cur.rate_source }}</div></div>
   <div class="panel tile"><div class="label">Hours</div><div class="value">{{ hours(cur.implement_hours) }}</div>
-    <div class="muted">implement · review {{ hours(cur.review_hours) }}</div></div>
+    <div class="muted">implement · review {{ hours(cur.review_hours) }} ({{ cur.review_source }})</div></div>
   <div class="panel tile"><div class="label">Human cost</div><div class="value">{{ money(cur.human_cost, est.hourly) }}</div>
     <div class="muted">review {{ money(cur.review_cost, est.hourly) }}{% if est.hourly is not none %} · {{ est.hourly | usd }}/h, {{ est.hourly_source }}{% endif %}</div></div>
   <div class="panel tile"><div class="label">Net saving</div><div class="value">{{ money(cur.net_saving, est.hourly) }}</div>
@@ -44,6 +46,68 @@
 {% else %}
 <p class="panel muted">no estimate: not yet scored</p>
 {% endif %}
+</section>
+
+<section id="budget">
+<h2>budget</h2>
+{% set now = budget.in_force %}
+{% macro when(t) %}{{ t.strftime("%Y-%m-%d %H:%M UTC") }}{% endmacro %}
+<div class="panel">
+  {% if now %}
+  <p style="margin-top:0">in force: <b>{{ budget_value(now) }}</b> ·
+    {% if budget.is_admin %}<span class="badge pending">set by admin</span> {{ now.set_by or "?" }}, {{ when(now.set_at) }}
+    {% else %}{{ now.source }} · {{ now.set_by or "?" }}, {{ when(now.set_at) }}{% endif %}</p>
+  {% else %}
+  <p style="margin-top:0" class="muted">no budget set</p>
+  {% endif %}
+  {% if budget.is_admin and budget.clients %}
+  <ul style="margin:0 0 12px;padding-left:18px">
+    {% for c in budget.clients %}
+    <li><span class="badge none">overridden by admin</span> {{ c.set_by or "?" }}: {{ budget_value(c) }} <span class="muted">({{ c.source }}, {{ when(c.set_at) }})</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <p class="comment">an admin budget is locked on every client and takes effect at each client's next sync</p>
+  {% if budget_history %}
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>When</th><th>Source</th><th class="num">USD</th><th class="num">Tokens</th><th>Who</th></tr></thead>
+    <tbody>
+    {% for e in budget_history %}
+      <tr><td>{{ when(e.set_at) }}</td><td>{{ e.source }}</td>
+        <td class="num">{% if e.budget_usd is none %}<span class="muted">—</span>{% else %}{{ e.budget_usd | usd }}{% endif %}</td>
+        <td class="num">{% if e.budget_tokens is none %}<span class="muted">—</span>{% else %}{{ e.budget_tokens | tokens }}{% endif %}</td>
+        <td>{{ e.set_by or "?" }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="comment">no budget history</p>
+  {% endif %}
+  {% if can_edit %}
+  {% set typed = budget_form or {} %}
+  {% set admin = now if budget.is_admin else none %}
+  {% macro admin_value(key) %}{% if key in typed %}{{ typed[key] }}{% elif admin and admin[key] is not none %}{% if key == "budget_usd" %}{{ admin[key] | number }}{% else %}{{ admin[key] }}{% endif %}{% endif %}{% endmacro %}
+  <form method="post" action="/tickets/{{ ticket.ticket_id }}/budget" style="display:flex;flex-direction:column;gap:10px;max-width:560px;margin-top:12px">
+    <label style="display:flex;flex-direction:column;gap:4px" class="muted">admin budget (USD)
+      <input name="budget_usd" inputmode="decimal" autocomplete="off" value="{{ admin_value('budget_usd') }}" placeholder="blank: no USD limit">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px" class="muted">admin budget (tokens)
+      <input name="budget_tokens" autocomplete="off" value="{{ admin_value('budget_tokens') }}" placeholder="blank: no token limit (e.g. 2000000, 500k, 2M)">
+    </label>
+    <span class="comment">at least one; USD up to 1,000,000, tokens up to 10,000,000,000</span>
+    <div><button type="submit">set admin budget</button></div>
+  </form>
+  {% if budget.is_admin %}
+  <form method="post" action="/tickets/{{ ticket.ticket_id }}/budget/clear" style="margin-top:10px">
+    <button type="submit">clear admin budget</button>
+  </form>
+  {% endif %}
+  {% else %}
+  <p class="comment" style="margin:0">read-only: set DASHBOARD_PASSWORD on the server to set an admin budget</p>
+  {% endif %}
+</div>
 </section>
 
 {% set done = est.finished %}
@@ -62,10 +126,10 @@
   <div class="panel tile"><div class="label">Review hours</div>
     {% if done.review.source == "hand" %}
     <div class="value">{{ "%g" % done.review.hours }}</div>
-    <div class="muted">hand entry (authoritative) · predicted {{ hours(done.review.predicted_hours) }}</div>
+    <div class="muted">hand entry (authoritative) · predicted {{ hours(done.review.predicted_hours) }} ({{ done.review.predicted_source }})</div>
     {% else %}
     <div class="value">{{ hours(done.review.predicted_hours) }}</div>
-    <div class="muted">predicted · no hand entry</div>
+    <div class="muted">predicted ({{ done.review.predicted_source }}) · no hand entry</div>
     {% endif %}</div>
 </div>
 {% if done.review.source != "hand" %}

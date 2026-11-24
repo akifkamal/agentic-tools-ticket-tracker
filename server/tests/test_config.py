@@ -50,6 +50,15 @@ class SettingsTest(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=bad):
                     Settings.from_env()
 
+    def test_training_settings(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            s = Settings.from_env()
+        self.assertEqual((s.train_min_tickets, s.train_every, s.train_check_seconds), (50, 20, 3600))
+        env = {"TRAIN_MIN_TICKETS": "30", "TRAIN_EVERY": "5", "TRAIN_CHECK_SECONDS": "0"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            s = Settings.from_env()
+        self.assertEqual((s.train_min_tickets, s.train_every, s.train_check_seconds), (30, 5, 0))
+
     def test_token_buckets_must_increase(self):
         self.assertEqual(parse_token_buckets("500,2k"), [500, 2000])
         for bad in ("1M,200K", "1M,1M", "abc", ","):

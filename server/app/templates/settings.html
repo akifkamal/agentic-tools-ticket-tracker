@@ -12,4 +12,6 @@
 <h2>budgeting</h2>
 <p class="comment">used for issue estimates; a project's own settings override these</p>
 {% include "_budget.html" %}
+
+{% with title = "pooled classifier models", note = "learnt from every project's finished tickets; used for projects without an active model of their own" %}{% include "_models.html" %}{% endwith %}
 {% endblock %}

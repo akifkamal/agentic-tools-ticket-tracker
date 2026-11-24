@@ -90,6 +90,59 @@ class SchemaTest(unittest.TestCase):
             with self.assertRaises(psycopg.errors.UniqueViolation):
                 conn.execute("INSERT INTO ticket_prs (ticket_id, pr_number) SELECT ticket_id, 7 FROM tickets")
 
+    def test_stage_3_models_table(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            self.assertEqual(self.columns(conn, "ticket_models"),
+                             {"model_id", "kind", "project_id", "version", "scorer_version", "trained_at", "n_rows",
+                              "n_train", "n_holdout", "error_candidate", "error_current", "current_source",
+                              "promoted", "active", "sklearn_version", "blob", "meta", "error"})
+            conn.execute("INSERT INTO projects (provider, repo) VALUES ('github', 'acme/widgets')")
+            insert = ("INSERT INTO ticket_models (kind, project_id, version, scorer_version, n_rows, sklearn_version) "
+                      "VALUES (%s, %s, %s, 'v', 50, '1.5')")
+            project = conn.execute("SELECT project_id FROM projects").fetchone()[0]
+            conn.execute(insert, ("tokens", None, 1))
+            conn.execute(insert, ("tokens", project, 1))
+            conn.execute(insert, ("review", None, 1))
+            conn.execute(SCHEMA)
+            row = conn.execute("SELECT promoted, active, trained_at FROM ticket_models LIMIT 1").fetchone()
+            self.assertEqual(row[:2], (False, False))
+            self.assertIsNotNone(row[2])
+            with self.assertRaises(psycopg.errors.UniqueViolation):    # pooled: NULL project counts as one scope
+                conn.execute(insert, ("tokens", None, 1))
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                conn.execute(insert, ("hours", None, 2))
+
+    def test_stage_5_budget_tables(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            self.assertEqual(self.columns(conn, "budget_events"),
+                             {"event_id", "ticket_id", "client_id", "client_event_id", "session_id", "source",
+                              "budget_usd", "budget_tokens", "set_at", "set_by"})
+            self.assertEqual(self.columns(conn, "ticket_admin_budgets"),
+                             {"ticket_id", "budget_usd", "budget_tokens", "set_at", "set_by"})
+            conn.execute("INSERT INTO projects (provider, repo) VALUES ('github', 'acme/widgets')")
+            conn.execute("INSERT INTO tickets (project_id, ticket) SELECT project_id, '#1' FROM projects")
+            conn.execute("INSERT INTO clients (client_id) VALUES ('00000000-0000-0000-0000-000000000001')")
+            event = ("INSERT INTO budget_events (ticket_id, client_id, client_event_id, source, budget_usd, set_by) "
+                     "SELECT ticket_id, %s, %s, %s, 5, 'x' FROM tickets")
+            client = "00000000-0000-0000-0000-000000000001"
+            conn.execute(event, (client, "e1", "user"))
+            conn.execute(event, (None, None, "admin"))
+            conn.execute(event, (None, None, "admin cleared"))       # admin events never collide
+            conn.execute("INSERT INTO ticket_admin_budgets (ticket_id, budget_tokens, set_by) "
+                         "SELECT ticket_id, 1000, 'u' FROM tickets")
+            conn.execute(SCHEMA)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM budget_events").fetchone()[0], 3)
+            self.assertIsNotNone(conn.execute("SELECT set_at FROM budget_events LIMIT 1").fetchone()[0])
+            self.assertIsNotNone(conn.execute("SELECT set_at FROM ticket_admin_budgets").fetchone()[0])
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                conn.execute(event, (client, "e1", "user"))
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                conn.execute(event, (client, "e2", "guess"))
+
 
 if __name__ == "__main__":
     unittest.main()

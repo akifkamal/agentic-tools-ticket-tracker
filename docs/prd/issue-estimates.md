@@ -1,7 +1,7 @@
 # PRD: Issue complexity and cost estimates
 
-Status: draft, 2026-11-21. Stage 1 is planned in `docs/plan.md`; stages 2-4 get their own plan once the previous
-stage ships.
+Status: stages 1-2 shipped (plans in `docs/archive/`). Stages 3-5 (stage 5 = admin budgets) are planned in
+`docs/plan.md` (2026-11-23).
 
 ## Problem
 
@@ -85,8 +85,13 @@ files for one Django file), so they carry no signal.
 3. Decider guess: probability-weighted midpoint of the `agent_tokens` buckets; range = smallest bucket span
    covering 80 % probability.
 
-Every estimate is labelled with its source (`classifier vN`, `history n=12`, `decider guess`). Estimates are
-stored as tokens and priced at display time.
+Every estimate is labelled with its source (`classifier v3 (project)`, `classifier v2 (pooled)`, `history n=12`,
+`decider guess`). Estimates are stored as tokens and priced at display time.
+
+Every estimate also has a **suggested budget** in tokens: the history p75; the decider guess's p75; the
+classifier's p90 (decided 2026-11-23). For the decider and the classifier the percentile comes from their bucket
+distribution, interpolated logarithmically within the bucket (`lo × (hi/lo)^f`, consistent with the geometric
+midpoints) on the same closed edges as the range. The estimate names the percentile it used.
 
 ## Stages and acceptance criteria
 
@@ -186,29 +191,112 @@ Criteria:
 
 ### Stage 3: classifier
 
-- [ ] Per repo, training starts at `TRAIN_MIN_TICKETS` (50) finished, labelled tickets and repeats every
-      `TRAIN_EVERY` (20) new ones; a pooled model is trained across repos.
-- [ ] Inputs: baseline score answers and features; label: actual total tokens (incl. subagents) bucketed by the
-      repo's own quartiles, each bucket with its median tokens.
-- [ ] A new model is promoted only if it beats the current predictor on held-out tickets; each model version is
-      stored and every estimate names the version that made it.
-- [ ] A review-effort classifier trains only on tickets with hand-entered review hours, same thresholds.
-- [ ] A "retrain now" action exists (write-protected).
+Decided (2026-11-23): scikit-learn (multinomial logistic regression on standardized inputs) is added to the
+server's requirements. Models are pickled into Postgres together with the scikit-learn version; a model saved by
+another version is not loaded (the next training check retrains).
+
+Definitions:
+- **Inputs**: the baseline score's answers (every option's probability, in a fixed order from the question set)
+  and its numeric features (missing = 0, plus a "missing" indicator). Inputs depend on `scorer_version`: only
+  tickets whose baseline has the current `scorer_version` train or are predicted by a model; others fall back.
+  The training check knows the current `scorer_version` without the decider: from the question set and
+  `DECIDER_MODEL` when set, else the newest successful score's.
+- **Labels (tokens)**: actual total tokens (incl. subagents) bucketed by the training set's own quartiles (repo
+  model: the repo's; pooled: all repos'); each bucket keeps its median tokens. A model's expected tokens are
+  Σ p(bucket) × bucket median; its range is the smallest bucket span covering 80 %; its suggested budget is the
+  p90 of the bucket distribution, as above.
+- **Held out**: the newest 20 % of the training set by finish time, at least 10 tickets. Error is the median
+  |log(expected ÷ actual)|. The candidate (trained on the rest) is compared with the current predictor, i.e.
+  what the estimates would otherwise show (repo model: the repo's active model, else the pooled active model;
+  pooled model: the pooled active model; else history with the ticket left out, else decider guess; review: the
+  active review model, else the decider's expected review hours) on the same tickets, and promoted only when its
+  error is lower. An active model may have seen those tickets in training (it was refitted on all of them). A promoted candidate is refitted on all tickets before it is stored as active.
+- **Finished at**: the ticket's last usage `recorded_at`.
+
+Criteria:
+- [ ] Per repo, training starts at `TRAIN_MIN_TICKETS` (50) finished, labelled tickets with a current-version
+      baseline and repeats every `TRAIN_EVERY` (20) new ones; a pooled model is trained the same way across repos.
+      A training check runs every `TRAIN_CHECK_SECONDS` (default 3600, 0 = off) and does not need the decider.
+- [ ] Precedence of the token estimate: repo model → pooled model (repos without a promoted repo model) → history →
+      decider guess. Every estimate names the version that made it.
+- [ ] A new model is promoted only if it beats the current predictor on held-out tickets; every trained model
+      version (promoted or not) is stored with its training size, held-out size and both errors, and listed on the
+      project settings page (pooled: on `/settings`).
+- [ ] A review-effort classifier trains only on finished tickets with hand-entered review hours, same thresholds;
+      labels are the review-hour buckets; it is compared with the decider's expected review hours and, when
+      promoted, replaces them (source shown).
+- [ ] A "retrain now" action exists on the project settings page and `/settings` (pooled), `editor`-protected. It
+      trains regardless of `TRAIN_EVERY` (still needs `TRAIN_MIN_TICKETS`) and reports the outcome. One scope
+      trains in one place at a time: while it is being trained (by the training check or another "retrain now"),
+      "retrain now" says training is already running, and the training check skips that scope. Reloading the page
+      after a retrain shows the outcome again without training again.
+- [ ] The first training check runs a short while after start-up, not at start-up; shutdown waits for a check in
+      progress to stop after its current scope.
+- [ ] A training failure is logged and stored on the model row; it never stops the loop or the dashboard.
 
 ### Stage 4: agent budget suggestions
 
-- [ ] The sync response carries estimates for the open issues of the projects in the request; the client stores
-      them in a local `estimates` table. Hooks make no network calls.
-- [ ] Choosing a ticket with a stored estimate shows tier, expected tokens and cost range, and a suggested
-      `budget` at p75. Without a stored estimate nothing is shown.
-- [ ] `auto_budget_from_estimate` (default false) sets the p75 budget automatically and says so, and never
-      replaces a budget already set.
+- [ ] The sync response carries estimates for the open issues of the projects in the request (GitHub projects with
+      estimates enabled; issues with a successful score, newest first, at most `SYNC_ESTIMATES_MAX` = 2000 per
+      project; a failure building them sends `estimates: null`, never fails the sync, and the client then keeps its
+      stored estimates): ticket, repo, agent tier with probability, expected tokens, range,
+      suggested budget and its percentile, rate and source. A project's list is reused for up to 60 s while its
+      scores, active models, budgeting settings and tickets are unchanged (a client's sync pass sends several
+      requests); the observed rate and the token history can lag by that long. The client replaces its local `estimates` rows for those repos. Hooks make no network
+      calls.
+- [ ] Repo-aware matching (decided 2026-11-23: matching only; the local tickets table stays keyed by name). The
+      sync response maps each git remote in the request to its server repo; the client caches folder → remote →
+      repo, so a session in a folder that has synced before knows its repo without network. Ticket names match
+      when equal after trimming, dropping a leading `#` and ignoring case (`12` = `#12`), within the session's
+      repo. Only when the repo isn't known yet (a folder never synced, or no remote) is the name matched across
+      repos: a single repo matches, several show nothing (as with titles).
+- [ ] Choosing a ticket with a stored estimate shows tier, expected tokens and range, cost range (range × rate)
+      and its source, and a suggested `budget <N> tokens` (the suggested budget, naming its percentile). Without
+      a stored estimate nothing is shown.
+- [ ] `auto_budget_from_estimate` (default false) sets the suggested budget automatically (tokens) and says so, and
+      never replaces a budget already set (by the user, a configured default or an admin).
 - [ ] Works for Claude, Codex and OpenCode; hook failures still never break the agent.
+
+### Stage 5: admin budgets and budget history
+
+Decided (2026-11-23): an admin budget is **locked** on every client, and the server keeps the full budget history.
+The dashboard login is the admin (one login, as in stage 2).
+
+- [ ] The ticket page has a "Budget" panel (`editor`-protected writes) where the admin sets a ticket's budget in
+      USD and/or tokens (a blank field = no limit of that kind), for any ticket including unworked issues, and can
+      clear it. Values must be > 0 and within sane bounds.
+- [ ] Clients sync their own budget changes up: every change made with `budget …` or `set-budget` (source `user`),
+      from the configured default (`default`) or from the estimate (`auto`), with the resulting USD and token
+      values, the time, and the session it applies to (the session that set it, else the ticket's latest session;
+      a change with no session yet waits until one exists). Resending is harmless (keyed by client + event id).
+- [ ] The server keeps an append-only budget history per ticket: source (`user`, `default`, `auto`, `admin`,
+      `admin cleared`), USD, tokens, when, and who (the admin's login name, or the client's user and host).
+- [ ] The ticket page shows the budget in force and its source. While an admin budget is active it is marked
+      "set by admin" with who and when, and each client budget it replaces is listed as "overridden by admin";
+      then the full history. The Estimates view shows each issue's budget with an "admin" marker.
+- [ ] The sync response carries the active admin budgets of every ticket in the projects of the request (so a
+      ticket not yet worked on is covered), and which projects it covers. The client applies them when it syncs
+      and when a ticket is chosen (from its local copy, no network). Matching uses the repos the ticket was worked
+      in on this client (its sessions' repos, stage 4 rule): one known repo → that repo's admin budget; several
+      repos, or repo not known yet → the lowest of each field over the matching repos,
+      resets `last_alert_pct` and any "continue anyway" when the value changes, and records the change locally as
+      source `admin` (not sent back up). An admin budget missing from a covered project's list has been cleared:
+      the client restores its own latest non-admin budget.
+- [ ] While an admin budget is active on a client: `budget …` and `set-budget` are refused with a message naming
+      the admin budget; the auto budget and configured defaults never replace it; status lines say "(set by
+      admin)"; with `hard_budget`, "continue anyway" is refused and the pause message says to ask the admin.
+- [ ] An admin budget takes effect on a client at its next sync (Stop / SessionEnd / OpenCode turn, throttled by
+      `sync_interval_seconds`); the panel says so.
 
 ## Risks
 
 - Decision models can be steered by crafted input; on public repos an issue author could bias a tier. Low impact
   while estimates are advisory, higher with `auto_budget_from_estimate`.
+- Admin budgets reach a client only when it syncs; an offline client keeps working under its own budget until then.
+- Any API-key holder can name a git remote in a sync request (a session's `repo_remote`) and receive that project's
+  open-issue names, estimates and admin budgets, without having worked in it. Acceptable while API keys are
+  handed out within one organisation; keys shared across organisations would need per-key project scoping.
+- Pickled models run code when loaded; they are only ever written by the server itself into its own database.
 - Small data: most repos may never reach 50 finished tickets, so history and decider guesses carry the estimate.
 - The decider's token buckets are uncalibrated for these agents; expect 2-3x absolute error until history exists.
 - Strands Decider serving, context limit and CPU latency, and CodeGraph's offline behaviour and index time on large

@@ -26,6 +26,8 @@
 <p class="comment">blank fields inherit the <a href="/settings">global settings</a></p>
 {% include "_budget.html" %}
 
+{% with title = "classifier models" %}{% include "_models.html" %}{% endwith %}
+
 <h2>last scoring pass</h2>
 <div class="panel">
   {% if scan %}

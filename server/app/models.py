@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, Field
 
@@ -51,10 +51,22 @@ class UsageIn(BaseModel):
     recorded_at: datetime
 
 
+class BudgetIn(BaseModel):
+    """A client's own budget change (stage 5): the resulting values (None = no limit of that kind)."""
+    event_id: str = Id
+    session_id: str = Id         # the session it applies to: its project decides the ticket
+    ticket: _cap(256) = Field(min_length=1)
+    budget_usd: float | None = Field(None, ge=0)
+    budget_tokens: int | None = Field(None, ge=0)
+    source: Literal["user", "default", "auto"]
+    set_at: datetime
+
+
 class SyncRequest(BaseModel):
     client: ClientIn
     sessions: list[SessionIn] = Field(default_factory=list, max_length=5000)
     usage: list[UsageIn] = Field(default_factory=list, max_length=5000)
+    budgets: list[BudgetIn] = Field(default_factory=list, max_length=5000)
 
 
 class TicketOut(BaseModel):
@@ -65,7 +77,45 @@ class TicketOut(BaseModel):
     title: str | None = None
 
 
+class AdminBudgetOut(BaseModel):
+    ticket: str               # the server's (provider-normalized) name
+    repo: str
+    budget_usd: float | None = None
+    budget_tokens: int | None = None
+    set_at: datetime
+    set_by: str | None = None
+
+
+class RemoteOut(BaseModel):
+    remote: str               # as the client sent it in sessions[].repo_remote
+    repo: str                 # the project it resolved to
+
+
+class EstimateOut(BaseModel):
+    """One open issue's estimate (stage 4), as the Estimates view computes it."""
+    ticket: str               # the server's (provider-normalized) name
+    repo: str
+    agent_tier: str | None = None
+    agent_tier_p: float | None = None
+    tokens: int | None = None
+    tokens_low: int | None = None
+    tokens_high: int | None = None
+    tokens_suggested: int | None = None
+    suggested_pct: int | None = None    # the percentile tokens_suggested is (75, or 90 for a classifier)
+    rate: float | None = None           # USD per 1M tokens
+    source: str | None = None           # what gave the tokens: "history n=12 (project)", "classifier v2 (pooled)", ...
+
+
 class SyncResponse(BaseModel):
     accepted_sessions: int
     accepted_usage: int
     tickets: list[TicketOut]
+    # Stage 5: the active admin budgets of every ticket in `projects` (the repos the request's sessions, usage and
+    # budgets touched); a covered repo's ticket missing from the list has none.
+    admin_budgets: list[AdminBudgetOut] = Field(default_factory=list)
+    projects: list[str] = Field(default_factory=list)
+    remotes: list[RemoteOut] = Field(default_factory=list)
+    # Stage 4: the estimates of the open, scored issues of the GitHub projects in `projects` that have estimates
+    # enabled (at most SYNC_ESTIMATES_MAX per project); null when building them failed, so the client keeps the
+    # estimates it has.
+    estimates: list[EstimateOut] | None = Field(default_factory=list)

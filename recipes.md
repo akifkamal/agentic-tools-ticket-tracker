@@ -21,6 +21,8 @@ Client snippets are Python, because `sqlite3` (the command-line tool) often isn'
 - [Add a developer](#add-a-developer)
 - [Query costs directly](#query-costs-directly)
 - [Check estimates for a repo](#check-estimates-for-a-repo)
+- [Set a budget for everyone on a ticket](#set-a-budget-for-everyone-on-a-ticket)
+- [Retrain the estimate classifier now](#retrain-the-estimate-classifier-now)
 - [Price a model the plugin doesn't know](#price-a-model-the-plugin-doesnt-know)
 - [Back up and restore the server](#back-up-and-restore-the-server)
 - [Run the server tests against a throwaway Postgres](#run-the-server-tests-against-a-throwaway-postgres)
@@ -168,6 +170,37 @@ curl -u "$DASHBOARD_USER:$DASHBOARD_PASSWORD" "https://tracker.example.com/api/v
 
 `net_saving_usd` is `null` until an hourly rate is set (`/settings`, or the project's settings page). An issue
 under `unscored` hasn't had a successful score yet; its `reason` is the last scoring error, if any.
+
+## Set a budget for everyone on a ticket
+
+1. Log in to the dashboard (needs `DASHBOARD_PASSWORD`) and open the ticket's page. A ticket nobody has worked on
+   yet is reachable from the project's Estimates view.
+2. In the "Budget" panel, enter USD and/or tokens (`500k`, `1.5M`) and press "set admin budget". "clear admin
+   budget" removes it, and each client goes back to its own latest budget.
+3. Each client picks it up at its next sync. To apply it on a machine right away, run
+   `python scripts/ticket_tracker.py sync` there.
+
+The panel's history lists every change. The same from Postgres:
+
+```
+psql-tt -c "SELECT e.set_at, e.source, e.budget_usd, e.budget_tokens, e.set_by
+            FROM budget_events e JOIN tickets t USING (ticket_id) JOIN projects p USING (project_id)
+            WHERE p.repo = 'acme/widgets' AND t.ticket = '#12' ORDER BY e.set_at DESC"
+```
+
+## Retrain the estimate classifier now
+
+Use "Retrain now" on the project's settings page (pooled model: `/settings`). It trains both the token and the
+review model regardless of `TRAIN_EVERY`, still needs `TRAIN_MIN_TICKETS` finished tickets, and shows the outcome
+of each. To see which versions exist and which is active:
+
+```
+psql-tt -c "SELECT kind, project_id, version, trained_at, n_train, n_holdout, error_candidate, error_current,
+                   current_source, promoted, active, error
+            FROM ticket_models ORDER BY kind, project_id NULLS FIRST, version DESC"
+```
+
+`project_id` NULL is the pooled model.
 
 ## Price a model the plugin doesn't know
 

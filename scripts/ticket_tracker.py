@@ -51,6 +51,9 @@ DEFAULT_CONFIG = {
     # At 100%, block new prompts and stop the agent mid-turn until the budget is raised or the user types
     # "continue anyway". Without it, the model is only told to wrap up.
     "hard_budget": False,
+    # When a ticket with no budget is chosen and the sync server has an estimate for it, set the estimate's
+    # suggested budget (tokens) as its budget. Never replaces a budget set by the user, a default or an admin.
+    "auto_budget_from_estimate": False,
     # Central server that collects usage from every client (see ../server). Unset disables syncing.
     "sync_url": None,
     "sync_api_key": None,
@@ -86,6 +89,7 @@ def load_config() -> dict:
         "TICKET_TRACKER_GUIDANCE_PCT": ("budget_guidance_pct", int),
         "TICKET_TRACKER_CONFIRM_PCT": ("budget_confirm_pct", int),
         "TICKET_TRACKER_HARD_BUDGET": ("hard_budget", lambda v: v.lower() not in ("0", "false", "no")),
+        "TICKET_TRACKER_AUTO_BUDGET": ("auto_budget_from_estimate", lambda v: v.lower() not in ("0", "false", "no")),
         "TICKET_TRACKER_SYNC_URL": ("sync_url", str),
         "TICKET_TRACKER_SYNC_KEY": ("sync_api_key", str),
         "TICKET_TRACKER_SYNC_INTERVAL": ("sync_interval_seconds", int),
@@ -151,6 +155,54 @@ CREATE TABLE IF NOT EXISTS kv (
     key    TEXT PRIMARY KEY,
     value  TEXT
 );
+-- Every budget change, sent to the sync server once it has a session (the server files it under that session's
+-- project). Admin changes are recorded too (synced = 1: they came from the server).
+CREATE TABLE IF NOT EXISTS budget_events (
+    event_id       TEXT PRIMARY KEY,
+    ticket         TEXT NOT NULL,
+    session_id     TEXT,
+    budget_usd     REAL,
+    budget_tokens  INTEGER,
+    source         TEXT NOT NULL,
+    set_at         TEXT NOT NULL,
+    synced         INTEGER NOT NULL DEFAULT 0
+);
+-- The server's active admin budgets, per repo, for the projects the last syncs covered.
+CREATE TABLE IF NOT EXISTS server_budgets (
+    repo           TEXT NOT NULL,
+    ticket         TEXT NOT NULL,
+    budget_usd     REAL,
+    budget_tokens  INTEGER,
+    set_by         TEXT,
+    set_at         TEXT,
+    PRIMARY KEY (repo, ticket)
+);
+-- git remote -> server repo, from sync responses; folder -> git remote ('' = none), from `sync`. Together they
+-- tell a hook a session's repo without running git or going to the network.
+CREATE TABLE IF NOT EXISTS remote_repos (
+    remote  TEXT PRIMARY KEY,
+    repo    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS folder_remotes (
+    cwd     TEXT PRIMARY KEY,
+    remote  TEXT NOT NULL
+);
+-- The server's estimates for the open issues of the projects the last syncs covered (ticket: the server's name).
+CREATE TABLE IF NOT EXISTS estimates (
+    repo              TEXT NOT NULL,
+    ticket            TEXT NOT NULL,
+    agent_tier        TEXT,
+    agent_tier_p      REAL,
+    tokens            INTEGER,
+    tokens_low        INTEGER,
+    tokens_high       INTEGER,
+    tokens_suggested  INTEGER,
+    suggested_pct     INTEGER,
+    rate              REAL,
+    source            TEXT,
+    updated_at        TEXT NOT NULL,
+    PRIMARY KEY (repo, ticket)
+);
 """
 
 MIGRATIONS = [
@@ -160,6 +212,9 @@ MIGRATIONS = [
     # A usage row is pending sync while rev > synced_rev; every change bumps rev.
     ("usage", "rev", "INTEGER NOT NULL DEFAULT 1"),
     ("usage", "synced_rev", "INTEGER NOT NULL DEFAULT 0"),
+    ("tickets", "budget_source", "TEXT"),      # default | user | auto | admin; NULL = no budget
+    ("tickets", "admin_set_by", "TEXT"),       # who set the admin budget in force, and when
+    ("tickets", "admin_set_at", "TEXT"),
 ]
 
 
@@ -178,7 +233,27 @@ def connect() -> sqlite3.Connection:
         columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    if _kv_get(conn, BUDGET_SOURCES_MIGRATION) is None:
+        _backfill_budget_sources(conn)
     return conn
+
+
+BUDGET_SOURCES_MIGRATION = "migration:budget-sources"
+
+
+def _backfill_budget_sources(conn):
+    """Budgets set before budget sources and events existed count as the user's own, with one event each (sent
+       like any other, so the server learns them), so clearing an admin budget later restores them. Once per
+       database; IMMEDIATE so two hooks connecting at once can't both do it."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _kv_get(conn, BUDGET_SOURCES_MIGRATION) is not None:
+            return
+        for trow in conn.execute("SELECT * FROM tickets WHERE budget_source IS NULL AND "
+                                 "(budget_usd IS NOT NULL OR budget_tokens IS NOT NULL)").fetchall():
+            conn.execute("UPDATE tickets SET budget_source='user' WHERE ticket=?", (trow["ticket"],))
+            record_budget_event(conn, trow["ticket"], trow["budget_usd"], trow["budget_tokens"], "user")
+        _kv_set(conn, BUDGET_SOURCES_MIGRATION, now())
 
 
 # --------------------------------------------------------------------------- pricing
@@ -257,20 +332,38 @@ def get_session(conn, session_id):
     return conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
 
 
-def ensure_ticket(conn, ticket, cfg):
-    conn.execute(
-        "INSERT OR IGNORE INTO tickets(ticket, budget_usd, budget_tokens, created_at) VALUES (?,?,?,?)",
-        (ticket, cfg.get("default_budget_usd"), cfg.get("default_budget_tokens"), now()),
-    )
+def ensure_ticket(conn, ticket, cfg, session_id=None, record=True):
+    """Creates the ticket with the configured default budget, if any. Returns True when it was created. With
+       record=False the caller records the default's event itself (_record_default_event), once it knows that
+       no admin budget replaced it."""
+    usd, tokens = cfg.get("default_budget_usd"), cfg.get("default_budget_tokens")
+    source = "default" if usd is not None or tokens is not None else None
+    created = conn.execute(
+        "INSERT OR IGNORE INTO tickets(ticket, budget_usd, budget_tokens, budget_source, created_at) "
+        "VALUES (?,?,?,?,?)", (ticket, usd, tokens, source, now()),
+    ).rowcount > 0
+    if created and record:  # only a new ticket gets the default, so it never replaces an admin budget
+        _record_default_event(conn, ticket, session_id)
+    return created
+
+
+def _record_default_event(conn, ticket, session_id):
+    trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (ticket,)).fetchone()
+    if trow and trow["budget_source"] == "default":
+        record_budget_event(conn, ticket, trow["budget_usd"], trow["budget_tokens"], "default", session_id)
 
 
 def assign_ticket(conn, session_id, ticket, cfg):
-    ensure_ticket(conn, ticket, cfg)
+    created = ensure_ticket(conn, ticket, cfg, session_id, record=False)
     # last_seen_at too, so the next sync sends the session with its new ticket.
     conn.execute("UPDATE sessions SET ticket=?, last_seen_at=? WHERE session_id=?", (ticket, now(), session_id))
     conn.execute("INSERT INTO ticket_assignments VALUES (?,?,?)", (session_id, ticket, now()))
     # Usage recorded before a ticket was chosen belongs to the ticket chosen first.
     conn.execute("UPDATE usage SET ticket=?, rev=rev+1 WHERE session_id=? AND ticket IS NULL", (ticket, session_id))
+    # An admin budget the last sync brought for this ticket (in this session's repo) applies right away.
+    _apply_admin_budgets(conn, [ticket])
+    if created:  # the default only counts as a budget change when no admin budget replaced it at once
+        _record_default_event(conn, ticket, session_id)
     # Subagent sessions spawned before the ticket was chosen work for the same ticket.
     for child in conn.execute("SELECT session_id FROM sessions WHERE parent_id=? AND ticket IS NULL",
                               (session_id,)).fetchall():
@@ -309,14 +402,198 @@ def parse_budget(text: str):
     raise ValueError(f"Can't read budget '{text}'. Try 'budget 50' (USD) or 'budget 2M tokens'.")
 
 
-def set_budget(conn, ticket, usd=None, tokens=None, cfg=None):
-    ensure_ticket(conn, ticket, cfg or load_config())
+class BudgetLocked(Exception):
+    """The ticket's budget was set by an admin on the sync server; clients can't change it."""
+
+
+def set_budget(conn, ticket, usd=None, tokens=None, cfg=None, source="user", session_id=None):
+    ensure_ticket(conn, ticket, cfg or load_config(), session_id)
+    trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (ticket,)).fetchone()
+    if is_admin_budget(trow):
+        raise BudgetLocked(admin_lock_message(trow))
     if usd is not None:
         conn.execute("UPDATE tickets SET budget_usd=?, last_alert_pct=0 WHERE ticket=?", (usd, ticket))
     if tokens is not None:
         conn.execute("UPDATE tickets SET budget_tokens=?, last_alert_pct=0 WHERE ticket=?", (tokens, ticket))
+    conn.execute("UPDATE tickets SET budget_source=? WHERE ticket=?", (source, ticket))
+    trow = conn.execute("SELECT budget_usd, budget_tokens FROM tickets WHERE ticket=?", (ticket,)).fetchone()
+    record_budget_event(conn, ticket, trow["budget_usd"], trow["budget_tokens"], source, session_id)
     # "continue anyway" was for the old budget.
     conn.execute("DELETE FROM kv WHERE key=?", (_override_key(ticket),))
+
+
+def record_budget_event(conn, ticket, usd, tokens, source, session_id=None, synced=False):
+    """Records one budget change with the resulting (USD, tokens) pair. It is synced under the session that made
+       it, else the ticket's latest session; with neither it waits for one (each sync pass first fills in the
+       ticket's latest session, see _sync_pass). UNTRACKED is no ticket on the server: nothing is recorded."""
+    if ticket == NO_TICKET:
+        return
+    if session_id is None:
+        session_id = _latest_ticket_session(conn, ticket)
+    conn.execute("INSERT INTO budget_events VALUES (?,?,?,?,?,?,?,?)",
+                 (str(uuid.uuid4()), ticket, session_id, usd, tokens, source, now(), int(bool(synced))))
+
+
+def _latest_ticket_session(conn, ticket):
+    row = conn.execute("SELECT session_id FROM sessions WHERE ticket=? ORDER BY last_seen_at DESC LIMIT 1",
+                       (ticket,)).fetchone()
+    return row["session_id"] if row else None
+
+
+def budget_text(trow) -> str:
+    parts = []
+    if trow and trow["budget_usd"]:
+        parts.append(f"${trow['budget_usd']:.2f}")
+    if trow and trow["budget_tokens"]:
+        parts.append(f"{fmt_tokens(trow['budget_tokens'])} tokens")
+    return " / ".join(parts) or "none"
+
+
+def is_admin_budget(trow) -> bool:
+    return bool(trow and trow["budget_source"] == "admin")
+
+
+def admin_lock_message(trow) -> str:
+    who = ", ".join(x for x in (trow["admin_set_by"], (trow["admin_set_at"] or "")[:10]) if x)
+    return (f"{TAG} Ticket {trow['ticket']}'s budget ({budget_text(trow)}) is set by admin"
+            + (f" ({who})" if who else "") + " and can't be changed here.")
+
+
+# --------------------------------------------------------------------------- repos & admin budgets
+
+def ticket_key(name) -> str:
+    """How ticket names match between the client and the server: '#12', ' 12' and '12' are one ticket."""
+    key = (name or "").strip()
+    if key.startswith("#"):
+        key = key[1:]
+    return key.casefold()
+
+
+# A session's server repo: its own resolved remote, else its folder's remote from an earlier sync.
+_SESSION_REPO_SQL = """SELECT DISTINCT rr.repo FROM sessions s
+    LEFT JOIN folder_remotes f ON f.cwd = s.cwd
+    JOIN remote_repos rr ON rr.remote = CASE WHEN COALESCE(s.repo_remote, '') <> '' THEN s.repo_remote
+                                             ELSE f.remote END"""
+
+
+def session_repo(conn, sess):
+    """The server repo ('acme/widgets') a session works in, from local data only (hooks never run git);
+       None until a sync has resolved its folder's remote."""
+    if not sess:
+        return None
+    row = conn.execute(_SESSION_REPO_SQL + " WHERE s.session_id=?", (sess["session_id"],)).fetchone()
+    return row["repo"] if row else None
+
+
+def ticket_repos(conn, ticket) -> set:
+    """The known repos of the sessions that worked on a ticket."""
+    return {r["repo"] for r in conn.execute(_SESSION_REPO_SQL + " WHERE s.ticket=?", (ticket,))}
+
+
+def _apply_admin_budgets(conn, tickets=None):
+    """Brings local tickets in line with the server's admin budgets (server_budgets: local data only).
+       A ticket matches the rows with its ticket_key in its known repos, or in every repo while it has none;
+       over several rows each field takes the lowest limit (NULL = no limit). A changed admin budget resets
+       the alerts and any "continue anyway"; one that is gone restores the client's own latest budget."""
+    if tickets is None:
+        tickets = [r["ticket"] for r in conn.execute("SELECT ticket FROM tickets")]
+    by_key: dict = {}
+    for row in conn.execute("SELECT * FROM server_budgets"):
+        by_key.setdefault(ticket_key(row["ticket"]), []).append(row)
+    for ticket in tickets:
+        if ticket == NO_TICKET:  # "no ticket" is not a ticket on the server
+            continue
+        trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (ticket,)).fetchone()
+        if not trow:
+            continue
+        rows = by_key.get(ticket_key(ticket), [])
+        if not rows and not is_admin_budget(trow):
+            continue
+        repos = ticket_repos(conn, ticket)
+        if repos:
+            rows = [r for r in rows if r["repo"] in repos]
+        if rows:
+            usd = min((r["budget_usd"] for r in rows if r["budget_usd"] is not None), default=None)
+            tokens = min((r["budget_tokens"] for r in rows if r["budget_tokens"] is not None), default=None)
+            latest = max(rows, key=lambda r: r["set_at"] or "")
+            if is_admin_budget(trow) and (trow["budget_usd"], trow["budget_tokens"]) == (usd, tokens):
+                # Same limits (re-set, or another repo's row): only who/when may have changed.
+                conn.execute("UPDATE tickets SET admin_set_by=?, admin_set_at=? WHERE ticket=?",
+                             (latest["set_by"], latest["set_at"], ticket))
+                continue
+            conn.execute("UPDATE tickets SET budget_usd=?, budget_tokens=?, budget_source='admin', admin_set_by=?, "
+                         "admin_set_at=?, last_alert_pct=0 WHERE ticket=?",
+                         (usd, tokens, latest["set_by"], latest["set_at"], ticket))
+            record_budget_event(conn, ticket, usd, tokens, "admin", synced=True)
+        elif is_admin_budget(trow):
+            own = conn.execute("SELECT budget_usd, budget_tokens, source FROM budget_events WHERE ticket=? "
+                               "AND source<>'admin' ORDER BY set_at DESC, rowid DESC LIMIT 1", (ticket,)).fetchone()
+            conn.execute("UPDATE tickets SET budget_usd=?, budget_tokens=?, budget_source=?, admin_set_by=NULL, "
+                         "admin_set_at=NULL, last_alert_pct=0 WHERE ticket=?",
+                         (own["budget_usd"] if own else None, own["budget_tokens"] if own else None,
+                          own["source"] if own else None, ticket))
+        else:
+            continue
+        conn.execute("DELETE FROM kv WHERE key=?", (_override_key(ticket),))
+
+
+# --------------------------------------------------------------------------- estimates
+
+def estimate_for(conn, session_id, ticket):
+    """The stored estimate for a ticket chosen in a session (local data only). In the session's repo when it is
+       known; otherwise the name is matched across repos, and only a match in exactly one repo counts."""
+    if not ticket or ticket == NO_TICKET:
+        return None
+    key = ticket_key(ticket)
+    repo = session_repo(conn, get_session(conn, session_id))
+    if repo is not None:
+        rows = conn.execute("SELECT * FROM estimates WHERE repo=?", (repo,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM estimates").fetchall()
+    rows = [r for r in rows if ticket_key(r["ticket"]) == key]
+    if len({r["repo"] for r in rows}) != 1:
+        return None
+    return rows[0]
+
+
+def _pct_label(est) -> str:
+    return f" (p{est['suggested_pct']})" if est["suggested_pct"] is not None else ""
+
+
+def estimate_text(est):
+    """'Estimate: tier 3 (62%), ~1.20M tokens (600.0K-2.10M), $1.80-$6.30, source history n=12 (project).
+       Suggested (p75): budget 1.80M tokens', or None when the estimate has neither a tier nor tokens."""
+    if not est or (est["agent_tier"] is None and est["tokens"] is None):
+        return None
+    parts = []
+    if est["agent_tier"] is not None:
+        p = est["agent_tier_p"]
+        parts.append(f"tier {est['agent_tier']}" + (f" ({p * 100:.0f}%)" if p is not None else ""))
+    low, high, rate = est["tokens_low"], est["tokens_high"], est["rate"]
+    if est["tokens"] is not None:
+        span = f" ({fmt_tokens(low)}-{fmt_tokens(high)})" if low is not None and high is not None else ""
+        parts.append(f"~{fmt_tokens(est['tokens'])} tokens{span}")
+        if low is not None and high is not None and rate is not None:
+            parts.append(f"${low * rate / 1_000_000:.2f}-${high * rate / 1_000_000:.2f}")
+    if est["source"]:
+        parts.append(f"source {est['source']}")
+    text = "Estimate: " + ", ".join(parts) + "."
+    if est["tokens_suggested"]:
+        text += f" Suggested{_pct_label(est)}: budget {fmt_tokens(est['tokens_suggested'])} tokens"
+    return text
+
+
+def auto_budget(conn, session_id, ticket, est, cfg):
+    """With auto_budget_from_estimate, gives a ticket that has no budget at all (none from the user, a default or
+       an admin) the estimate's suggested token budget. Returns the message saying so, or None."""
+    if not cfg.get("auto_budget_from_estimate") or not est or not est["tokens_suggested"]:
+        return None
+    trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (ticket,)).fetchone()
+    if not trow or trow["budget_source"] is not None or trow["budget_usd"] is not None \
+            or trow["budget_tokens"] is not None:
+        return None
+    set_budget(conn, ticket, tokens=int(est["tokens_suggested"]), cfg=cfg, source="auto", session_id=session_id)
+    return f"Budget set to {fmt_tokens(est['tokens_suggested'])} tokens from the estimate{_pct_label(est)}."
 
 
 # --------------------------------------------------------------------------- usage recording
@@ -529,6 +806,8 @@ def status_line(conn, session_id) -> str:
     if trow and trow["budget_tokens"]:
         parts.append(f"| {fmt_tokens(t['tokens'])} of {fmt_tokens(trow['budget_tokens'])} tokens "
                      f"({100 * t['tokens'] / trow['budget_tokens']:.1f}%)")
+    if is_admin_budget(trow):
+        parts.append("(set by admin)")
     parts.append(f"| in {fmt_tokens(t['all_input'])} / out {fmt_tokens(t['output'])}")
     parts.append(f"| this session ${s['cost']:.2f}")
     if sess["model"]:
@@ -605,6 +884,10 @@ def budget_guidance(conn, session_id, cfg):
     if pct >= 100 and over_budget_allowed(conn, ticket):
         return 100, (f"{head} The user chose to continue over budget. Do only what the current request needs, "
                      "and report progress briefly.")
+    if pct >= 100 and is_admin_budget(trow):
+        return 100, (f"{head} The budget is used up. Do not start new work. Finish only the step in progress, "
+                     "then stop: summarise what was done and what remains, and tell the user the budget was set "
+                     "by an admin, so they need to ask the admin to raise it.")
     if pct >= 100:
         return 100, (f"{head} The budget is used up. Do not start new work. Finish only the step in progress, "
                      "then stop: summarise what was done and what remains, and tell the user they can raise the "
@@ -635,11 +918,26 @@ def hard_stop_message(conn, session_id, cfg):
     """With hard_budget, the message that stops work on an over-budget ticket; otherwise None."""
     if not cfg.get("hard_budget"):
         return None
-    ticket, _, _, pct = _budget(conn, session_id)
+    ticket, trow, _, pct = _budget(conn, session_id)
     if pct is None or pct < 100 or over_budget_allowed(conn, ticket):
         return None
+    if is_admin_budget(trow):
+        return (f"{TAG} Ticket {ticket} is over its budget ({pct:.0f}%), which was set by an admin, so work is "
+                "paused. Please ask the admin to raise it; the change reaches this machine at its next sync"
+                f" ({sync_hint()}).")
     return (f"{TAG} Ticket {ticket} is over budget ({pct:.0f}%), so work is paused. Raise the budget "
             "(for example 'budget 20') or type 'continue anyway' to keep going.")
+
+
+def sync_hint() -> str:
+    return f'to fetch it now, run: python "{Path(__file__).resolve()}" sync'
+
+
+def admin_paused(conn, session_id) -> bool:
+    """Whether the session's ticket is at or over an admin budget: only a sync can bring the raise that lets
+       work go on, so prompts turned away for it start one."""
+    _, trow, _, pct = _budget(conn, session_id)
+    return pct is not None and pct >= 100 and is_admin_budget(trow)
 
 
 def root_session(conn, session_id):
@@ -663,15 +961,11 @@ def full_report(conn, ticket=None) -> str:
     for tk in tickets:
         trow = conn.execute("SELECT * FROM tickets WHERE ticket=?", (tk,)).fetchone()
         t = ticket_totals(conn, tk)
-        budget = []
-        if trow and trow["budget_usd"]:
-            budget.append(f"${trow['budget_usd']:.2f}")
-        if trow and trow["budget_tokens"]:
-            budget.append(f"{fmt_tokens(trow['budget_tokens'])} tokens")
+        budget = budget_text(trow) + (" (set by admin)" if is_admin_budget(trow) else "")
         pct = budget_pct(trow, t)
         n_sessions = conn.execute("SELECT COUNT(DISTINCT session_id) FROM usage WHERE ticket=?", (tk,)).fetchone()[0]
         title = f" ({trow['title']})" if trow and trow["title"] else ""
-        lines.append(f"== {tk}{title}  cost ${t['cost']:.4f}  budget {' / '.join(budget) or 'none'}"
+        lines.append(f"== {tk}{title}  cost ${t['cost']:.4f}  budget {budget}"
                      + (f"  used {pct:.1f}%" if pct is not None else "")
                      + f"  sessions {n_sessions}  calls {t['calls']}")
         lines.append(f"   tokens: input {fmt_tokens(t['input'])}, cache read {fmt_tokens(t['cache_read'])}, "
@@ -722,11 +1016,18 @@ def handle_prompt(conn, agent, session_id, prompt, cwd, cfg):
             usd, tokens = parse_budget(arg)
         except ValueError as exc:
             return "consume", f"{TAG} {exc}"
-        set_budget(conn, sess["ticket"], usd, tokens, cfg)
+        try:
+            set_budget(conn, sess["ticket"], usd, tokens, cfg, session_id=session_id)
+        except BudgetLocked as exc:
+            return "consume", str(exc)
         return "consume", f"{TAG} Budget updated. " + status_line(conn, session_id)
 
     if has_ticket:
-        ticket, _, _, pct = _budget(conn, session_id)
+        ticket, trow, _, pct = _budget(conn, session_id)
+        if OVERRIDE_CMD.match(text) and pct is not None and pct >= 100 and is_admin_budget(trow):
+            return "consume", (f"{TAG} Ticket {ticket}'s budget is set by admin, so 'continue anyway' isn't "
+                               f"available. Please ask the admin to raise it; it arrives at the next sync "
+                               f"({sync_hint()}).")
         if OVERRIDE_CMD.match(text) and pct is not None and pct >= 100:
             conn.execute("INSERT OR REPLACE INTO kv VALUES (?, '1')", (_override_key(ticket),))
             return "consume", (f"{TAG} Continuing over budget on {ticket} until its budget changes. "
@@ -755,8 +1056,13 @@ def _choose_ticket(conn, agent, session_id, arg, cwd, cfg, explicit):
     elif not explicit and not re.match(cfg["ticket_pattern"], arg):
         return "ask", ask_message(conn, agent, session_id, cwd)
     ticket = arg.upper() if re.match(r"^[a-z]+-\d+$", arg) else arg
-    assign_ticket(conn, session_id, ticket, cfg)
+    assign_ticket(conn, session_id, ticket, cfg)  # applies a locally known admin budget first
+    est = estimate_for(conn, session_id, ticket)
+    budget_note = auto_budget(conn, session_id, ticket, est, cfg)
     msg = f"{TAG} Session linked to ticket {ticket}. " + status_line(conn, session_id).replace(f"{TAG} ", "")
+    for extra in (estimate_text(est), budget_note):
+        if extra:
+            msg += "  " + extra
     return "consume", msg + "  Now enter your request."
 
 
@@ -805,6 +1111,8 @@ def run_hook(agent: str):
             action, msg = handle_prompt(conn, agent, session_id, payload.get("prompt"), payload.get("cwd"), cfg)
             if action in ("consume", "ask"):
                 out = {"decision": "block", "reason": msg, "systemMessage": msg}
+                # Paused on an admin budget: fetch a raise now rather than after a Stop that won't come.
+                sync = action == "consume" and admin_paused(conn, session_id) and sync_due(conn, cfg)
             else:
                 guidance = guidance_due(conn, session_id, cfg, always=True)
                 if guidance:
@@ -884,6 +1192,7 @@ def run_opencode_event(kind: str):
             result = {"action": action, "message": msg, "ticket": get_session(conn, session_id)["ticket"],
                       "child": is_child, "new": _is_new_session(sess),
                       "guidance": budget_guidance(conn, session_id, cfg)[1]}
+            sync = action == "consume" and admin_paused(conn, session_id) and sync_due(conn, cfg)
         elif kind == "set-ticket":
             action, msg = _choose_ticket(conn, "opencode", session_id, p.get("ticket", ""), p.get("directory"),
                                          cfg, explicit=True)
@@ -927,6 +1236,7 @@ SESSION_FIELDS = ("session_id", "agent", "ticket", "model", "cwd", "repo_remote"
 USAGE_FIELDS = ("usage_id", "session_id", "agent", "ticket", "model", "input_tokens", "output_tokens",
                 "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "cost_usd", "cost_source",
                 "is_subagent", "recorded_at")
+BUDGET_FIELDS = ("event_id", "session_id", "ticket", "budget_usd", "budget_tokens", "source", "set_at")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -1069,7 +1379,7 @@ def run_sync(cfg) -> str:
     owner = _acquire_sync_lock(conn)
     if not owner:
         return "Another sync is running; it will also send these changes."
-    totals = {"usage": 0, "sessions": 0, "skipped": 0}
+    totals = {"usage": 0, "budgets": 0, "sessions": 0, "skipped": 0}
     try:
         while True:
             _sync_pass(conn, cfg, owner, totals)
@@ -1083,7 +1393,8 @@ def run_sync(cfg) -> str:
             start_sync()
         raise
     skipped = f", skipped {totals['skipped']} the server rejected (see sync.log)" if totals["skipped"] else ""
-    return (f"Synced {totals['usage']} usage row(s) and {totals['sessions']} session(s) "
+    return (f"Synced {totals['usage']} usage row(s), {totals['budgets']} budget change(s) and "
+            f"{totals['sessions']} session(s) "
             f"to {cfg['sync_url']}{skipped}.")
 
 
@@ -1093,51 +1404,73 @@ def _sync_pass(conn, cfg, owner, totals):
     _resolve_remotes(conn, since)
     with conn:
         client = _client_info(conn)
+        # A budget change made while its ticket had no session goes under the ticket's latest session once
+        # it has one (the server needs a session to find the project).
+        conn.execute("""UPDATE budget_events SET session_id = (
+                            SELECT session_id FROM sessions WHERE sessions.ticket = budget_events.ticket
+                            ORDER BY last_seen_at DESC LIMIT 1)
+                        WHERE session_id IS NULL AND synced = 0""")
     # Sessions the server rejected before are retried on every sync until it accepts them.
     rejected = set(json.loads(_kv_get(conn, "sync-rejected-sessions") or "[]"))
     touched = sorted({r["session_id"] for r in conn.execute(
         "SELECT session_id FROM sessions WHERE last_seen_at >= ?", (since,))} | rejected)
-    state = {"client": client, "owner": owner, "titles": {}, "rejected": set(), "probed": False}
+    # admin / estimates: repo -> {ticket: row}, from the last response covering the repo (see _collect_response).
+    state = {"client": client, "owner": owner, "titles": {}, "rejected": set(), "probed": False,
+             "remotes": {}, "admin": {}, "estimates": {}}
+    last_budget = 0  # events left pending in this pass (their session was rejected) are not fetched again
     while True:
         rows = conn.execute(f"SELECT {', '.join(USAGE_FIELDS)}, rev FROM usage WHERE rev > synced_rev "
                             "ORDER BY usage_id LIMIT ?", (SYNC_BATCH,)).fetchall()
-        if not rows and not touched:
+        budgets = conn.execute(f"SELECT {', '.join(BUDGET_FIELDS)}, rowid FROM budget_events WHERE synced = 0 "
+                               "AND session_id IS NOT NULL AND rowid > ? ORDER BY rowid LIMIT ?",
+                               (last_budget, SYNC_BATCH)).fetchall()
+        if budgets:
+            last_budget = budgets[-1]["rowid"]
+        if not rows and not budgets and not touched:
             break
         # Touched sessions go in batches too, so a first sync of a large database stays within request limits.
         chunk, touched = touched[:SYNC_BATCH], touched[SYNC_BATCH:]
-        units = [("usage", r) for r in rows] + [("session", sid) for sid in chunk]
-        sessions, skipped = _send(conn, cfg, state, units)
+        units = [("usage", r) for r in rows] + [("budget", b) for b in budgets] + [("session", sid) for sid in chunk]
+        sessions, skipped, skipped_budgets = _send(conn, cfg, state, units)
         totals["usage"] += len(rows) - skipped
+        totals["budgets"] += len(budgets) - skipped_budgets
         totals["sessions"] += sessions
-        totals["skipped"] += skipped
-        if len(rows) < SYNC_BATCH and not touched:
+        totals["skipped"] += skipped + skipped_budgets
+        if len(rows) < SYNC_BATCH and len(budgets) < SYNC_BATCH and not touched:
             break
     with conn:
         _store_titles(conn, state["titles"])
+        _store_server_budgets(conn, state)
+        _store_estimates(conn, state)
+        _apply_admin_budgets(conn)
         _kv_set(conn, "sync-rejected-sessions", json.dumps(sorted(state["rejected"])))
         _kv_set(conn, "sync-sessions-since",
                 (started - dt.timedelta(seconds=SYNC_LAG_SECONDS)).isoformat(timespec="seconds"))
 
 
 def _send(conn, cfg, state, units, with_sessions=True):
-    """POSTs usage rows and sessions; returns (sessions sent, usage rows skipped).
+    """POSTs usage rows, budget events and sessions; returns (sessions sent, usage rows skipped, budget events
+       skipped).
 
        When the server rejects a request as invalid (422), an empty request is tried first: if that fails
        too, the problem is the server or a proxy, not the data, and the error propagates with every row still
-       pending. Otherwise the request is split in halves down to single rows. A usage row is then retried
-       without its session (the server can file it under the session it already has); a row still rejected
-       is skipped and logged, and a rejected session is retried on later syncs."""
+       pending. Otherwise the request is split in halves down to single rows. A usage row or budget event is
+       then retried without its session (the server can file it under the session it already has); one still
+       rejected is skipped and logged, and a rejected session is retried on later syncs. A budget event whose
+       session is rejected on its own too stays pending (counted as skipped), to go with that session later."""
     rows = [x for kind, x in units if kind == "usage"]
+    budgets = [x for kind, x in units if kind == "budget"]
     session_ids = {x for kind, x in units if kind == "session"}
     if with_sessions:
-        session_ids |= {r["session_id"] for r in rows}
+        session_ids |= {r["session_id"] for r in rows} | {b["session_id"] for b in budgets}
     sessions = _rows_by_id(conn, "sessions", "session_id", SESSION_FIELDS, session_ids)
     for s in sessions:
         s["repo_remote"] = s["repo_remote"] or None
     body = {"client": state["client"], "sessions": sessions,
-            "usage": [{k: r[k] for k in USAGE_FIELDS} for r in rows]}
+            "usage": [{k: r[k] for k in USAGE_FIELDS} for r in rows],
+            "budgets": [{k: b[k] for k in BUDGET_FIELDS} for b in budgets]}
     _refresh_sync_lock(conn, state["owner"])
-    skipped = 0
+    skipped = skipped_budgets = 0
     try:
         resp = _post_json(cfg, "/api/v1/sync", body)
     except urllib.error.HTTPError as exc:
@@ -1149,26 +1482,74 @@ def _send(conn, cfg, state, units, with_sessions=True):
         if len(units) > 1:
             mid = len(units) // 2
             a, b = _send(conn, cfg, state, units[:mid]), _send(conn, cfg, state, units[mid:])
-            return a[0] + b[0], a[1] + b[1]
+            return a[0] + b[0], a[1] + b[1], a[2] + b[2]
         kind, item = units[0]
-        if kind == "usage" and with_sessions:
+        if kind in ("usage", "budget") and with_sessions:
             state["rejected"].add(item["session_id"])  # possibly the bad part: retried on its own later
             return _send(conn, cfg, state, units, with_sessions=False)
         detail = exc.read().decode("utf-8", "replace")[:500]
         if kind == "session":
             state["rejected"].add(item)
             _log_sync(f"server rejected session {item}; retrying on later syncs: {detail}")
-            return 0, 0
-        _log_sync(f"server rejected usage {item['usage_id']}, skipped: {detail}")
-        resp, sessions, skipped = {}, [], len(rows)
+            return 0, 0, 0
+        if kind == "budget":
+            sid = item["session_id"]
+            # Rejected both with and without its session: is the session the bad part? Send it alone to see.
+            state["rejected"].discard(sid)
+            _send(conn, cfg, state, [("session", sid)])
+            if sid in state["rejected"]:
+                # Its session was rejected: the event waits for it (rejected sessions are retried every sync).
+                _log_sync(f"budget event {item['event_id']} ({item['ticket']}) waits for its rejected session "
+                          f"{sid}: {detail}")
+                return 0, 0, 1
+            _log_sync(f"server rejected budget event {item['event_id']} ({item['ticket']}), skipped: {detail}")
+        else:
+            _log_sync(f"server rejected usage {item['usage_id']}, skipped: {detail}")
+        resp, sessions, skipped, skipped_budgets = {}, [], len(rows), len(budgets)
     with conn:
         # Only the version that was sent counts as synced; a row changed meanwhile goes next time.
         conn.executemany("UPDATE usage SET synced_rev=? WHERE usage_id=? AND rev=?",
                          [(r["rev"], r["usage_id"], r["rev"]) for r in rows])
-    for t in resp.get("tickets") or []:
-        if t.get("ticket"):
-            state["titles"].setdefault(t["ticket"], set()).add((t.get("repo"), t.get("title")))
-    return len(sessions), skipped
+        conn.executemany("UPDATE budget_events SET synced=1 WHERE event_id=?", [(b["event_id"],) for b in budgets])
+    _collect_response(state, resp if isinstance(resp, dict) else {})
+    return len(sessions), skipped, skipped_budgets
+
+
+def _entries(resp, field):
+    """The dict entries of a response list field (anything else is ignored)."""
+    value = resp.get(field)
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
+def _collect_response(state, resp):
+    """Keeps what one sync response says about the projects it covers. Per response, not merged: the last
+       response covering a repo decides that repo's admin budgets, and its estimates when it sent a list."""
+    for t in _entries(resp, "tickets"):
+        if isinstance(t.get("ticket"), str) and t["ticket"]:
+            repo, title = t.get("repo"), t.get("title")
+            state["titles"].setdefault(t["ticket"], set()).add(
+                (repo if isinstance(repo, str) else None, title if isinstance(title, str) else None))
+    # Stage 5 fields; a server from before them sends none, which leaves the local copies as they are.
+    for r in _entries(resp, "remotes"):
+        if isinstance(r.get("remote"), str) and isinstance(r.get("repo"), str) and r["remote"] and r["repo"]:
+            state["remotes"][r["remote"]] = r["repo"]
+    projects = resp.get("projects")
+    covered = {p for p in projects if isinstance(p, str) and p} if isinstance(projects, list) else set()
+    admin = {repo: {} for repo in covered}
+    for a in _entries(resp, "admin_budgets"):
+        row = _admin_row(a)
+        if row and row[0] in admin:
+            admin[row[0]][row[1]] = row
+    state["admin"].update(admin)
+    # Stage 4; a server from before it sends no `estimates`, and one that failed to build them sends null: either
+    # leaves the local estimates of this response's repos as they are.
+    if isinstance(resp.get("estimates"), list):
+        estimates = {repo: {} for repo in covered}
+        for e in _entries(resp, "estimates"):
+            row = _estimate_row(e)
+            if row and row[0] in estimates:
+                estimates[row[0]][row[1]] = row
+        state["estimates"].update(estimates)
 
 
 def _resolve_remotes(conn, since):
@@ -1197,6 +1578,87 @@ def _resolve_remotes(conn, since):
         for cwd, url in cache.items():
             if not url:
                 _kv_set(conn, f"remote-checked:{cwd}", now())
+        # Each folder's remote, so a later session there knows its repo in hooks, before its own first sync.
+        conn.executemany("INSERT OR REPLACE INTO folder_remotes VALUES (?,?)",
+                         [(cwd, url) for cwd, url in cache.items() if cwd])
+        # Folders whose sessions were all resolved before this table existed: their latest session's remote.
+        conn.execute("INSERT OR IGNORE INTO folder_remotes SELECT cwd, repo_remote FROM sessions "
+                     "WHERE cwd IS NOT NULL AND repo_remote IS NOT NULL ORDER BY last_seen_at DESC")
+
+
+def _store_server_budgets(conn, state):
+    """The repos a sync response mapped the request's remotes to, and the admin budgets of the projects it
+       covers: a covered repo's list replaces the local one (a missing ticket's admin budget was cleared)."""
+    conn.executemany("INSERT OR REPLACE INTO remote_repos VALUES (?,?)", sorted(state["remotes"].items()))
+    conn.executemany("DELETE FROM server_budgets WHERE repo=?", [(repo,) for repo in sorted(state["admin"])])
+    conn.executemany("INSERT OR REPLACE INTO server_budgets VALUES (?,?,?,?,?,?)",
+                     [row for repo in sorted(state["admin"]) for _, row in sorted(state["admin"][repo].items())])
+
+
+ESTIMATE_FIELDS = ("agent_tier", "agent_tier_p", "tokens", "tokens_low", "tokens_high", "tokens_suggested",
+                   "suggested_pct", "rate", "source")
+
+
+def _number(value, kind):
+    """A number from the server as int (rounded) or float; None when missing or unreadable."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return None if value is None else kind(round(value) if kind is int else value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _text(value):
+    """(ok, value): a string or null from the server; anything else is not ok."""
+    return (value is None or isinstance(value, str)), value
+
+
+def _key(e):
+    """(repo, ticket) of a response row, or None when either is missing or not a string."""
+    repo, ticket = e.get("repo"), e.get("ticket")
+    return (repo, ticket) if isinstance(repo, str) and isinstance(ticket, str) and repo and ticket else None
+
+
+def _admin_row(a):
+    """A server_budgets row from one `admin_budgets` entry, or None for a malformed one (skipped: a limit that
+       can't be read must not become "no limit")."""
+    key = _key(a)
+    if not key:
+        return None
+    limits = []
+    for field, kind in (("budget_usd", float), ("budget_tokens", int)):
+        value = _number(a.get(field), kind)
+        if value is None and a.get(field) is not None:
+            return None
+        limits.append(value)
+    texts = [_text(a.get(field)) for field in ("set_by", "set_at")]
+    if not all(ok for ok, _ in texts):
+        return None
+    return (*key, *limits, *(value for _, value in texts))
+
+
+def _estimate_row(e):
+    """An estimates row (without updated_at) from one `estimates` entry, or None for a malformed one. A number
+       that can't be read is stored as unknown."""
+    key = _key(e)
+    tier, (ok, source) = e.get("agent_tier"), _text(e.get("source"))
+    if not key or not ok or not (tier is None or isinstance(tier, (str, int, float))) or isinstance(tier, bool):
+        return None
+    return (*key, None if tier is None else str(tier), _number(e.get("agent_tier_p"), float),
+            *(_number(e.get(k), int) for k in ("tokens", "tokens_low", "tokens_high", "tokens_suggested",
+                                                "suggested_pct")),
+            _number(e.get("rate"), float), source)
+
+
+def _store_estimates(conn, state):
+    """For each repo whose last covering response sent an `estimates` list, that list replaces the local rows (a
+       ticket missing from it has none any more)."""
+    conn.executemany("DELETE FROM estimates WHERE repo=?", [(repo,) for repo in sorted(state["estimates"])])
+    ts = now()
+    rows = [(*row, ts) for repo in sorted(state["estimates"]) for _, row in sorted(state["estimates"][repo].items())]
+    conn.executemany(f"INSERT OR REPLACE INTO estimates (repo, ticket, {', '.join(ESTIMATE_FIELDS)}, updated_at) "
+                     f"VALUES ({', '.join('?' * (len(ESTIMATE_FIELDS) + 3))})", rows)
 
 
 def _store_titles(conn, titles):
@@ -1326,7 +1788,11 @@ def main(argv=None):
             print(full_report(conn, args.ticket))
         elif args.cmd == "set-budget":
             usd, tokens = parse_budget(" ".join(args.budget))
-            set_budget(conn, args.ticket, usd, tokens)
+            try:
+                set_budget(conn, args.ticket, usd, tokens)
+            except BudgetLocked as exc:
+                print(exc)
+                return 1
             print(full_report(conn, args.ticket))
         elif args.cmd == "set-ticket":
             sid = latest_session(conn, args.agent) if args.session == "latest" else args.session

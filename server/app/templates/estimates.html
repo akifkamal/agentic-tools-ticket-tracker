@@ -1,11 +1,12 @@
 {% extends "base.html" %}
 {% block title %}{{ project.repo }} estimates{% endblock %}
 {% block crumb %}dashboard/{{ project.repo }}/estimates{% endblock %}
-{% from "_macros.html" import hours, money, tier %}
+{% from "_macros.html" import budget_value, hours, money, review_hours, suggested, tier %}
 {% block content %}
+{% macro budget_cell(b) %}{{ budget_value(b) }}{% if b and b.is_admin %} <span class="badge pending">admin</span>{% endif %}{% endmacro %}
 <div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}">cd ..</a> · <a href="/projects/{{ project.project_id }}/settings">settings</a></div>
 <h1>{% if project.web_url %}<a href="{{ project.web_url }}">{{ project.repo }}</a>{% else %}{{ project.repo }}{% endif %} · estimates</h1>
-<div class="comment">open issues; expected figures are probability-weighted and labelled with their source</div>
+<div class="comment">open issues; expected figures are probability-weighted and labelled with their source (review hours: the decider unless a review classifier is named)</div>
 
 <div class="tiles" style="margin-top:20px">
   <div class="panel tile"><div class="label">Token rate</div><div class="value">{{ rate | usd }}</div>
@@ -30,9 +31,10 @@
 <div class="panel table-wrap">
 <table>
   <thead><tr>
-    <th>Ticket</th><th>Title</th><th>Human tier</th><th>Agent tier</th><th class="num">Implement h</th>
+    <th>Ticket</th><th>Title</th><th class="num" title="in force; [admin] = set by the admin, locked on clients">Budget</th><th>Human tier</th><th>Agent tier</th><th class="num">Implement h</th>
     <th class="num">Review h</th><th class="num">Human cost</th><th class="num">Review cost</th>
-    <th class="num">Expected tokens</th><th class="num">Agent cost</th><th class="num">Net saving</th>
+    <th class="num">Expected tokens</th><th class="num" title="tokens; the percentile is named">Suggested budget</th>
+    <th class="num">Agent cost</th><th class="num">Net saving</th>
     <th>Token source</th><th></th>
   </tr></thead>
   <tbody>
@@ -40,13 +42,15 @@
     <tr data-ticket="{{ r.ticket_id }}">
       <td><a href="/tickets/{{ r.ticket_id }}">{{ r.ticket }}</a></td>
       <td class="title">{% if r.url %}<a href="{{ r.url }}">{{ r.title or "—" }}</a>{% else %}{{ r.title or "—" }}{% endif %}</td>
+      <td class="num">{{ budget_cell(budgets.get(r.ticket_id)) }}</td>
       <td>{{ tier(r.human_tier, r.human_tier_p) }}</td>
       <td>{{ tier(r.agent_tier, r.agent_tier_p) }}</td>
       <td class="num">{{ hours(r.implement_hours) }}</td>
-      <td class="num">{{ hours(r.review_hours) }}</td>
+      <td class="num">{{ review_hours(r) }}</td>
       <td class="num">{{ money(r.human_cost, hourly) }}</td>
       <td class="num">{{ money(r.review_cost, hourly) }}</td>
       <td class="num">{% if r.tokens is none %}<span class="muted">—</span>{% else %}{{ r.tokens | tokens }} <span class="muted">({{ r.tokens_low | tokens }}–{{ r.tokens_high | tokens }})</span>{% endif %}</td>
+      <td class="num">{{ suggested(r) }}</td>
       <td class="num">{% if r.agent_cost is none %}<span class="muted">—</span>{% else %}{{ r.agent_cost | usd }}{% endif %}</td>
       <td class="num">{{ money(r.net_saving, hourly) }}</td>
       <td class="muted">{{ r.tokens_source }}</td>
@@ -57,7 +61,8 @@
     <tr data-ticket="{{ r.ticket_id }}">
       <td><a href="/tickets/{{ r.ticket_id }}">{{ r.ticket }}</a></td>
       <td class="title">{% if r.url %}<a href="{{ r.url }}">{{ r.title or "—" }}</a>{% else %}{{ r.title or "—" }}{% endif %}</td>
-      <td colspan="11" class="title">{% if r.error %}<span style="color:var(--bad)">last error: {{ r.error }}</span>{% else %}<span class="muted">not yet scored</span>{% endif %}</td>
+      <td class="num">{{ budget_cell(budgets.get(r.ticket_id)) }}</td>
+      <td colspan="12" class="title">{% if r.error %}<span style="color:var(--bad)">last error: {{ r.error }}</span>{% else %}<span class="muted">not yet scored</span>{% endif %}</td>
     </tr>
   {% endfor %}
   </tbody>

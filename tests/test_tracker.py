@@ -1,7 +1,9 @@
 """End-to-end tests: drive the hook entry points the way each agent does (JSON on stdin)."""
 import datetime
+import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -11,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,10 +41,10 @@ class TrackerBase(unittest.TestCase):
         # A detached background sync may still hold the database briefly on Windows.
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def run_cli(self, *args, stdin=None):
+    def run_cli(self, *args, stdin=None, code=0):
         proc = subprocess.run([sys.executable, str(SCRIPT), *args], input=(stdin or "").encode(),
                               capture_output=True, env=self.env, timeout=30)
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        self.assertEqual(proc.returncode, code, proc.stderr.decode())
         self.assertFalse((self.home / "errors.log").exists(),
                          (self.home / "errors.log").read_text() if (self.home / "errors.log").exists() else "")
         return proc.stdout.decode("utf-8")
@@ -296,23 +299,65 @@ class TrackerTest(TrackerBase):
         self.assertIn("claude-sonnet-5-5", report)
 
 
+def repo_of(remote):
+    """'https://github.com/acme/widgets.git' -> 'acme/widgets', as the server's provider registry would."""
+    return "/".join(re.sub(r"\.git$", "", remote.rstrip("/")).replace(":", "/").split("/")[-2:]) if remote else None
+
+
+def estimate(ticket, repo="acme/widgets", **fields):
+    """One `estimates` entry of a sync response (a history estimate unless overridden)."""
+    return {"ticket": ticket, "repo": repo, "agent_tier": "3", "agent_tier_p": 0.62, "tokens": 1_200_000,
+            "tokens_low": 600_000, "tokens_high": 2_100_000, "tokens_suggested": 1_800_000, "suggested_pct": 75,
+            "rate": 3.0, "source": "history n=12 (project)", **fields}
+
+
+ESTIMATE_TEXT = ("Estimate: tier 3 (62%), ~1.20M tokens (600.0K-2.10M), $1.80-$6.30, source history n=12 (project). "
+                 "Suggested (p75): budget 1.80M tokens")
+
 class SyncStub(BaseHTTPRequestHandler):
-    """Stands in for the central server: records each POST and answers with a ticket title."""
+    """Stands in for the central server: records each POST and answers with ticket titles, the repos of the
+       request's remotes and the admin budgets of the projects it covers."""
     received = []
     reject_all = False  # stands in for a server or proxy that rejects every request
+    admin = []  # admin budgets the server holds: [{"ticket", "repo", "budget_usd", "budget_tokens", ...}]
+    old = False  # answers like a server from before stage 5 (no admin_budgets / projects / remotes)
+    known_sessions = set()
+    estimates = None  # the estimates the server holds (None: a server from before stage 4, no `estimates` field)
+    null_estimates = False  # answers `estimates: null`, as a server that failed to build them
+    reject_sessions = set()  # session ids the server rejects (the whole request, with 422)
+    script = []  # per accepted request, in order: keys that replace the reply's own (e.g. {"estimates": None})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if SyncStub.reject_all or any(u["model"] == "rejected-model" for u in body["usage"]):  # stands in for a row that fails validation
+        budgets = body.get("budgets") or []
+        sent = {s["session_id"] for s in body["sessions"]}
+        if (SyncStub.reject_all or any(u["model"] == "rejected-model" for u in body["usage"])
+                or any(s["session_id"] in SyncStub.reject_sessions for s in body["sessions"])
+                or any(b["ticket"] == "REJ-1" or b["session_id"] not in sent | SyncStub.known_sessions
+                       for b in budgets)):  # stands in for a row that fails validation
             self.send_response(422)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        SyncStub.known_sessions |= sent
         SyncStub.received.append({"auth": self.headers.get("Authorization"), "body": body})
         remotes = {s["session_id"]: s["repo_remote"] for s in body["sessions"]}
-        tickets = {(u["ticket"], remotes.get(u["session_id"])) for u in body["usage"] if u["ticket"]}
-        reply = json.dumps({"tickets": [{"ticket": t, "repo": repo, "title": f"Title of {t}"}
-                                        for t, repo in tickets]}).encode()
+        tickets = {(u["ticket"], repo_of(remotes.get(u["session_id"]))) for u in body["usage"] if u["ticket"]}
+        reply = {"tickets": [{"ticket": t, "repo": repo, "title": f"Title of {t}"} for t, repo in tickets]}
+        if not SyncStub.old:
+            projects = {repo_of(r) for r in remotes.values() if r} | {a["repo"] for a in SyncStub.admin}
+            reply.update({
+                "admin_budgets": [{"set_at": "2026-11-20T10:00:00+00:00", "set_by": "boss", **a}
+                                  for a in SyncStub.admin],
+                "projects": sorted(projects),
+                "remotes": [{"remote": r, "repo": repo_of(r)} for r in sorted({r for r in remotes.values() if r})]})
+            if SyncStub.null_estimates:
+                reply["estimates"] = None
+            elif SyncStub.estimates is not None:
+                reply["estimates"] = [e for e in SyncStub.estimates if e["repo"] in projects]
+        if SyncStub.script:
+            reply.update(SyncStub.script.pop(0))
+        reply = json.dumps(reply).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
@@ -328,6 +373,13 @@ class SyncTest(TrackerBase):
         super().setUp()
         SyncStub.received = []
         SyncStub.reject_all = False
+        SyncStub.admin = []
+        SyncStub.old = False
+        SyncStub.known_sessions = set()
+        SyncStub.estimates = None
+        SyncStub.null_estimates = False
+        SyncStub.reject_sessions = set()
+        SyncStub.script = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), SyncStub)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.env["TICKET_TRACKER_SYNC_URL"] = f"http://127.0.0.1:{self.server.server_port}"
@@ -503,6 +555,461 @@ class SyncTest(TrackerBase):
         self.assertIn("Synced 1 usage row(s)", self.run_cli("sync"))
         self.assertIsNone(self.kv("sync-lock"))
         self.assertIsNone(self.kv("sync-again"))
+
+    # ------------------------------------------------------------------ budget events and admin budgets
+
+    def query(self, sql, *args):
+        conn = sqlite3.connect(self.home / "usage.db")
+        rows = conn.execute(sql, args).fetchall()
+        conn.close()
+        return rows
+
+    def budgets_sent(self):
+        return [b for r in SyncStub.received for b in r["body"].get("budgets", [])]
+
+    def other_repo(self):
+        other = self.home / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        subprocess.run(["git", "-C", str(other), "remote", "add", "origin", "https://github.com/acme/api.git"],
+                       check=True)
+        return other
+
+    def test_budget_events_sent_once_with_session(self):
+        self.env["TICKET_TRACKER_DEFAULT_BUDGET_TOKENS"] = "1000"
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="budget 50", directory=str(self.repo))
+        self.run_cli("sync")
+        sent = self.budgets_sent()
+        self.assertEqual([(b["source"], b["budget_usd"], b["budget_tokens"], b["session_id"], b["ticket"])
+                          for b in sent],
+                         [("default", None, 1000, "o1", "#12"), ("user", 50.0, 1000, "o1", "#12")])
+        self.assertTrue(all(b["event_id"] and b["set_at"] for b in sent))
+        self.assertIn("o1", [s["session_id"] for s in SyncStub.received[0]["body"]["sessions"]])
+        self.run_cli("sync")
+        self.assertEqual(len(self.budgets_sent()), 2)  # sent once
+        self.assertEqual(self.query("SELECT budget_source FROM tickets WHERE ticket='#12'"), [("user",)])
+
+    def test_budget_event_without_session_waits(self):
+        self.run_cli("set-budget", "#7", "20")
+        self.run_cli("sync")
+        self.assertEqual(self.budgets_sent(), [])
+        self.opencode("prompt", sessionID="o1", text="#7", directory=str(self.repo))
+        self.run_cli("sync")
+        self.assertEqual([(b["source"], b["budget_usd"], b["session_id"]) for b in self.budgets_sent()],
+                         [("user", 20.0, "o1")])
+
+    def test_rejected_budget_event_is_skipped(self):
+        self.opencode("prompt", sessionID="o1", text="REJ-1", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="budget 5", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o2", text="WEB-2", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o2", text="budget 6", directory=str(self.repo))
+        self.run_cli("sync")
+        self.assertEqual([b["ticket"] for b in self.budgets_sent()], ["WEB-2"])
+        self.assertIn("budget event", (self.home / "sync.log").read_text())
+        self.assertEqual(self.query("SELECT COUNT(*) FROM budget_events WHERE synced=0"), [(0,)])
+
+    def test_admin_budget_locks_and_clears(self):
+        base = {"session_id": "c1", "transcript_path": "", "cwd": str(self.repo)}
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="12", **base)  # the server calls it #12
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget 50", **base)
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": 5.0, "budget_tokens": 2_000_000}]
+        self.run_cli("sync")
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="ticket status", **base)
+        self.assertIn("$0.00 of $5.00", out["reason"])
+        self.assertIn("(set by admin)", out["reason"])
+        self.assertIn("(set by admin)", self.run_cli("report", "--ticket", "12"))
+
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget 99", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Ticket 12's budget ($5.00 / 2.00M tokens) is set by admin (boss, 2026-11-20)", out["reason"])
+        self.assertIn("can't be changed here", out["reason"])
+        out = self.run_cli("set-budget", "12", "99", code=1)
+        self.assertIn("is set by admin", out)
+        self.assertEqual(self.query("SELECT budget_usd, budget_source FROM tickets WHERE ticket='12'"),
+                         [(5.0, "admin")])
+        # The admin change is recorded locally, but not sent back up.
+        self.run_cli("sync")
+        self.assertEqual([b["source"] for b in self.budgets_sent()], ["user"])
+
+        SyncStub.admin = []  # cleared on the server: the client's own budget comes back
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets WHERE ticket='12'"),
+                         [(50.0, None, "user")])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="budget 60", **base)
+        self.assertIn("Budget updated", out["reason"])
+        self.assertNotIn("set by admin", out["reason"])
+
+    def test_same_ticket_in_two_repos_admin_budget(self):
+        plain = self.home / "plain"  # a folder with no remote: its repo is never known
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(plain)], check=True)
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": 8.0, "budget_tokens": None},
+                          {"ticket": "#12", "repo": "acme/api", "budget_usd": 5.0, "budget_tokens": 2_000_000}]
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o2", text="12", directory=str(plain))
+        self.run_cli("sync")
+        rows = dict((r[0], r[1:]) for r in self.query(
+            "SELECT ticket, budget_usd, budget_tokens, budget_source FROM tickets"))
+        self.assertEqual(rows["#12"], (8.0, None, "admin"))  # its own repo's budget
+        self.assertEqual(rows["12"], (5.0, 2_000_000, "admin"))  # repo unknown: the lowest of each field
+
+    def test_folder_repo_learned_at_sync_and_used_without_git(self):
+        self.other_repo()
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": 8.0, "budget_tokens": None},
+                          {"ticket": "#12", "repo": "acme/api", "budget_usd": 5.0, "budget_tokens": 2_000_000}]
+        self.opencode("prompt", sessionID="o1", text="#3", directory=str(self.repo))
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT repo FROM remote_repos"), [("acme/widgets",)])
+        self.assertEqual(self.query("SELECT remote FROM folder_remotes WHERE cwd=?", str(self.repo)),
+                         [("https://github.com/acme/widgets.git",)])
+        # A later session in the same folder, before any sync and with no git on PATH: the admin lock
+        # applies when the ticket is chosen, from the local copy, for this folder's repo.
+        self.env["PATH"] = os.path.dirname(sys.executable)
+        res = self.opencode("prompt", sessionID="o2", text="#12", directory=str(self.repo))
+        self.assertIn("$0.00 of $8.00", res["message"])
+        self.assertIn("(set by admin)", res["message"])
+        self.assertEqual(self.query("SELECT repo_remote FROM sessions WHERE session_id='o2'"), [(None,)])
+
+    def test_hard_stop_on_admin_budget_refuses_continue_anyway(self):
+        self.env["TICKET_TRACKER_HARD_BUDGET"] = "1"
+        transcript = self.home / "h1.jsonl"
+        transcript.write_text("")
+        base = {"session_id": "h1", "transcript_path": str(transcript), "cwd": str(self.repo)}
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": None, "budget_tokens": 1000}]
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="#12", **base)
+        self.run_cli("sync")
+        transcript.write_text(assistant_line("m1", "claude-haiku-5-5", 1100, 0))
+        out = self.hook("claude", hook_event_name="PostToolUse", **base)
+        self.assertIs(out["continue"], False)
+        self.assertIn("ask the admin", out["stopReason"])
+        self.assertNotIn("continue anyway", out["stopReason"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="continue anyway", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("set by admin", out["reason"])
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next task", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("ask the admin", out["reason"])
+
+    def test_old_server_response_changes_nothing(self):
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": 8.0, "budget_tokens": None}]
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o2", text="#13", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o2", text="budget 40", directory=str(self.repo))
+        self.run_cli("sync")
+        state = ("SELECT ticket, budget_usd, budget_tokens, budget_source, admin_set_by, admin_set_at, last_alert_pct "
+                 "FROM tickets ORDER BY ticket")
+        before = self.query(state), self.query("SELECT * FROM server_budgets")
+        SyncStub.old = True
+        SyncStub.admin = []
+        self.spend("e1")
+        self.run_cli("sync")
+        after = self.query(state), self.query("SELECT * FROM server_budgets")
+        self.assertEqual(before, after)
+        self.assertEqual(after[0][0][1:3], (8.0, None))
+
+    # ------------------------------------------------------------------ estimates (stage 4)
+
+    def learn_repo(self, folder=None, session="o0"):
+        """A sync with a session in `folder`, so later sessions there know its repo without git."""
+        self.opencode("prompt", sessionID=session, text="#1", directory=str(folder or self.repo))
+        self.run_cli("sync")
+
+    def choose(self, agent, sid, ticket, folder=None):
+        """Chooses a ticket the way each agent does; returns the message shown to the user."""
+        folder = str(folder or self.repo)
+        if agent == "opencode":
+            res = self.opencode("set-ticket", sessionID=sid, ticket=ticket, directory=folder)
+            self.assertEqual(res["action"], "consume")
+            return res["message"]
+        out = self.hook(agent, hook_event_name="UserPromptSubmit", session_id=sid, transcript_path="", cwd=folder,
+                        prompt=ticket)
+        self.assertEqual(out["decision"], "block")
+        return out["reason"]
+
+    def test_estimate_shown_on_every_agent(self):
+        SyncStub.estimates = [estimate("#12"), estimate("#40", repo="acme/elsewhere")]
+        self.learn_repo()
+        self.assertEqual(self.query("SELECT repo, ticket, agent_tier, tokens_suggested, suggested_pct, source "
+                                    "FROM estimates"),
+                         [("acme/widgets", "#12", "3", 1_800_000, 75, "history n=12 (project)")])
+        for agent, sid in (("claude", "c1"), ("codex", "x1"), ("opencode", "o1")):
+            msg = self.choose(agent, sid, "12")
+            self.assertIn("Session linked to ticket 12.", msg)
+            self.assertIn(ESTIMATE_TEXT, msg)
+            self.assertLess(msg.index("Session linked"), msg.index("Estimate:"))
+            self.assertNotIn("Budget set to", msg)          # auto_budget_from_estimate is off by default
+            self.assertNotIn("\n", msg)                      # one line: OpenCode replies with it verbatim
+        self.assertEqual(self.query("SELECT budget_tokens, budget_source FROM tickets WHERE ticket='12'"),
+                         [(None, None)])
+        # The OpenCode prompt path (a ticket typed instead of the dialog) shows it too.
+        res = self.opencode("prompt", sessionID="o2", text="#12", directory=str(self.repo))
+        self.assertIn(ESTIMATE_TEXT, res["message"])
+        # Without a stored estimate nothing is added.
+        msg = self.choose("claude", "c2", "#99")
+        self.assertIn("Session linked to ticket #99.", msg)
+        self.assertNotIn("Estimate", msg)
+
+    def test_classifier_estimate_names_p90(self):
+        SyncStub.estimates = [estimate("#12", source="classifier v2 (project)", suggested_pct=90,
+                                       tokens_suggested=2_500_000, agent_tier=None, agent_tier_p=None)]
+        self.learn_repo()
+        msg = self.choose("claude", "c1", "#12")
+        self.assertIn("Estimate: ~1.20M tokens (600.0K-2.10M), $1.80-$6.30, source classifier v2 (project). "
+                      "Suggested (p90): budget 2.50M tokens", msg)
+
+    def test_auto_budget_only_when_the_ticket_has_none(self):
+        self.env["TICKET_TRACKER_AUTO_BUDGET"] = "1"
+        SyncStub.estimates = [estimate(f"#{n}") for n in (12, 13, 14, 15)]
+        SyncStub.admin = [{"ticket": "#15", "repo": "acme/widgets", "budget_usd": 4.0, "budget_tokens": None}]
+        self.learn_repo()
+        msg = self.choose("claude", "c1", "#12")
+        self.assertIn(ESTIMATE_TEXT, msg)
+        self.assertIn("Budget set to 1.80M tokens from the estimate (p75).", msg)
+        self.assertIn("of 1.80M tokens", msg)                # the status line shows the new budget
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets "
+                                    "WHERE ticket='#12'"), [(None, 1_800_000, "auto")])
+        self.assertEqual(self.query("SELECT budget_tokens, source, session_id FROM budget_events WHERE ticket='#12'"),
+                         [(1_800_000, "auto", "c1")])
+        # Choosing it again (another session) keeps that budget and doesn't record another change.
+        self.assertNotIn("Budget set to", self.choose("opencode", "o1", "#12"))
+        self.assertEqual(self.query("SELECT COUNT(*) FROM budget_events WHERE ticket='#12'"), [(1,)])
+
+        self.run_cli("set-budget", "#13", "20")             # the user's own budget
+        msg = self.choose("codex", "x1", "#13")
+        self.assertIn(ESTIMATE_TEXT, msg)
+        self.assertNotIn("Budget set to", msg)
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets "
+                                    "WHERE ticket='#13'"), [(20.0, None, "user")])
+
+        msg = self.choose("claude", "c3", "#15")             # an admin budget
+        self.assertNotIn("Budget set to", msg)
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets "
+                                    "WHERE ticket='#15'"), [(4.0, None, "admin")])
+
+        self.env["TICKET_TRACKER_DEFAULT_BUDGET_USD"] = "7"  # a configured default
+        msg = self.choose("opencode", "o4", "#14")
+        self.assertNotIn("Budget set to", msg)
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets "
+                                    "WHERE ticket='#14'"), [(7.0, None, "default")])
+
+    def test_same_name_in_two_repos(self):
+        other = self.other_repo()
+        plain = self.home / "plain"                          # no remote: its repo is never known
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(plain)], check=True)
+        SyncStub.estimates = [estimate("#12"), estimate("#12", repo="acme/api", agent_tier="5", agent_tier_p=0.5),
+                              estimate("#20", repo="acme/api", agent_tier="1", agent_tier_p=0.9)]
+        self.learn_repo()
+        self.learn_repo(other, session="o9")
+        self.assertEqual(self.query("SELECT repo, ticket FROM estimates ORDER BY repo, ticket"),
+                         [("acme/api", "#12"), ("acme/api", "#20"), ("acme/widgets", "#12")])
+        self.assertIn("Estimate: tier 3 (62%)", self.choose("claude", "c1", "12"))
+        self.assertIn("Estimate: tier 5 (50%)", self.choose("claude", "c2", "#12", folder=other))
+        self.assertNotIn("Estimate", self.choose("claude", "c3", "#12", folder=plain))  # ambiguous: nothing
+        self.assertIn("Estimate: tier 1 (90%)", self.choose("claude", "c4", "#20", folder=plain))  # one repo
+        self.assertNotIn("Estimate", self.choose("claude", "c5", "#20"))  # its own repo has no #20
+
+    def test_estimates_replaced_per_covered_repo(self):
+        SyncStub.estimates = [estimate("#12"), estimate("#13")]
+        self.learn_repo()
+        SyncStub.estimates = [estimate("#13", tokens=500_000)]
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT ticket, tokens FROM estimates"), [("#13", 500_000)])
+        # A server without the field, or with null (it failed to build them), leaves them as they are.
+        SyncStub.estimates = None
+        self.spend("e1")
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT ticket, tokens FROM estimates"), [("#13", 500_000)])
+        SyncStub.null_estimates = True
+        self.spend("e3")
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT ticket, tokens FROM estimates"), [("#13", 500_000)])
+        SyncStub.null_estimates = False
+        SyncStub.old = True
+        SyncStub.estimates = []
+        self.spend("e2")
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT ticket, tokens FROM estimates"), [("#13", 500_000)])
+
+    # ------------------------------------------------------------------ review fixes
+
+    def execute(self, sql, *args):
+        conn = sqlite3.connect(self.home / "usage.db")
+        with conn:
+            conn.execute(sql, args)
+        conn.close()
+
+    def sync_in_batches(self, batch):
+        """`sync`, run in this process with SYNC_BATCH = batch, so one pass sends several requests."""
+        spec = importlib.util.spec_from_file_location("ticket_tracker_inproc", SCRIPT)
+        tt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tt)
+        tt.SYNC_BATCH = batch
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            return tt.run_sync(tt.load_config())
+
+    def test_pre_upgrade_budget_restored_after_admin_clear(self):
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="budget 30", directory=str(self.repo))
+        # As a database from before budget sources: a budget, no source and no events.
+        self.execute("UPDATE tickets SET budget_source=NULL")
+        self.execute("DELETE FROM budget_events")
+        self.execute("DELETE FROM kv WHERE key='migration:budget-sources'")
+        self.run_cli("report")
+        self.run_cli("report")  # once only
+        self.assertEqual(self.query("SELECT budget_source FROM tickets WHERE ticket='#12'"), [("user",)])
+        self.assertEqual(self.query("SELECT source, budget_usd, budget_tokens, session_id, synced FROM budget_events"),
+                         [("user", 30.0, None, "o1", 0)])
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": 5.0, "budget_tokens": None}]
+        self.run_cli("sync")
+        self.assertEqual([(b["source"], b["budget_usd"]) for b in self.budgets_sent()], [("user", 30.0)])
+        self.assertEqual(self.query("SELECT budget_usd, budget_source FROM tickets WHERE ticket='#12'"),
+                         [(5.0, "admin")])
+        SyncStub.admin = []
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets "
+                                    "WHERE ticket='#12'"), [(30.0, None, "user")])
+
+    def test_estimates_kept_for_a_response_with_null_estimates(self):
+        other = self.other_repo()
+        SyncStub.estimates = [estimate("#12"), estimate("#20", repo="acme/api")]
+        self.learn_repo()
+        self.learn_repo(other, session="o9")
+        SyncStub.estimates = [estimate("#12", tokens=1), estimate("#20", repo="acme/api", tokens=500_000)]
+        # One request per session: o0 (acme/widgets) gets `estimates: null`, o9 (acme/api) a list.
+        SyncStub.script = [{"estimates": None}, {}]
+        n = len(SyncStub.received)
+        self.sync_in_batches(1)
+        self.assertEqual([[s["session_id"] for s in r["body"]["sessions"]] for r in SyncStub.received[n:]],
+                         [["o0"], ["o9"]])
+        self.assertEqual(self.query("SELECT repo, ticket, tokens FROM estimates ORDER BY repo"),
+                         [("acme/api", "#20", 500_000), ("acme/widgets", "#12", 1_200_000)])
+
+    def test_admin_budget_cleared_between_batches(self):
+        admin = {"ticket": "#12", "repo": "acme/widgets", "budget_usd": 5.0, "budget_tokens": None,
+                 "set_at": "2026-11-20T10:00:00+00:00", "set_by": "boss"}
+        self.opencode("prompt", sessionID="o0", text="#1", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        SyncStub.admin = [admin]
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT budget_usd, budget_source FROM tickets WHERE ticket='#12'"),
+                         [(5.0, "admin")])
+        # Cleared while the next pass runs: its first request still saw it, the last one doesn't.
+        SyncStub.admin = []
+        SyncStub.script = [{"admin_budgets": [admin]}, {}]
+        self.sync_in_batches(1)
+        self.assertEqual(self.query("SELECT * FROM server_budgets"), [])
+        self.assertEqual(self.query("SELECT budget_usd, budget_source FROM tickets WHERE ticket='#12'"),
+                         [(None, None)])
+
+    def test_budget_event_of_a_rejected_session_stays_pending(self):
+        SyncStub.reject_sessions = {"o1"}
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="budget 50", directory=str(self.repo))
+        self.run_cli("sync")
+        self.assertEqual(self.budgets_sent(), [])
+        self.assertEqual(self.query("SELECT synced FROM budget_events"), [(0,)])
+        self.assertIn("server rejected session o1", (self.home / "sync.log").read_text())
+        SyncStub.reject_sessions = set()
+        self.run_cli("sync")
+        self.assertEqual([(b["source"], b["session_id"]) for b in self.budgets_sent()], [("user", "o1")])
+        self.assertEqual(self.query("SELECT synced FROM budget_events"), [(1,)])
+
+    def test_admin_hard_stop_starts_a_sync(self):
+        self.env["TICKET_TRACKER_HARD_BUDGET"] = "1"
+        self.env["TICKET_TRACKER_SYNC_INTERVAL"] = "3600"
+        transcript = self.home / "h1.jsonl"
+        transcript.write_text("")
+        base = {"session_id": "h1", "transcript_path": str(transcript), "cwd": str(self.repo)}
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": None, "budget_tokens": 1000}]
+        self.hook("claude", hook_event_name="UserPromptSubmit", prompt="#12", **base)
+        self.run_cli("sync")
+        n = len(SyncStub.received)
+        transcript.write_text(assistant_line("m1", "claude-haiku-5-5", 1100, 0))
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": None, "budget_tokens": 10_000}]
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next task", **base)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("ticket_tracker.py", out["reason"])
+        self.assertIn(" sync", out["reason"])
+        self.assertEqual(self.wait_for_requests(n + 1), n + 1)  # the raised budget is fetched in the background
+        deadline = time.time() + 20
+        while self.query("SELECT budget_tokens FROM tickets WHERE ticket='#12'") != [(10_000,)] \
+                and time.time() < deadline:
+            time.sleep(0.2)
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="next task", **base)
+        self.assertNotEqual(out.get("decision"), "block")
+        # The refused "continue anyway" also syncs (the throttle is cleared to see it).
+        SyncStub.admin = [{"ticket": "#12", "repo": "acme/widgets", "budget_usd": None, "budget_tokens": 500}]
+        self.run_cli("sync")
+        self.execute("DELETE FROM kv WHERE key='last-sync-at'")
+        n = len(SyncStub.received)
+        out = self.hook("claude", hook_event_name="UserPromptSubmit", prompt="continue anyway", **base)
+        self.assertIn("set by admin", out["reason"])
+        self.assertIn(" sync", out["reason"])
+        self.assertEqual(self.wait_for_requests(n + 1), n + 1)
+
+    def test_no_default_event_when_admin_applies_at_creation(self):
+        self.env["TICKET_TRACKER_DEFAULT_BUDGET_TOKENS"] = "1000"
+        SyncStub.admin = [{"ticket": "#15", "repo": "acme/widgets", "budget_usd": 4.0, "budget_tokens": None}]
+        self.learn_repo()
+        self.choose("claude", "c1", "#15")
+        self.assertEqual(self.query("SELECT budget_usd, budget_tokens, budget_source FROM tickets "
+                                    "WHERE ticket='#15'"), [(4.0, None, "admin")])
+        self.assertEqual(self.query("SELECT source FROM budget_events WHERE ticket='#15'"), [("admin",)])
+        # Without an admin budget the default is still recorded, under the session that chose the ticket.
+        self.choose("claude", "c2", "#16")
+        self.assertEqual(self.query("SELECT source, budget_tokens, session_id FROM budget_events "
+                                    "WHERE ticket='#16'"), [("default", 1000, "c2")])
+
+    def test_untracked_has_no_budget_events_or_admin_budget(self):
+        self.env["TICKET_TRACKER_DEFAULT_BUDGET_USD"] = "7"
+        SyncStub.admin = [{"ticket": "UNTRACKED", "repo": "acme/widgets", "budget_usd": 1.0, "budget_tokens": None}]
+        self.opencode("prompt", sessionID="o1", text="none", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="budget 50", directory=str(self.repo))
+        self.run_cli("sync")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM budget_events WHERE ticket='UNTRACKED'"), [(0,)])
+        self.assertEqual(self.budgets_sent(), [])
+        self.assertEqual(self.query("SELECT budget_usd, budget_source FROM tickets WHERE ticket='UNTRACKED'"),
+                         [(50.0, "user")])
+
+    def test_admin_budget_resets_alerts_and_override(self):
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        self.opencode("prompt", sessionID="o1", text="budget 50", directory=str(self.repo))
+        row = {"ticket": "#12", "repo": "acme/widgets", "budget_tokens": None}
+        for admin, expected in (([dict(row, budget_usd=5.0)], (5.0, "admin")),   # applied
+                                ([dict(row, budget_usd=6.0)], (6.0, "admin")),   # changed
+                                ([], (50.0, "user"))):                           # cleared
+            self.execute("UPDATE tickets SET last_alert_pct=80 WHERE ticket='#12'")
+            self.kv("budget-override:#12", "1")
+            SyncStub.admin = admin
+            self.run_cli("sync")
+            self.assertEqual(self.query("SELECT budget_usd, budget_source, last_alert_pct FROM tickets "
+                                        "WHERE ticket='#12'"), [(*expected, 0)])
+            self.assertIsNone(self.kv("budget-override:#12"))
+
+    def test_malformed_server_rows_are_skipped(self):
+        self.opencode("prompt", sessionID="o1", text="#12", directory=str(self.repo))
+        good = {"ticket": "#12", "repo": "acme/widgets", "budget_usd": 5.0, "budget_tokens": None,
+                "set_by": "boss", "set_at": "2026-11-20T10:00:00+00:00"}
+        SyncStub.script = [{
+            "projects": ["acme/widgets", ["bad"], 3],
+            "remotes": [{"remote": "https://github.com/acme/widgets.git", "repo": "acme/widgets"},
+                        {"remote": ["x"], "repo": "y"}, "junk"],
+            "admin_budgets": [good, {"ticket": ["#13"], "repo": "acme/widgets"},
+                              {"ticket": "#14", "repo": "acme/widgets", "budget_usd": {"x": 1}},
+                              {"ticket": "#15", "repo": "acme/widgets", "set_by": ["x"]}, "junk"],
+            "estimates": [estimate("#12"), estimate({"a": 1}), estimate("#13", source=["x"]),
+                          estimate("#16", tokens=float("inf")), estimate("#17", agent_tier={"t": 1}), None],
+        }]
+        out = self.run_cli("sync")
+        self.assertIn("Synced", out)
+        self.assertEqual(self.query("SELECT repo, ticket, budget_usd FROM server_budgets"),
+                         [("acme/widgets", "#12", 5.0)])
+        self.assertEqual(self.query("SELECT ticket, tokens FROM estimates ORDER BY ticket"),
+                         [("#12", 1_200_000), ("#16", None)])
+        self.assertEqual(self.query("SELECT budget_usd, budget_source FROM tickets WHERE ticket='#12'"),
+                         [(5.0, "admin")])
 
 
 if __name__ == "__main__":

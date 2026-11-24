@@ -1,0 +1,41 @@
+{# The classifier model list and "retrain now", shared by /settings (pooled) and the project settings page. `models`
+   comes from queries.models_for (None: not loaded, the section is left out), `retrain_action` from main.py. #}
+{% if models is not none %}
+<section id="models">
+<h2>{{ title }}</h2>
+{% if note %}<p class="comment">{{ note }}</p>{% endif %}
+<p class="comment">a version becomes active only when it beats the current predictor on held-out tickets; the active one gives the estimates of current-version scores</p>
+<div class="panel table-wrap">
+  {% if models %}
+  <table>
+    <thead><tr>
+      <th>Kind</th><th class="num">Version</th><th>Trained</th><th class="num">Train / held out</th>
+      <th class="num" title="median |log(expected ÷ actual)| on the held-out tickets">Error</th>
+      <th class="num">Current error</th><th>Compared with</th><th>Status</th>
+    </tr></thead>
+    <tbody>
+    {% for m in models %}
+      <tr data-model="{{ m.model_id }}">
+        <td>{{ m.kind }}</td>
+        <td class="num">v{{ m.version }}</td>
+        <td>{{ m.trained_at.strftime("%Y-%m-%d %H:%M UTC") if m.trained_at else "—" }}</td>
+        <td class="num">{% if m.n_train is none %}<span class="muted">—</span>{% else %}{{ m.n_train }} / {{ m.n_holdout }}{% endif %}</td>
+        <td class="num">{% if m.error_candidate is none %}<span class="muted">—</span>{% else %}{{ "%.3f" % m.error_candidate }}{% endif %}</td>
+        <td class="num">{% if m.error_current is none %}<span class="muted">—</span>{% else %}{{ "%.3f" % m.error_current }}{% endif %}</td>
+        <td class="muted">{{ m.current_source or "—" }}</td>
+        <td class="title">{% if m.error %}<span style="color:var(--bad)">failed: {{ m.error }}</span>{% elif m.active %}<span class="badge valid">active</span>{% elif m.promoted %}<span class="badge none">replaced</span>{% else %}<span class="badge none">not promoted</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="comment" style="margin:0">no models trained yet</p>
+  {% endif %}
+  {% if can_edit %}
+  <form method="post" action="{{ retrain_action }}" style="margin-top:10px">
+    <button type="submit">retrain now</button>
+  </form>
+  {% endif %}
+</div>
+</section>
+{% endif %}

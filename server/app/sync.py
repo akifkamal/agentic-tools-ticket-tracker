@@ -1,16 +1,27 @@
 """Ingest of one sync request: everything is upserted, so a client resending rows is harmless."""
 from __future__ import annotations
 
+import logging
+
 import psycopg
 
-from .models import SyncRequest, SyncResponse, TicketOut
+from . import queries, views
+from .config import Settings
+from .models import AdminBudgetOut, EstimateOut, RemoteOut, SyncRequest, SyncResponse, TicketOut
 from .providers import Project, Registry
 
+log = logging.getLogger("ticket_tracker.sync")
+
 NO_TICKET = "UNTRACKED"  # the client's "work without a ticket" marker
+SYNC_ESTIMATES_MAX = 2000  # estimates per project in one sync response
 
 
 class ClientKeyMismatch(Exception):
     """The client_id is bound to a different API key that is still configured."""
+
+
+class UnknownSession(Exception):
+    """A budget event names a session that is neither in the request nor stored for this client."""
 
 
 class _Resolver:
@@ -55,6 +66,10 @@ class _Resolver:
                 (project_id, name, status)).fetchone()
         return self.tickets[key]["ticket_id"]
 
+    def repo(self, project_id: int) -> str:
+        self._project_provider(project_id)
+        return self.project_info[project_id][1]
+
     def _project_provider(self, project_id: int) -> str:
         if project_id not in self.project_info:
             row = self.conn.execute("SELECT provider, repo FROM projects WHERE project_id = %s",
@@ -73,8 +88,9 @@ class _Resolver:
 
 
 def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], current_key_ids: list[str],
-           registry: Registry) -> SyncResponse:
-    """`key` is the (name, fingerprint) of the API key the request was made with."""
+           registry: Registry, settings: Settings | None = None) -> SyncResponse:
+    """`key` is the (name, fingerprint) of the API key the request was made with. With `settings`, the response
+       also carries the estimates of the covered projects (`_estimates`)."""
     client_id = req.client.client_id
     with conn.transaction():
         # A client_id belongs to the API key that first registered it, so one key can't overwrite the
@@ -95,6 +111,7 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], cur
         resolve = _Resolver(conn, registry, owner)
         sessions = sorted(req.sessions, key=lambda s: s.session_id)
         usages = sorted(req.usage, key=lambda u: u.usage_id)
+        budgets = sorted(req.budgets, key=lambda b: b.event_id)
 
         # Projects and tickets are shared by every client, so their rows are upserted first and in key
         # order: concurrent syncs then take those locks in the same order and can't deadlock.
@@ -102,6 +119,14 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], cur
                         for s in sessions}
         known = {u.session_id: _known_session_project(conn, client_id, u.session_id)
                  for u in usages if u.session_id not in session_proj}
+        # A budget event's ticket is found through its session's project, so the session must be known: a budget
+        # can't be filed under a guessed project. The client splits a rejected request to isolate the row.
+        for b in budgets:
+            if b.session_id not in session_proj:
+                if b.session_id not in known:
+                    known[b.session_id] = _known_session_project(conn, client_id, b.session_id)
+                if known[b.session_id] is None:
+                    raise UnknownSession(b.session_id)
         wanted = {(p.provider, p.repo): (p, remote) for p, remote in session_proj.values()}
         if any(pid is None for pid in known.values()):  # the client always sends a usage row's session
             fallback = registry.resolve(None, None, owner)
@@ -113,6 +138,7 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], cur
             session_project[sid] = pid if pid is not None else resolve.project(registry.resolve(None, None, owner))
         ticket_keys = {(session_project[s.session_id], s.ticket) for s in sessions if s.ticket and s.ticket.strip()}
         ticket_keys |= {(session_project[u.session_id], u.ticket) for u in usages if u.ticket and u.ticket.strip()}
+        ticket_keys |= {(session_project[b.session_id], b.ticket) for b in budgets if b.ticket.strip()}
         for project_id, raw in sorted(ticket_keys, key=lambda k: (k[0], resolve.ticket_name(*k), k[1])):
             resolve.ticket(project_id, raw)
 
@@ -158,8 +184,48 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], cur
                        cost_source = EXCLUDED.cost_source, is_subagent = EXCLUDED.is_subagent,
                        recorded_at = EXCLUDED.recorded_at""",
                 usage_rows)
+
+        set_by = "@".join(part for part in (req.client.user, req.client.host) if part) or str(client_id)[:8]
+        budget_rows = []
+        for b in budgets:
+            ticket_id = resolve.ticket(session_project[b.session_id], b.ticket)
+            if ticket_id is not None:  # a blank ticket name has nothing to attach to
+                budget_rows.append((ticket_id, client_id, b.event_id, b.session_id, b.source, b.budget_usd,
+                                    b.budget_tokens, b.set_at, set_by))
+        with conn.cursor() as cur:
+            # Append-only: a resent event is already there.
+            cur.executemany(
+                """INSERT INTO budget_events (ticket_id, client_id, client_event_id, session_id, source, budget_usd,
+                       budget_tokens, set_at, set_by)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (client_id, client_event_id) DO NOTHING""",
+                budget_rows)
+
         tickets = resolve.ticket_summaries()
-    return SyncResponse(accepted_sessions=len(session_rows), accepted_usage=len(usage_rows), tickets=tickets)
+        covered = sorted(set(session_project.values()))
+        admin = [AdminBudgetOut(**row) for row in queries.admin_budgets_for_projects(conn, covered)]
+        remotes = sorted({(s.repo_remote, session_proj[s.session_id][0].repo) for s in sessions if s.repo_remote})
+    # After the commit: the request's data is stored whatever happens to the estimates.
+    return SyncResponse(accepted_sessions=len(session_rows), accepted_usage=len(usage_rows), tickets=tickets,
+                        admin_budgets=admin, projects=sorted({resolve.repo(pid) for pid in covered}),
+                        remotes=[RemoteOut(remote=r, repo=repo) for r, repo in remotes],
+                        estimates=_estimates(conn, settings, covered))
+
+
+def _estimates(conn: psycopg.Connection, settings: Settings | None, project_ids) -> list[EstimateOut] | None:
+    """The estimates of the covered GitHub projects with estimates enabled (`views.sync_estimates`, at most
+       SYNC_ESTIMATES_MAX each). They are an extra: any failure is logged and gives None (the client then keeps
+       the estimates it has), never a failed sync."""
+    if settings is None or not project_ids:
+        return []
+    try:
+        with conn.transaction():  # its own transaction, so a failed query leaves the connection usable
+            return [EstimateOut(**e)
+                    for project in queries.sync_estimate_projects(conn, project_ids)
+                    for e in views.sync_estimates(conn, settings, project, SYNC_ESTIMATES_MAX)]
+    except Exception:
+        log.exception("building the estimates for a sync response failed; sending none")
+        return None
 
 
 def _known_session_project(conn, client_id, session_id) -> int | None:

@@ -76,6 +76,11 @@ class Settings:
     log_level: str = "INFO"                 # of the app's own `ticket_tracker.*` loggers
     # Blended USD per 1M tokens, the last fallback when no rate is set or observed.
     default_usd_per_mtok: float = 3.0
+    # Classifier training (stage 3): finished tickets before a first model, new ones before a retrain, and the
+    # seconds between training checks (0 turns the trainer off).
+    train_min_tickets: int = 50
+    train_every: int = 20
+    train_check_seconds: int = 3600
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -100,4 +105,7 @@ class Settings:
             agent_token_buckets=parse_token_buckets(env.get("AGENT_TOKEN_BUCKETS") or DEFAULT_TOKEN_BUCKETS),
             log_level=(env.get("LOG_LEVEL") or cls.log_level).strip().upper(),
             default_usd_per_mtok=parse_positive("DEFAULT_USD_PER_MTOK", env.get("DEFAULT_USD_PER_MTOK") or "3.0"),
+            train_min_tickets=int(env.get("TRAIN_MIN_TICKETS") or 50),
+            train_every=int(env.get("TRAIN_EVERY") or 20),
+            train_check_seconds=int(env.get("TRAIN_CHECK_SECONDS") or 3600),
         )

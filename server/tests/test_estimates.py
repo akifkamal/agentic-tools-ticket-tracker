@@ -108,6 +108,36 @@ class DeciderTokensTest(unittest.TestCase):
         self.assertEqual(est.decider_tokens({}, BOUNDS), (None, None, None))
 
 
+class BucketQuantileTest(unittest.TestCase):
+    def test_prd_example(self):
+        probs = {"<200K": 0.10, "200K-1M": 0.40, "1M-3M": 0.30, "3M-10M": 0.15, ">10M": 0.05}
+        # cumulative 0.10, 0.50, 0.80: the 0.75 point is 5/6 of the way through 1M-3M, on a log scale
+        self.assertAlmostEqual(est.decider_quantile(probs, BOUNDS, 0.75), 1e6 * 3 ** (5 / 6))
+        self.assertAlmostEqual(est.decider_quantile(probs, BOUNDS, 0.75), 2_498_050, delta=1)
+
+    def test_all_mass_in_one_bucket(self):
+        self.assertAlmostEqual(est.decider_quantile({"1M-3M": 1.0}, BOUNDS, 0.75), 1e6 * 3 ** 0.75)
+        self.assertAlmostEqual(est.decider_quantile({"1M-3M": 1.0}, BOUNDS, 0.5), gm(1e6, 3e6))  # = the midpoint
+        self.assertAlmostEqual(est.decider_quantile({"1M-3M": 1.0}, BOUNDS, 0.0), 1e6)
+        self.assertAlmostEqual(est.decider_quantile({"1M-3M": 1.0}, BOUNDS, 1.0), 3e6)
+
+    def test_open_ended_buckets(self):
+        self.assertAlmostEqual(est.decider_quantile({">10M": 1.0}, BOUNDS, 0.75), 10e6 * 2 ** 0.75)
+        self.assertAlmostEqual(est.decider_quantile({"<200K": 0.5, ">10M": 0.5}, BOUNDS, 0.75), 10e6 * 2 ** 0.5)
+        self.assertAlmostEqual(est.decider_quantile({"<200K": 1.0}, BOUNDS, 0.75), 100e3 * 2 ** 0.75)
+
+    def test_normalized_over_known_options(self):
+        self.assertAlmostEqual(est.decider_quantile({"1M-3M": 0.4, "bogus": 0.6}, BOUNDS, 0.75), 1e6 * 3 ** 0.75)
+        self.assertIsNone(est.decider_quantile({}, BOUNDS, 0.75))
+        self.assertIsNone(est.decider_quantile(None, BOUNDS, 0.75))
+
+    def test_generic_weights_and_edges(self):
+        self.assertAlmostEqual(est.bucket_quantile([1, 1], [10, 100, 1000], 0.25), 10 * 10 ** 0.5)
+        self.assertAlmostEqual(est.bucket_quantile([0.5, 0, 0.5], [1, 2, 4, 8], 0.5), 2)   # ends exactly at an edge
+        self.assertAlmostEqual(est.bucket_quantile([0, 1, 0], [1, 2, 4, 8], 0.9), 2 * 2 ** 0.9)
+        self.assertIsNone(est.bucket_quantile([0, 0], [1, 2, 4], 0.5))
+
+
 class HistoryTest(unittest.TestCase):
     def test_quartiles(self):
         self.assertEqual(est.history_tokens([50, 10, 40, 20, 30]), (30, 20, 40, 5))
@@ -146,6 +176,8 @@ class EstimateTest(unittest.TestCase):
         self.assertEqual((e.rate, e.rate_source, e.hourly, e.hourly_source), (4.0, "default", 100.0,
                                                                               "project setting"))
         self.assertFalse(e.late)
+        self.assertAlmostEqual(e.tokens_suggested, 200e3 * 5 ** 0.75)
+        self.assertEqual(e.suggested_pct, 75)
 
     def test_late_passthrough(self):
         self.assertTrue(run(late=True).late)
@@ -165,6 +197,7 @@ class EstimateTest(unittest.TestCase):
         self.assertEqual((e.tokens, e.tokens_low, e.tokens_high), (300, 200, 400))
         self.assertEqual(e.tokens_source, "history n=5 (project)")
         self.assertAlmostEqual(e.agent_cost, 300 / 1e6 * 3.0)
+        self.assertEqual((e.tokens_suggested, e.suggested_pct), (400, 75))   # the history p75
 
     def test_global_history_threshold(self):
         e = run(hp={"3": [1, 2, 3, 4]}, hg={"3": [10, 20, 30, 40]})
@@ -186,6 +219,8 @@ class EstimateTest(unittest.TestCase):
         self.assertIsNone(e.agent_tier)
         self.assertIsNone(e.implement_hours)
         self.assertIsNone(e.tokens)
+        self.assertIsNone(e.tokens_suggested)
+        self.assertIsNone(e.suggested_pct)
         self.assertIsNone(e.agent_cost)
         self.assertIsNone(e.human_cost)
         self.assertIsNone(e.net_saving)

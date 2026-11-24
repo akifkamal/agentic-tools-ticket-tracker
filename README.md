@@ -21,7 +21,8 @@ usage into Postgres, checks tickets against the repo's issues, and shows a team 
 
 - Plugin (client): Python 3.8+, standard library only. Git on `PATH` if you sync to the server. OpenCode 2.x
   for the OpenCode plugin.
-- Server: Docker with Compose, or Python 3.10+ and Postgres (tested with 16).
+- Server: Docker with Compose, or Python 3.10+ and Postgres (tested with 16). `server/requirements.txt` includes
+  scikit-learn (with numpy and scipy) for the estimate classifier.
 
 ## Install
 
@@ -83,6 +84,12 @@ You can type these as plain messages in any agent. They're handled locally and n
 
 Claude Code also has `/ticket-tracker:ticket`, `/ticket-tracker:budget` and `/ticket-tracker:usage-report`.
 
+When the sync server has an estimate for the ticket you choose, the reply adds it on the same line: `Estimate:
+tier 3 (62%), ~1.20M tokens (600.0K-2.10M), $1.80-$6.30, source history n=12 (project). Suggested (p75): budget
+1.80M tokens`. With `auto_budget_from_estimate` on, a ticket with no budget at all (none from you, a configured
+default or an admin) gets the suggested token budget, and the reply says so. Estimates arrive with syncs (see
+"Estimates on clients" under [Central sync](#central-sync-and-dashboard)); hooks never ask the server.
+
 Command line:
 
 ```
@@ -111,6 +118,13 @@ New prompts are refused until you raise the budget or type `continue anyway`. Th
 on the ticket until its budget next changes. In OpenCode, a refused prompt is answered with the one-line
 "work is paused" message. Subagent sessions are refused too.
 
+**Admin budgets.** A budget set on the server's ticket page (see [Central sync](#central-sync-and-dashboard))
+replaces the local one at the client's next sync, and when a ticket is chosen. It's locked: `budget ...` and
+`set-budget` are refused with a message naming it ("set by admin (who, when) and can't be changed here"),
+defaults and the estimate's auto budget never replace it, status lines and `report` say "(set by admin)", and
+over it `continue anyway` is refused and the pause message says to ask the admin. Once the admin clears it, the
+client goes back to its own latest budget.
+
 ## Configuration
 
 Settings go in `~/.ticket-tracker/config.json`, and environment variables override them:
@@ -126,6 +140,7 @@ Settings go in `~/.ticket-tracker/config.json`, and environment variables overri
 | `budget_guidance_pct` | `TICKET_TRACKER_GUIDANCE_PCT` | `50` |
 | `budget_confirm_pct` | `TICKET_TRACKER_CONFIRM_PCT` | `75` |
 | `hard_budget` | `TICKET_TRACKER_HARD_BUDGET` | `false` |
+| `auto_budget_from_estimate` | `TICKET_TRACKER_AUTO_BUDGET` | `false` |
 | `sync_url` | `TICKET_TRACKER_SYNC_URL` | none (sync off) |
 | `sync_api_key` | `TICKET_TRACKER_SYNC_KEY` | none |
 | `sync_interval_seconds` | `TICKET_TRACKER_SYNC_INTERVAL` | `60` (`-1` = no automatic syncs) |
@@ -141,10 +156,13 @@ them. The OpenAI rates in the bundled file are estimates, so check them against 
 
 | Table | Contents |
 |---|---|
-| `tickets` | budget (USD and/or tokens), last alert threshold, issue title (from the sync server) |
+| `tickets` | budget (USD and/or tokens) and its source (`default`, `user`, `auto` or `admin`), last alert threshold, issue title (from the sync server) |
 | `sessions` | agent, current ticket, model, cwd, git remote, turns |
 | `ticket_assignments` | history of ticket changes per session |
 | `usage` | one row per model call: ticket, model, input/cache/output/reasoning tokens, cost, sync state |
+| `budget_events` | every budget change with its source, session and sync state (`admin` ones are never sent) |
+| `server_budgets`, `estimates` | the server's admin budgets and issue estimates per repo, as of the last sync |
+| `remote_repos`, `folder_remotes` | git remote → server repo, and folder → remote, learned at sync so hooks know a session's repo without git |
 
 ## Central sync and dashboard
 
@@ -180,6 +198,9 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `DEFAULT_USD_PER_MTOK` | blended USD per 1M tokens for agent cost when no rate is set or observed (default `3`) |
 | `LOG_LEVEL` | level of the server's own log lines (scoring and validation) in `docker compose logs api` (default `INFO`) |
 | `SCORE_DATA_DIR`, `CODEGRAPH_BIN` | where clones live (default `/data/repos`) and the CodeGraph binary (default `codegraph`) |
+| `TRAIN_MIN_TICKETS` | finished tickets a scope needs before its first classifier (default `50`) |
+| `TRAIN_EVERY` | new finished tickets before the next training (default `20`) |
+| `TRAIN_CHECK_SECONDS` | seconds between training checks (default `3600`; `0` turns training off) |
 
 **How clients sync.** Set `sync_url` and `sync_api_key` in the client config (see
 [Configuration](#configuration)). After each turn (in OpenCode, after each model step) and at session end, the
@@ -189,7 +210,11 @@ hooks start a detached `sync`, so the agent never waits on the network. Syncs ru
 `sync_interval_seconds: -1`. If a sync fails, the error goes to `~/.ticket-tracker/sync.log`, and the rows are
 sent next time. A row the server rejects as invalid is skipped and logged, so it can't hold back the others.
 Each session's git remote is read with `git remote get-url origin`, and any credentials in the URL are removed
-before it's sent.
+before it's sent. Budget changes (from `budget`/`set-budget`, a configured default or the estimate's auto budget)
+are sent too, each under the session that made it (else the ticket's latest session; one with no session yet
+waits), and the server keeps them as the ticket's budget history. The response brings back the admin budgets and
+issue estimates of the request's projects and which server repo each remote belongs to, so later hooks in that
+folder can match tickets by repo without git.
 
 **Projects and tickets.** The project is the repo that the session's git remote points to, such as
 `acme/widgets` on GitHub. Sessions outside a git repo are grouped by machine, as `local/<host>/<folder>`. A
@@ -275,10 +300,28 @@ page and through an API (below).
   - Hours are the probability-weighted midpoints of the hour buckets (`<1h` 0.5, `1-4h` 2.5, `4h-1d` 6, `1-3d`
     16, `>3d` 32). Human cost = implement hours × hourly rate, review cost = review hours × hourly rate, agent
     cost = tokens × rate, net saving = human − agent − review cost.
-  - Tokens come from history once at least 5 finished tickets share the issue's most probable agent tier: the
-    median and p25-p75 of their actual tokens, from the project if it has 5, else from all projects (`history n=12
-    (project)`). Otherwise it's the `decider guess`: probability-weighted geometric midpoints of the token
-    buckets, with the smallest run of buckets covering 80 % as the range.
+  - Tokens come from the first of: the project's active classifier, the pooled classifier (`classifier v3
+    (project)`, `classifier v2 (pooled)`; see below), history, then the decider guess. History applies once at
+    least 5 finished tickets share the issue's most probable agent tier: the median and p25-p75 of their actual
+    tokens, from the project if it has 5, else from all projects (`history n=12 (project)`). Otherwise it's the
+    `decider guess`: probability-weighted geometric midpoints of the token buckets, with the smallest run of
+    buckets covering 80 % as the range.
+  - Every estimate has a **suggested budget** in tokens, naming its percentile: the p75 of the history, the p75
+    of the decider's bucket distribution, or the classifier's p90 (bucket percentiles are interpolated
+    logarithmically within the bucket).
+- **Classifier.** Once a project has `TRAIN_MIN_TICKETS` (50) finished tickets whose baseline has the current
+  question set, the server trains a logistic regression (scikit-learn) from the baseline's answers and features
+  to the actual tokens, bucketed by the training set's quartiles, and trains again every `TRAIN_EVERY` (20) new
+  ones. A pooled model is trained the same way across all projects and serves projects without a model of their
+  own. A review-hours model trains only on tickets with hand-entered review hours and, once active, replaces the
+  decider's review hours (the source is shown next to them). A new version is trained on all but the newest 20 %
+  (at least 10) and promoted only if its median error on those beats what the estimates would show otherwise;
+  it is then refitted on all of them. The check runs every `TRAIN_CHECK_SECONDS` (hourly; the first one a minute
+  after start-up) and doesn't need the decider. Each settings page (pooled: `/settings`) lists every version with
+  its sizes, both errors and status, and has a "Retrain now" button that trains regardless of `TRAIN_EVERY` (the
+  minimum still applies) and shows the outcome. A scope trains in one place at a time: while it is training,
+  "Retrain now" says so and the hourly check skips it. A failed training is listed with its error and never stops
+  the loop.
 - **Ticket page panels.** Every ticket page shows its current estimate. A finished ticket also shows its baseline
   prediction against actual tokens and cost, predicted against measured review hours, and its merged PRs. When
   some of the ticket's calls had no price, the actual cost is marked "partly unpriced" (a lower bound).
@@ -304,6 +347,17 @@ page and through an API (below).
 - **Hand-entered hours.** The ticket page has an optional form for actual review hours and hours by hand (blank
   clears; saved with the time entered; same write protection as settings). A hand entry is shown as
   authoritative over the PR signals.
+- **Admin budgets.** The ticket page's "Budget" panel shows the budget in force and its source, the clients'
+  own budgets (marked "overridden by admin" while an admin budget is active), and the full history: every change
+  from every client (`user`, `default`, `auto`, with the client's user and host) and the admin's (`admin`,
+  `admin cleared`). Its form sets an admin budget in USD and/or tokens (`500k`, `1.5M`; a blank field is no limit of
+  that kind) for any ticket, worked on or not, or clears it; same write protection as settings. The budget is
+  locked on every client (see [Budgets](#budgets)) and takes effect at each client's next sync. The Estimates
+  view has a "Budget" column with an `admin` marker.
+- **Estimates on clients.** Each sync response carries the estimates of the open, scored issues (up to 2,000 per
+  project) of the request's opted-in GitHub projects, so choosing a ticket shows its estimate and suggested
+  budget (see [Commands](#commands)). A ticket is matched in the session's repo once its folder has synced before;
+  otherwise by name across repos, and only when exactly one repo has it. `12` and `#12` match.
 - **Estimates API.** `GET /api/v1/estimates?repo=owner/name` (dashboard login) returns the same figures for every
   open issue as JSON, sorted by net saving; add `&ticket=42` (or `%2342`) for one ticket, open or not, which for a
   finished ticket also includes `actual` (with `unpriced_calls`, the calls without a cost) and `review`
@@ -323,8 +377,9 @@ page and through an API (below).
       "ticket": "#42", "title": "Export to CSV", "url": "https://github.com/acme/widgets/issues/42",
       "late": false, "scored_at": "2026-11-20T03:12:09Z",
       "human_tier": {"tier": "3", "p": 0.61}, "agent_tier": {"tier": "2", "p": 0.55},
-      "implement_hours": 4.3, "review_hours": 1.1,
-      "tokens": {"expected": 820000, "low": 410000, "high": 1500000, "source": "history n=9 (project)"},
+      "implement_hours": 4.3, "review_hours": 1.1, "review_source": "decider",
+      "tokens": {"expected": 820000, "low": 410000, "high": 1500000, "suggested": 1100000, "suggested_pct": 75,
+                 "source": "history n=9 (project)"},
       "agent_cost_usd": 1.98, "human_cost_usd": 387.0, "review_cost_usd": 99.0, "net_saving_usd": 286.02
     }],
     "unscored": [{"ticket": "#57", "title": "Dark mode", "url": "...", "reason": "not yet scored"}]
@@ -468,8 +523,8 @@ The supported setup is the Compose stack (Postgres plus the API) on one host, be
 - **Upgrades:** `git pull && docker compose -f server/docker-compose.yml up -d --build`. The schema is created
   with `CREATE ... IF NOT EXISTS` on start, so a release that changes an existing table needs a manual
   migration (see [gotchas.md](gotchas.md)).
-- **Run one API instance.** Each instance runs its own background validator and scorer. With several replicas,
-  give all but one `VALIDATE_INTERVAL_SECONDS=0` and `SCORE_INTERVAL_SECONDS=0`.
+- **Run one API instance.** Each instance runs its own background validator, scorer and trainer. With several
+  replicas, give all but one `VALIDATE_INTERVAL_SECONDS=0`, `SCORE_INTERVAL_SECONDS=0` and `TRAIN_CHECK_SECONDS=0`.
 - **Issue estimates:** the first scoring pass runs when the API starts. While the decider is still downloading or
   warming up, nothing is cloned, the settings page says "decider not ready, retrying", and the scorer tries again
   every `SCORE_RETRY_SECONDS` (5 minutes) until it answers; no restart is needed. Once the weights are

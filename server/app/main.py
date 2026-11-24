@@ -9,6 +9,7 @@ import hmac
 import logging
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,14 +19,15 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicCredentials, HTTPBearer
 from fastapi.templating import Jinja2Templates
 
-from . import estimates, queries, repos, secrets, views
+from . import estimates, queries, repos, secrets, trainer, views
 from .config import Settings, key_id
 from .db import init_schema, make_pool
 from .models import SyncRequest, SyncResponse
 from .providers import Registry, default_registry
 from .providers.github import GitHub
-from .sync import ClientKeyMismatch, ingest
+from .sync import ClientKeyMismatch, UnknownSession, ingest
 from .scorer import run_scorer
+from .trainer import run_trainer
 from .validator import run_validator
 
 log = logging.getLogger("ticket_tracker")
@@ -64,12 +66,21 @@ FLASH = {
     "token-removed": "Token removed.",
     "budget-saved": "Budgeting saved.",
     "effort-saved": "Hours saved.",
+    "admin-budget-saved": "Admin budget saved.",
+    "admin-budget-cleared": "Admin budget cleared.",
+    "admin-budget-none": "No admin budget to clear.",
+    "retrain-running": "Training is already running for these models; reload this page later to see them.",
 }
 BUDGET_FIELDS = ("budget_model", "usd_per_mtok", "hourly_rate")
 BUDGET_MAX = 10_000.0      # upper bound for the rate (USD per 1M tokens) and the hourly rate (USD)
 BUDGET_MODEL_MAX = 200
 HOURS_MAX = 1000.0         # upper bound for hand-entered hours
 HOURS_TEXT = re.compile(r"-?\d+(\.\d+)?", re.ASCII)  # plain decimal; "-0" passes and is stored as 0
+ADMIN_USD_MAX = 1e6        # upper bounds for an admin budget
+ADMIN_TOKENS_MAX = 10**10
+TOKENS_TEXT = re.compile(r"(\d+(?:\.\d+)?)([kKmM]?)", re.ASCII)  # 2000000, 2M, 1.5M, 500k
+TOKEN_UNITS = {"": 1, "k": 1_000, "m": 1_000_000}
+ADMIN_BUDGET_FIELDS = ("budget_usd", "budget_tokens")
 
 
 def fmt_number(v) -> str:
@@ -102,6 +113,31 @@ def parse_hours(raw: str | None, label: str) -> float | None:
     if not 0 <= value <= HOURS_MAX:  # also false for NaN
         raise ValueError(f"{label} must be a number from 0 to {HOURS_MAX:,.0f}.")
     return value + 0.0  # -0.0 + 0.0 == 0.0
+
+
+def parse_admin_budget(data: dict[str, str]) -> tuple[float | None, int | None]:
+    """(USD, tokens) from the ticket page's budget form; a blank field is None (no limit of that kind), but not
+       both. USD: finite, > 0 and <= ADMIN_USD_MAX. Tokens: a whole number, optionally with a k/M suffix, > 0 and
+       <= ADMIN_TOKENS_MAX."""
+    usd_raw, tokens_raw = ((data.get(k) or "").strip() for k in ADMIN_BUDGET_FIELDS)
+    if not usd_raw and not tokens_raw:
+        raise ValueError("Enter a USD budget, a token budget or both.")
+    usd = tokens = None
+    if usd_raw:
+        try:
+            usd = float(usd_raw)
+        except ValueError:
+            usd = math.nan
+        if not math.isfinite(usd) or not 0 < usd <= ADMIN_USD_MAX:
+            raise ValueError(f"The USD budget must be more than 0 and at most {ADMIN_USD_MAX:,.0f}.")
+    if tokens_raw:
+        found = TOKENS_TEXT.fullmatch(tokens_raw)  # Decimal: 1.1M is exactly 1,100,000
+        value = Decimal(found.group(1)) * TOKEN_UNITS[found.group(2).lower()] if found else None
+        if value is None or value != value.to_integral_value() or not 0 < value <= ADMIN_TOKENS_MAX:
+            raise ValueError(f"The token budget must be a whole number (2000000, 500k or 2M) more than 0 and at "
+                             f"most {ADMIN_TOKENS_MAX:,}.")
+        tokens = int(value)
+    return usd, tokens
 
 
 def form_values(stored: dict) -> dict[str, str]:
@@ -151,6 +187,8 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
                                                            settings.secret_key)))
         if settings.decider_url and settings.score_interval > 0:
             tasks.append(asyncio.create_task(run_scorer(pool, registry, settings)))
+        if settings.train_check_seconds > 0:
+            tasks.append(asyncio.create_task(run_trainer(pool, settings)))
         yield
         for task in tasks:
             task.cancel()
@@ -206,9 +244,11 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     @app.post("/api/v1/sync", response_model=SyncResponse)
     def sync(req: SyncRequest, key: tuple[str, str] = Depends(client_key), conn=Depends(db)):
         try:
-            return ingest(conn, req, key, [key_id(k) for k in settings.api_keys], registry)
+            return ingest(conn, req, key, [key_id(k) for k in settings.api_keys], registry, settings)
         except ClientKeyMismatch:
             raise HTTPException(403, "this client_id is registered with a different API key") from None
+        except UnknownSession as exc:
+            raise HTTPException(422, f"budget event for unknown session {exc}") from None
 
     @app.get("/api/v1/summary")
     def summary(_: None = Depends(viewer), f: queries.Filters = Depends(filters), conn=Depends(db)):
@@ -254,6 +294,8 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     def ticket_context(conn, ticket: dict, f: queries.Filters) -> dict:
         ticket_id = ticket["ticket_id"]
         return {"f": f, "ticket": ticket, "est": views.ticket_estimate(conn, settings, ticket_id),
+                "budget": queries.ticket_budget(conn, ticket_id),
+                "budget_history": queries.budget_history(conn, ticket_id),
                 **queries.ticket_breakdown(conn, ticket_id, f)}
 
     def ticket_view(request: Request, context: dict, message: str | None = None, error: str | None = None,
@@ -281,6 +323,29 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         await asyncio.to_thread(queries.set_ticket_effort, conn, ticket_id, review, by_hand)
         await asyncio.to_thread(conn.commit)
         return RedirectResponse(f"/tickets/{ticket_id}?msg=effort-saved", status_code=303)
+
+    # Admin budgets (stage 5): locked on every client, which picks them up at its next sync.
+    @app.post("/tickets/{ticket_id}/budget", response_class=HTMLResponse)
+    async def set_admin_budget(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
+        ticket = await asyncio.to_thread(known_ticket, conn, ticket_id)
+        data = await form(request)
+        try:
+            usd, tokens = parse_admin_budget(data)
+        except ValueError as exc:
+            context = await asyncio.to_thread(ticket_context, conn, ticket, queries.Filters.parse())
+            context["budget_form"] = {k: data.get(k, "") for k in ADMIN_BUDGET_FIELDS}
+            return ticket_view(request, context, error=str(exc), status=400)
+        await asyncio.to_thread(queries.set_admin_budget, conn, ticket_id, usd, tokens, settings.dashboard_user)
+        await asyncio.to_thread(conn.commit)
+        return RedirectResponse(f"/tickets/{ticket_id}?msg=admin-budget-saved", status_code=303)
+
+    @app.post("/tickets/{ticket_id}/budget/clear", response_class=HTMLResponse)
+    async def clear_admin_budget(ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
+        await asyncio.to_thread(known_ticket, conn, ticket_id)
+        cleared = await asyncio.to_thread(queries.clear_admin_budget, conn, ticket_id, settings.dashboard_user)
+        await asyncio.to_thread(conn.commit)
+        flash = "admin-budget-cleared" if cleared else "admin-budget-none"
+        return RedirectResponse(f"/tickets/{ticket_id}?msg={flash}", status_code=303)
 
     def estimable(project: dict) -> bool:
         return isinstance(registry.get(project["provider"]), GitHub)
@@ -327,14 +392,45 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
                     "hourly_rate": f"{fmt_number(hourly)} ({hourly_source})" if hourly is not None else "not set"}}
 
     def global_page(request: Request, budget: dict, message: str | None = None, error: str | None = None,
-                    status: int = 200):
+                    status: int = 200, models: list | None = None):
         return templates.TemplateResponse(request, "settings.html", {
-            "budget": budget, "message": message, "error": error, "can_edit": bool(settings.dashboard_password)},
-            status_code=status)
+            "budget": budget, "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
+            "models": models, "retrain_action": "/settings/retrain"}, status_code=status)
+
+    def flash(conn, msg: str, project_id: int | None) -> tuple[str | None, str | None]:
+        """(message, error) for a settings page's `msg`: a fixed FLASH text, or with `retrained` the scope's stored
+           "retrain now" outcome (free text, which Jinja escapes)."""
+        if msg == "retrained":
+            outcome = queries.retrain_outcome(conn, project_id)
+            return (outcome["message"], outcome["error"]) if outcome else (None, None)
+        return FLASH.get(msg), None
 
     @app.get("/settings", response_class=HTMLResponse)
     def global_settings(request: Request, msg: str = "", _: None = Depends(viewer), conn=Depends(db)):
-        return global_page(request, global_budget(conn), message=FLASH.get(msg))
+        message, error = flash(conn, msg, None)
+        return global_page(request, global_budget(conn), message=message, error=error,
+                           models=queries.models_for(conn, None))
+
+    def retrain(conn, project_id: int | None) -> str:
+        """"Retrain now" for one scope (None = pooled): both kinds, forced (the minimum still applies), under the
+           scope's training lock (`trainer.train_scope`). Stores the outcome lines for the settings page and returns
+           its `msg`: `retrained`, or `retrain-running` when the scope is being trained elsewhere."""
+        outcomes = trainer.train_scope(conn, settings, project_id, force=True)
+        if outcomes is None:
+            return "retrain-running"
+        lines, failed = [], []
+        for kind, outcome in outcomes.items():
+            (failed if outcome.status == trainer.ERROR else lines).append(f"{kind} model: {outcome.message}.")
+        queries.save_retrain_outcome(conn, project_id, " ".join(lines) or None, " ".join(failed) or None)
+        conn.commit()
+        return "retrained"
+
+    # Train in a thread (seconds), on a pooled connection held only for the training (no `db` dependency), then
+    # redirect: the outcome is stored, so reloading the page shows it again without training again.
+    @app.post("/settings/retrain", response_class=HTMLResponse)
+    async def retrain_pooled(_: None = Depends(editor)):
+        msg = await asyncio.to_thread(with_conn, retrain, None)
+        return RedirectResponse(f"/settings?msg={msg}", status_code=303)
 
     @app.post("/settings", response_class=HTMLResponse)
     async def save_global_settings(request: Request, _: None = Depends(editor), conn=Depends(db)):
@@ -353,9 +449,10 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return RedirectResponse("/settings?msg=budget-saved", status_code=303)
 
     def settings_page(request: Request, project: dict, budget: dict, message: str | None = None,
-                      error: str | None = None, status: int = 200):
+                      error: str | None = None, status: int = 200, models: list | None = None):
         return templates.TemplateResponse(request, "project.html", {
-            "project": project, "budget": budget, "message": message, "error": error,
+            "project": project, "budget": budget, "message": message, "error": error, "models": models,
+            "retrain_action": f"/projects/{project['project_id']}/settings/retrain",
             "scan": project["scan_status"] or {},
             "can_edit": bool(settings.dashboard_password), "can_save_token": bool(settings.secret_key),
             "estimable": estimable(project),
@@ -374,8 +471,16 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     @app.get("/projects/{project_id}/settings", response_class=HTMLResponse)
     def project_settings(request: Request, project_id: int, msg: str = "", _: None = Depends(viewer),
                          conn=Depends(db)):
-        return settings_page(request, settings_project(conn, project_id), project_budget(conn, project_id),
-                             message=FLASH.get(msg))
+        project = settings_project(conn, project_id)
+        message, error = flash(conn, msg, project_id)
+        return settings_page(request, project, project_budget(conn, project_id), message=message, error=error,
+                             models=queries.models_for(conn, project_id))
+
+    @app.post("/projects/{project_id}/settings/retrain", response_class=HTMLResponse)
+    async def retrain_project(project_id: int, _: None = Depends(editor)):
+        await asyncio.to_thread(with_conn, settings_project, project_id)
+        msg = await asyncio.to_thread(with_conn, retrain, project_id)
+        return done(project_id, msg)
 
     # The POST handlers are async to read the form body; their database calls go through to_thread.
     @app.post("/projects/{project_id}/settings/estimates", response_class=HTMLResponse)

@@ -12,6 +12,7 @@ from .questions import HOURS, TIERS_AGENT, TIERS_HUMAN, token_options
 HOUR_MIDPOINTS = dict(zip(HOURS, (0.5, 2.5, 6.0, 16.0, 32.0)))
 HISTORY_MIN = 5            # finished tickets per agent tier before history replaces the decider guess
 RANGE_COVER = 0.8          # share of probability the decider guess's token range covers
+SUGGESTED_PCT = 75         # percentile of the history / decider guess suggested as a budget
 EPS = 1e-9
 
 Probs = Mapping[str, float]
@@ -72,11 +73,45 @@ def decider_tokens(probs: Probs | None, bounds: Sequence[int]) -> tuple[float | 
         return None, None, None
     mids = [math.sqrt(lo * hi) for lo, hi in zip(edges, edges[1:])]
     expected = sum(w * m for w, m in zip(weights, mids)) / total
+    i, j = cover_span(weights)
+    return expected, edges[i], edges[j + 1]
+
+
+def cover_span(weights: Sequence[float]) -> tuple[int, int] | None:
+    """First and last index of the smallest contiguous bucket span holding RANGE_COVER of the weight (ties: more
+       weight, then lower); None without any weight."""
+    total = sum(weights)
+    if total <= 0:
+        return None
     spans = [(j - i, -sum(weights[i:j + 1]), i, j)
              for i in range(len(weights)) for j in range(i, len(weights))
              if sum(weights[i:j + 1]) >= RANGE_COVER * total - EPS]
     _, _, i, j = min(spans)
-    return expected, edges[i], edges[j + 1]
+    return i, j
+
+
+def bucket_quantile(weights: Sequence[float], edges: Sequence[float], q: float) -> float | None:
+    """The q-quantile of a distribution over contiguous buckets (`weights[i]` on `edges[i]`..`edges[i + 1]`,
+       normalized), interpolated logarithmically inside the bucket it lands in: lo × (hi/lo)^f. None without
+       any weight."""
+    total = sum(weights)
+    if total <= 0:
+        return None
+    target, cum = q * total, 0.0
+    for i, w in enumerate(weights):
+        if w > 0 and cum + w >= target - EPS:
+            f = min(max((target - cum) / w, 0.0), 1.0)
+            lo, hi = edges[i], edges[i + 1]
+            return lo * (hi / lo) ** f
+        cum += w
+    return float(edges[-1])
+
+
+def decider_quantile(probs: Probs | None, bounds: Sequence[int], q: float) -> float | None:
+    """`bucket_quantile` of an `agent_tokens` answer, on the closed bucket edges; None without known options."""
+    options = list(token_options(list(bounds)))
+    known = _known(probs, options)
+    return bucket_quantile([known.get(o, 0.0) for o in options], bucket_edges(bounds), q)
 
 
 def _quantile(ordered: list[float], q: float) -> float:
@@ -126,6 +161,8 @@ class Estimate:
     tokens_low: float | None
     tokens_high: float | None
     tokens_source: str
+    tokens_suggested: float | None     # suggested budget in tokens, the `suggested_pct` percentile
+    suggested_pct: int | None
     rate: float
     rate_source: str
     hourly: float | None
@@ -135,6 +172,18 @@ class Estimate:
     review_cost: float | None
     net_saving: float | None
     late: bool
+    review_source: str = "decider"     # what gave review_hours: the decider's answer or a review classifier
+
+
+@dataclass
+class ModelTokens:
+    """A token classifier's estimate for one issue (`classifier.Prediction` plus the model's label)."""
+    tokens: float
+    low: float | None
+    high: float | None
+    suggested: float | None
+    suggested_pct: int | None
+    source: str                        # "classifier vN (project)" / "classifier vN (pooled)"
 
 
 def _times(a: float | None, b: float | None) -> float | None:
@@ -143,29 +192,44 @@ def _times(a: float | None, b: float | None) -> float | None:
 
 def estimate(answers: Mapping[str, Probs] | None, *, late: bool, history_project: Mapping[str, Sequence[float]],
              history_global: Mapping[str, Sequence[float]], rate: float, rate_source: str, hourly: float | None,
-             hourly_source: str, bounds: Sequence[int]) -> Estimate:
-    """One issue's estimate. History lists are finished tickets' total tokens keyed by most-probable agent tier;
-       the issue's own most-probable agent tier picks the project list (≥ HISTORY_MIN), else the global one, else
-       the decider guess. Costs needing the hourly rate are None when it is unset."""
+             hourly_source: str, bounds: Sequence[int], model_tokens: ModelTokens | None = None,
+             model_review: tuple[float, str] | None = None) -> Estimate:
+    """One issue's estimate. A token classifier's estimate (`model_tokens`) comes first; otherwise history lists
+       (finished tickets' total tokens keyed by most-probable agent tier): the issue's own most-probable agent tier
+       picks the project list (≥ HISTORY_MIN), else the global one, else the decider guess. The suggested budget is
+       the source's percentile (classifier: its own, history and decider guess: SUGGESTED_PCT). A review
+       classifier's (hours, source) in `model_review` replaces the decider's expected review hours. Costs needing
+       the hourly rate are None when it is unset."""
     answers = answers or {}
     human_tier, human_p = most_probable(answers.get("human_tier"), options_for("human_tier", bounds))
     agent_tier, agent_p = most_probable(answers.get("agent_tier"), options_for("agent_tier", bounds))
     implement = expected_hours(answers.get("implement_hours"))
-    review = expected_hours(answers.get("review_hours"))
+    review, review_source = expected_hours(answers.get("review_hours")), "decider"
+    if model_review is not None:
+        review, review_source = model_review
 
     tokens, low, high, source = None, None, None, "decider guess"
-    for history, scope in ((history_project, "project"), (history_global, "all projects")):
-        values = list(history.get(agent_tier, ())) if agent_tier is not None else []
-        if len(values) >= HISTORY_MIN:
-            tokens, low, high, n = history_tokens(values)
-            source = f"history n={n} ({scope})"
-            break
+    pct = SUGGESTED_PCT
+    if model_tokens is not None:
+        m = model_tokens
+        tokens, low, high, suggested, pct, source = m.tokens, m.low, m.high, m.suggested, m.suggested_pct, m.source
     else:
-        tokens, low, high = decider_tokens(answers.get("agent_tokens"), bounds)
+        for history, scope in ((history_project, "project"), (history_global, "all projects")):
+            values = list(history.get(agent_tier, ())) if agent_tier is not None else []
+            if len(values) >= HISTORY_MIN:
+                tokens, low, high, n = history_tokens(values)
+                suggested = high                 # history_tokens' p75 (SUGGESTED_PCT)
+                source = f"history n={n} ({scope})"
+                break
+        else:
+            tokens, low, high = decider_tokens(answers.get("agent_tokens"), bounds)
+            suggested = decider_quantile(answers.get("agent_tokens"), bounds, SUGGESTED_PCT / 100)
+    pct = None if tokens is None else pct
 
     agent_cost = None if tokens is None else tokens / 1_000_000 * rate
     human_cost = _times(implement, hourly)
     review_cost = _times(review, hourly)
     net = None if None in (human_cost, agent_cost, review_cost) else human_cost - agent_cost - review_cost
     return Estimate(human_tier, human_p, agent_tier, agent_p, implement, review, tokens, low, high, source,
-                    rate, rate_source, hourly, hourly_source, agent_cost, human_cost, review_cost, net, bool(late))
+                    suggested, pct, rate, rate_source, hourly, hourly_source, agent_cost, human_cost, review_cost, net,
+                    bool(late), review_source)
