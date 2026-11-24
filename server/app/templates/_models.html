@@ -8,9 +8,10 @@
 <div class="panel table-wrap">
   {% if models %}
   <table>
+    <caption class="sr-only">{{ title | capitalize }}: every trained version</caption>
     <thead><tr>
       <th>Kind</th><th class="num">Version</th><th>Trained</th><th class="num">Train / held out</th>
-      <th class="num" title="median |log(expected ÷ actual)| on the held-out tickets">Error</th>
+      <th class="num">Error</th>
       <th class="num">Current error</th><th>Compared with</th><th>Status</th>
     </tr></thead>
     <tbody>
@@ -20,10 +21,10 @@
         <td class="num">v{{ m.version }}</td>
         <td>{{ m.trained_at.strftime("%Y-%m-%d %H:%M UTC") if m.trained_at else "—" }}</td>
         <td class="num">{% if m.n_train is none %}<span class="muted">—</span>{% else %}{{ m.n_train }} / {{ m.n_holdout }}{% endif %}</td>
-        <td class="num">{% if m.error_candidate is none %}<span class="muted">—</span>{% else %}{{ "%.3f" % m.error_candidate }}{% endif %}</td>
-        <td class="num">{% if m.error_current is none %}<span class="muted">—</span>{% else %}{{ "%.3f" % m.error_current }}{% endif %}</td>
-        <td class="muted">{{ m.current_source or "—" }}</td>
-        <td class="title">{% if m.error %}<span style="color:var(--bad)">failed: {{ m.error }}</span>{% elif m.active %}<span class="badge valid">active</span>{% elif m.promoted %}<span class="badge none">replaced</span>{% else %}<span class="badge none">not promoted</span>{% endif %}</td>
+        <td class="num">{% if m.error_candidate is none %}<span class="muted">—</span>{% else %}{{ m.error_candidate | error_pct }}{% endif %}</td>
+        <td class="num">{% if m.error_current is none %}<span class="muted">—</span>{% else %}{{ m.error_current | error_pct }}{% endif %}</td>
+        <td class="muted">{{ m.current_source | source_label or "—" }}</td>
+        <td class="title">{% if m.error %}<span class="bad">failed: {{ m.error }}</span>{% elif m.active %}<span class="badge valid">active</span>{% elif m.promoted %}<span class="badge none">replaced</span>{% else %}<span class="badge none">not promoted</span>{% endif %}</td>
       </tr>
     {% endfor %}
     </tbody>
@@ -32,10 +33,14 @@
   <p class="comment" style="margin:0">no models trained yet</p>
   {% endif %}
   {% if can_edit %}
-  <form method="post" action="{{ retrain_action }}" style="margin-top:10px">
+  <form method="post" action="{{ retrain_action }}" data-busy style="margin-top:10px">
     <button type="submit">retrain now</button>
   </form>
   {% endif %}
 </div>
+{% if models %}
+{% set raw = models | rejectattr("error_candidate", "none") | list %}
+<p class="comment">error = median |log(expected ÷ actual)| on the held-out tickets, shown as the typical miss ±(e<sup>error</sup> − 1){% if raw %}; raw values (error / current error): {% for m in raw %}{{ m.kind }} v{{ m.version }} {{ "%.3f" % m.error_candidate }} / {% if m.error_current is none %}—{% else %}{{ "%.3f" % m.error_current }}{% endif %}{{ ", " if not loop.last }}{% endfor %}{% endif %}</p>
+{% endif %}
 </section>
 {% endif %}

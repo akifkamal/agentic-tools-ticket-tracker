@@ -194,12 +194,13 @@ class BudgetPanelTest(BudgetCase):
         ticket_id = self.issue("Budgeted")
         resp = self.post_budget(ticket_id, {"budget_usd": "25", "budget_tokens": "2M"})
         self.assertEqual(resp.status_code, 303, resp.text)
-        self.assertEqual(resp.headers["location"], f"/tickets/{ticket_id}?msg=admin-budget-saved")
+        self.assertTrue(resp.headers["location"].startswith(f"/tickets/{ticket_id}?msg=admin-budget-saved&"))
         page = self.client.get(resp.headers["location"], auth=("u", "p")).text
         self.assertIn("Admin budget saved.", page)
         panel = section(page, "budget")
-        for text in ("set by admin", "$25.00", "2.00M", "next sync", "<form"):
+        for text in ("set by admin", "$25.00", "2.00M", "next sync"):
             self.assertIn(text, panel)
+        self.assertIn("<form", section(page, "admin-budget"))
         with self.app.state.pool.connection() as conn:
             now = queries.ticket_budget(conn, ticket_id)
         self.assertEqual((now["in_force"]["budget_usd"], now["in_force"]["budget_tokens"], now["in_force"]["set_by"]),
@@ -211,7 +212,7 @@ class BudgetPanelTest(BudgetCase):
         self.assertEqual((now["in_force"]["budget_usd"], now["in_force"]["budget_tokens"]), (None, 500_000))
         resp = self.post_budget(ticket_id, {}, action="budget/clear")
         self.assertEqual(resp.status_code, 303, resp.text)
-        self.assertEqual(resp.headers["location"], f"/tickets/{ticket_id}?msg=admin-budget-cleared")
+        self.assertTrue(resp.headers["location"].startswith(f"/tickets/{ticket_id}?msg=admin-budget-cleared&"))
         page = self.client.get(resp.headers["location"], auth=("u", "p")).text
         self.assertIn("Admin budget cleared.", page)
         panel = section(page, "budget")
@@ -220,7 +221,7 @@ class BudgetPanelTest(BudgetCase):
         self.assertEqual([e["source"] for e in self.events(ticket_id)], ["admin cleared", "admin", "admin"])
         # Nothing left to clear: a distinct message, and no history event.
         resp = self.post_budget(ticket_id, {}, action="budget/clear")
-        self.assertEqual(resp.headers["location"], f"/tickets/{ticket_id}?msg=admin-budget-none")
+        self.assertTrue(resp.headers["location"].startswith(f"/tickets/{ticket_id}?msg=admin-budget-none&"))
         self.assertIn("No admin budget to clear.", self.client.get(resp.headers["location"], auth=("u", "p")).text)
         self.assertEqual(len(self.events(ticket_id)), 3)
         self.assertEqual(self.post_budget(999999, {"budget_usd": "1"}).status_code, 404)
@@ -237,7 +238,7 @@ class BudgetPanelTest(BudgetCase):
             self.assertRegex(resp.text, "USD budget|token budget")
         self.assertEqual(self.events(ticket_id), [])
         resp = self.post_budget(ticket_id, {"budget_usd": "abc", "budget_tokens": "7"})
-        self.assertIn('value="abc"', section(resp.text, "budget"))  # typed values are kept
+        self.assertIn('value="abc"', section(resp.text, "admin-budget"))  # typed values are kept
         self.assertEqual(self.post_budget(ticket_id, {"budget_usd": "1000000", "budget_tokens": "10000000000"})
                          .status_code, 303)
         self.assertEqual(self.post_budget(ticket_id, {"budget_tokens": "1.5M"}).status_code, 303)
@@ -311,7 +312,7 @@ class ReadOnlyBudgetTest(BudgetCase):
             self.assertEqual(resp.status_code, 403)
         page = self.client.get(f"/tickets/{ticket_id}").text
         self.assertNotIn("<form", page)
-        self.assertIn("read-only", section(page, "budget"))
+        self.assertIn("read-only", section(page, "admin-budget"))
 
 
 if __name__ == "__main__":

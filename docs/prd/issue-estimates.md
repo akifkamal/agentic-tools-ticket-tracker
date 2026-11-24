@@ -1,7 +1,7 @@
 # PRD: Issue complexity and cost estimates
 
 Status: stages 1-2 shipped (plans in `docs/archive/`). Stages 3-5 (stage 5 = admin budgets) are planned in
-`docs/plan.md` (2026-11-23).
+`docs/archive/plan-stage-3.md` (2026-11-23).
 
 ## Problem
 
@@ -73,7 +73,7 @@ In this order, truncated to the decider's token budget:
 
 Every score records the retriever used and the files (path + blob sha) and symbols included. Impact numbers
 (symbols matched, callers, files spanned) are stored as features. Max depth and test coverage were dropped after
-the benchmark (`docs/plan.md`, "Benchmark findings"): CodeGraph's `affected` saturates on big repos (~1,200 test
+the benchmark (`docs/archive/plan-stage-1.md`, "Benchmark findings"): CodeGraph's `affected` saturates on big repos (~1,200 test
 files for one Django file), so they carry no signal.
 
 ## Token estimate precedence

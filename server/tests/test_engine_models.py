@@ -149,7 +149,7 @@ class ModelSettingsTest(ModelCase):
         self.assertEqual(len(re.findall(r"<tr data-model=", models)), 3)
         self.assertIn("0.250", models)
         self.assertIn("0.750", models)
-        self.assertIn("history or decider guess", models)
+        self.assertIn("history or AI estimate", models)  # source_label
         self.assertIn("two label classes", models)
         self.assertIn("active", models)
         self.assertIn(f'action="/projects/{self.gh}/settings/retrain"', models)
@@ -211,7 +211,7 @@ class ModelSettingsTest(ModelCase):
                     page = self.client.get(resp.headers["location"], auth=("u", "p"))
                     self.assertEqual(page.status_code, 200)
                     self.assertIn("Training is already running", page.text)
-                    self.assertNotIn("color:var(--bad)", page.text)
+                    self.assertNotIn('class="notice err"', page.text)  # a status, not an error
         self.assertEqual(calls, [])
 
     def test_retrain_outcome_is_per_scope(self):

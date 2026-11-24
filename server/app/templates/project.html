@@ -1,13 +1,13 @@
 {% extends "base.html" %}
+{% from "_macros.html" import danger_form, ext, flash %}
 {% block title %}{{ project.repo }} settings{% endblock %}
-{% block crumb %}dashboard/{{ project.repo }}/settings{% endblock %}
+{% block crumbs %}<a href="/">dashboard</a>/<a href="/?project={{ project.project_id }}">{{ project.repo }}</a>/<a href="/projects/{{ project.project_id }}/settings" aria-current="page">settings</a>{% endblock %}
 {% block content %}
-<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}">cd ..</a> · {{ project.provider }}{% if estimable %} · <a href="/projects/{{ project.project_id }}/estimates">estimates</a>{% endif %}</div>
-<h1>{% if project.web_url %}<a href="{{ project.web_url }}">{{ project.repo }}</a>{% else %}{{ project.repo }}{% endif %} · settings</h1>
+<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}" aria-label="Back to the {{ project.repo }} dashboard">cd ..</a> · {{ project.provider }}{% if estimable %} · <a href="/projects/{{ project.project_id }}/estimates">estimates</a>{% endif %}</div>
+<h1>{% if project.web_url %}{{ ext(project.web_url, project.repo, "GitHub" if estimable else project.provider) }}{% else %}{{ project.repo }}{% endif %} · settings</h1>
 <div class="comment">{% if can_edit %}changes need the dashboard login{% else %}read-only: set DASHBOARD_PASSWORD on the server to change settings{% endif %}</div>
 
-{% if message %}<p class="panel" style="color:var(--ok);margin-top:16px">{{ message }}</p>{% endif %}
-{% if error %}<p class="panel" style="color:var(--bad);margin-top:16px">{{ error }}</p>{% endif %}
+{{ flash(message, error) }}
 
 <h2>issue estimates</h2>
 <div class="panel">
@@ -15,10 +15,16 @@
   {% if not estimable %}
   <p class="comment">only GitHub projects can be scored</p>
   {% elif can_edit %}
+    {% if project.estimates_enabled %}
+  {{ danger_form("/projects/%d/settings/estimates" % project.project_id, "disable (deletes the clone, keeps scores)",
+                 "Disable issue estimates? The clone is deleted and scoring stops; existing scores are kept.",
+                 {"enabled": 0}) }}
+    {% else %}
   <form method="post" action="/projects/{{ project.project_id }}/settings/estimates">
-    <input type="hidden" name="enabled" value="{{ 0 if project.estimates_enabled else 1 }}">
-    <button type="submit">{{ "disable (deletes the clone, keeps scores)" if project.estimates_enabled else "enable" }}</button>
+    <input type="hidden" name="enabled" value="1">
+    <button type="submit">enable</button>
   </form>
+    {% endif %}
   {% endif %}
 </div>
 
@@ -32,6 +38,7 @@
 <div class="panel">
   {% if scan %}
   <table>
+    <caption class="sr-only">Last scoring pass</caption>
     <tbody>
     {% for key, value in scan | dictsort if key != "late" %}
       <tr><td class="muted">{{ key | replace("_", " ") }}</td><td class="title">{{ value }}</td></tr>
@@ -50,23 +57,22 @@
 <div class="panel">
   {% if project.has_token %}
   <p style="margin-top:0">token: <b>{{ project.token_hint }}</b> <span class="muted">· set {{ project.token_set_at.strftime("%Y-%m-%d %H:%M UTC") if project.token_set_at else "" }}</span></p>
-  {% if missing %}<p style="color:var(--warn)">the token can't read: {{ missing | join(", ") }}</p>{% endif %}
+  {% if missing %}<p class="warn">the token can't read: {{ missing | join(", ") }}</p>{% endif %}
   {% else %}
   <p class="comment" style="margin-top:0">no project token; GITHUB_TOKEN is used if the server has one</p>
   {% endif %}
   {% if can_edit and estimable %}
     {% if can_save_token %}
-  <form method="post" action="/projects/{{ project.project_id }}/settings/token" style="display:flex;gap:10px;flex-wrap:wrap">
-    <input type="password" name="token" autocomplete="off" placeholder="{{ 'replace token' if project.has_token else 'github token' }}" style="flex:1;min-width:200px">
+  <form method="post" action="/projects/{{ project.project_id }}/settings/token" class="row">
+    <input type="password" name="token" autocomplete="off" aria-label="{{ 'Replace the GitHub token' if project.has_token else 'GitHub token' }}"{% if invalid == "token" %} aria-invalid="true"{% endif %} placeholder="{{ 'replace token' if project.has_token else 'github token' }}" style="flex:1;min-width:200px">
     <button type="submit">save</button>
   </form>
     {% else %}
   <p class="comment">token field disabled: SECRET_KEY is not set on the server, so tokens can't be stored encrypted</p>
     {% endif %}
     {% if project.has_token %}
-  <form method="post" action="/projects/{{ project.project_id }}/settings/token/delete" style="margin-top:10px">
-    <button type="submit">remove token</button>
-  </form>
+  {{ danger_form("/projects/%d/settings/token/delete" % project.project_id, "remove token",
+                 "Remove the project token? The server's GITHUB_TOKEN, if any, is used instead; a private repo may become unreadable.") }}
     {% endif %}
   {% elif not can_save_token %}
   <p class="comment">token field disabled: SECRET_KEY is not set on the server</p>

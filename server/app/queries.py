@@ -12,6 +12,9 @@ from . import estimates
 TOKENS = "u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens"
 
 
+PG_INT_MAX = 2**31 - 1  # projects.project_id is a Postgres integer
+
+
 @dataclass
 class Filters:
     start: date
@@ -21,9 +24,19 @@ class Filters:
 
     @classmethod
     def parse(cls, start: str = "", end: str = "", project: str = "", agent: str = "", days: int = 30) -> "Filters":
+        """ValueError for a bad date or project id, including ones `params()` or Postgres can't take: a date of
+           date.max (the day after overflows) or before the default range fits, a project id outside 1..2**31-1."""
         end_d = date.fromisoformat(end) if end else datetime.now(timezone.utc).date()
-        start_d = date.fromisoformat(start) if start else end_d - timedelta(days=days - 1)
-        return cls(start_d, end_d, int(project) if project else None, agent or None)
+        try:
+            start_d = date.fromisoformat(start) if start else end_d - timedelta(days=days - 1)
+        except OverflowError:
+            raise ValueError("end is too early") from None
+        if date.max in (start_d, end_d):
+            raise ValueError("start/end is out of range")
+        project_id = int(project) if project else None
+        if project_id is not None and not 1 <= project_id <= PG_INT_MAX:
+            raise ValueError("project is out of range")
+        return cls(start_d, end_d, project_id, agent or None)
 
     def params(self) -> dict:
         return {"start": datetime.combine(self.start, time.min, timezone.utc),
@@ -110,6 +123,11 @@ def ticket_breakdown(conn: psycopg.Connection, ticket_id: int, f: Filters) -> di
             f"""SELECT (u.recorded_at AT TIME ZONE 'UTC')::date AS day, {SUMS} FROM usage u WHERE {where}
                 GROUP BY 1 ORDER BY 1""", params).fetchall(),
     }
+
+
+def ticket_lifetime(conn: psycopg.Connection, ticket_id: int) -> dict:
+    """`SUMS` over all of the ticket's usage: no date, project or agent filter (the ticket page's summary)."""
+    return conn.execute(f"SELECT {SUMS} FROM usage u WHERE u.ticket_id = %s", (ticket_id,)).fetchone()
 
 
 def baseline_score(conn: psycopg.Connection, ticket_id: int) -> dict | None:

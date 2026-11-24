@@ -1,22 +1,23 @@
 {% extends "base.html" %}
 {% block title %}{{ project.repo }} estimates{% endblock %}
-{% block crumb %}dashboard/{{ project.repo }}/estimates{% endblock %}
-{% from "_macros.html" import budget_value, hours, money, review_hours, suggested, tier %}
+{% block crumbs %}<a href="/">dashboard</a>/<a href="/?project={{ project.project_id }}">{{ project.repo }}</a>/<a href="/projects/{{ project.project_id }}/estimates" aria-current="page">estimates</a>{% endblock %}
+{% from "_macros.html" import budget_value, ext, hours, money, review_hours, suggested, tier %}
 {% block content %}
-{% macro budget_cell(b) %}{{ budget_value(b) }}{% if b and b.is_admin %} <span class="badge pending">admin</span>{% endif %}{% endmacro %}
-<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}">cd ..</a> · <a href="/projects/{{ project.project_id }}/settings">settings</a></div>
-<h1>{% if project.web_url %}<a href="{{ project.web_url }}">{{ project.repo }}</a>{% else %}{{ project.repo }}{% endif %} · estimates</h1>
-<div class="comment">open issues; expected figures are probability-weighted and labelled with their source (review hours: the decider unless a review classifier is named)</div>
+{% macro budget_cell(b) %}{{ budget_value(b) }}{% if b and b.is_admin %} <span class="badge info">admin</span>{% endif %}{% endmacro %}
+{% macro title_cell(r) %}<td class="title">{% if r.url %}{{ ext(r.url, r.title or "—") }}{% else %}{{ r.title or "—" }}{% endif %}</td>{% endmacro %}
+<div class="muted" style="margin-bottom:10px"><a href="/?project={{ project.project_id }}" aria-label="Back to the {{ project.repo }} dashboard">cd ..</a> · <a href="/projects/{{ project.project_id }}/settings">settings</a></div>
+<h1>{% if project.web_url %}{{ ext(project.web_url, project.repo) }}{% else %}{{ project.repo }}{% endif %} · estimates</h1>
+<div class="comment">open issues; expected figures are probability-weighted, and each one names its source</div>
 
 <div class="tiles" style="margin-top:20px">
   <div class="panel tile"><div class="label">Token rate</div><div class="value">{{ rate | usd }}</div>
-    <div class="muted">per 1M tokens · {{ rate_source }}</div></div>
+    <div class="muted">per 1M tokens · {{ rate_source | source_label }}</div></div>
   <div class="panel tile"><div class="label">Hourly rate</div>
     {% if hourly is none %}<div class="value"><a href="/projects/{{ project.project_id }}/settings">set an hourly rate</a></div>
-    {% else %}<div class="value">{{ hourly | usd }}</div><div class="muted">{{ hourly_source }}</div>{% endif %}</div>
-  <div class="panel tile"><div class="label">Bucket accuracy</div>
+    {% else %}<div class="value">{{ hourly | usd }}</div><div class="muted">{{ hourly_source | source_label }}</div>{% endif %}</div>
+  <div class="panel tile"><div class="label">In predicted range</div>
     <div class="value">{% if accuracy.share is none %}—{% else %}{{ "%.0f" % (accuracy.share * 100) }}%{% endif %}</div>
-    <div class="muted">{{ accuracy.matched }} of {{ accuracy.finished }} finished tickets in the predicted token bucket</div></div>
+    <div class="muted">{{ accuracy.matched }} of {{ accuracy.finished }} finished tickets in the predicted token range</div></div>
   <div class="panel tile"><div class="label">Actual ÷ expected</div>
     <div class="value">{% if accuracy.median_ratio is none %}—{% else %}{{ "%.2f" % accuracy.median_ratio }}×{% endif %}</div>
     <div class="muted">median tokens over finished tickets</div></div>
@@ -25,49 +26,50 @@
 
 <h2>open issues</h2>
 <div class="muted" style="margin-bottom:8px">sort:
-  {% for key, label in (("saving", "net saving"), ("cost", "agent cost"), ("tier", "tier")) %}{% if not loop.first %} · {% endif %}{% if sort == key %}<b>{{ label }}</b>{% else %}<a href="?sort={{ key }}">{{ label }}</a>{% endif %}{% endfor %}
+  {% for key, label in (("saving", "net saving"), ("cost", "agent cost"), ("tier", "tier")) %}{% if not loop.first %} · {% endif %}{% if sort == key %}<b aria-current="true">{{ label }}</b>{% else %}<a href="?sort={{ key }}">{{ label }}</a>{% endif %}{% endfor %}
 </div>
 {% if rows or unscored %}
 <div class="panel table-wrap">
 <table>
+  <caption class="sr-only">Estimates for the open issues of {{ project.repo }}</caption>
   <thead><tr>
-    <th>Ticket</th><th>Title</th><th class="num" title="in force; [admin] = set by the admin, locked on clients">Budget</th><th>Human tier</th><th>Agent tier</th><th class="num">Implement h</th>
-    <th class="num">Review h</th><th class="num">Human cost</th><th class="num">Review cost</th>
-    <th class="num">Expected tokens</th><th class="num" title="tokens; the percentile is named">Suggested budget</th>
-    <th class="num">Agent cost</th><th class="num">Net saving</th>
-    <th>Token source</th><th></th>
+    <th>Ticket</th><th>Title</th><th class="num">Budget</th><th>Agent tier</th><th class="num">Expected tokens</th>
+    <th class="num">Agent cost</th><th class="num">Net saving</th><th>Flags</th>
   </tr></thead>
   <tbody>
   {% for r in rows %}
     <tr data-ticket="{{ r.ticket_id }}">
       <td><a href="/tickets/{{ r.ticket_id }}">{{ r.ticket }}</a></td>
-      <td class="title">{% if r.url %}<a href="{{ r.url }}">{{ r.title or "—" }}</a>{% else %}{{ r.title or "—" }}{% endif %}</td>
+      {{ title_cell(r) }}
       <td class="num">{{ budget_cell(budgets.get(r.ticket_id)) }}</td>
-      <td>{{ tier(r.human_tier, r.human_tier_p) }}</td>
       <td>{{ tier(r.agent_tier, r.agent_tier_p) }}</td>
-      <td class="num">{{ hours(r.implement_hours) }}</td>
-      <td class="num">{{ review_hours(r) }}</td>
-      <td class="num">{{ money(r.human_cost, hourly) }}</td>
-      <td class="num">{{ money(r.review_cost, hourly) }}</td>
       <td class="num">{% if r.tokens is none %}<span class="muted">—</span>{% else %}{{ r.tokens | tokens }} <span class="muted">({{ r.tokens_low | tokens }}–{{ r.tokens_high | tokens }})</span>{% endif %}</td>
-      <td class="num">{{ suggested(r) }}</td>
       <td class="num">{% if r.agent_cost is none %}<span class="muted">—</span>{% else %}{{ r.agent_cost | usd }}{% endif %}</td>
-      <td class="num">{{ money(r.net_saving, hourly) }}</td>
-      <td class="muted">{{ r.tokens_source }}</td>
-      <td>{% if r.late %}<span class="badge pending" title="scored after work on the ticket started">late</span>{% endif %}</td>
+      <td class="num">{{ money(r.net_saving, hourly, quiet=True) }}</td>
+      <td>{% if r.late %}<span class="badge pending">late</span> {% endif %}<details class="more"><summary>more</summary>
+        <dl>
+          <dt>Human tier</dt><dd>{{ tier(r.human_tier, r.human_tier_p) }}</dd>
+          <dt>Implement h</dt><dd>{{ hours(r.implement_hours) }}</dd>
+          <dt>Review h</dt><dd>{{ review_hours(r) }}</dd>
+          <dt>Human cost</dt><dd>{{ money(r.human_cost, hourly, quiet=True) }}</dd>
+          <dt>Review cost</dt><dd>{{ money(r.review_cost, hourly, quiet=True) }}</dd>
+          <dt>Suggested budget</dt><dd>{{ suggested(r) }}</dd>
+          <dt>Token source</dt><dd>{{ r.tokens_source | source_label }}</dd>
+        </dl></details></td>
     </tr>
   {% endfor %}
   {% for r in unscored %}
     <tr data-ticket="{{ r.ticket_id }}">
       <td><a href="/tickets/{{ r.ticket_id }}">{{ r.ticket }}</a></td>
-      <td class="title">{% if r.url %}<a href="{{ r.url }}">{{ r.title or "—" }}</a>{% else %}{{ r.title or "—" }}{% endif %}</td>
+      {{ title_cell(r) }}
       <td class="num">{{ budget_cell(budgets.get(r.ticket_id)) }}</td>
-      <td colspan="12" class="title">{% if r.error %}<span style="color:var(--bad)">last error: {{ r.error }}</span>{% else %}<span class="muted">not yet scored</span>{% endif %}</td>
+      <td colspan="5" class="title">{% if r.error %}<span class="bad">last error: {{ r.error }}</span>{% else %}<span class="muted">not yet scored</span>{% endif %}</td>
     </tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
+<p class="comment">Budget: the one in force; [admin] = set by the admin, locked on clients. Expected tokens: the expected figure and its likely range. Suggested budget (under more): tokens, pN = the percentile of the estimate. late = scored after work on the ticket started. Costs that need an hourly rate show — until one is set.</p>
 {% else %}
 <p class="comment">no open issues</p>
 {% endif %}

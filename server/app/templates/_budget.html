@@ -1,25 +1,26 @@
 {# The budgeting form, shared by /settings and the project settings page. `budget` comes from main.py
-   (global_budget / project_budget): action, models, rates ({model: observed USD per 1M}), values, placeholders. #}
+   (global_budget / project_budget): action, models, rates ({model: observed USD per 1M}), values, placeholders (what a blank field means, shown as hints). #}
+{% from "_macros.html" import field %}
 {% set labels = {"budget_model": "budget model", "usd_per_mtok": "rate (USD per 1M tokens)", "hourly_rate": "hourly rate (USD)"} %}
+{% set bad = invalid == "budget" %}
 <div class="panel">
   {% if can_edit %}
-  <form method="post" action="{{ budget.action }}" style="display:flex;flex-direction:column;gap:10px;max-width:560px">
-    <label style="display:flex;flex-direction:column;gap:4px" class="muted">{{ labels.budget_model }}
-      <input id="budget-model" name="budget_model" list="budget-models" maxlength="200" autocomplete="off"
-             value="{{ budget["values"].budget_model }}" placeholder="{{ budget.placeholders.budget_model }}">
-    </label>
+  <form method="post" action="{{ budget.action }}" class="stack">
+    {{ field("budget_model", labels.budget_model, budget["values"].budget_model,
+             hint="blank: " ~ budget.placeholders.budget_model,
+             invalid=bad and invalid_field in (none, "budget_model"),
+             id="budget-model", list="budget-models", maxlength="200", autocomplete="off") }}
     <datalist id="budget-models">
       {% for model in budget.models %}<option value="{{ model }}">{% endfor %}
     </datalist>
-    <label style="display:flex;flex-direction:column;gap:4px" class="muted">{{ labels.usd_per_mtok }}
-      <input id="budget-rate" name="usd_per_mtok" inputmode="decimal" autocomplete="off"
-             value="{{ budget["values"].usd_per_mtok }}" placeholder="{{ budget.placeholders.usd_per_mtok }}">
-    </label>
-    <span class="comment">blank: {{ budget.placeholders.usd_per_mtok }} applies</span>
-    <label style="display:flex;flex-direction:column;gap:4px" class="muted">{{ labels.hourly_rate }}
-      <input name="hourly_rate" inputmode="decimal" autocomplete="off"
-             value="{{ budget["values"].hourly_rate }}" placeholder="{{ budget.placeholders.hourly_rate }}">
-    </label>
+    {{ field("usd_per_mtok", labels.usd_per_mtok, budget["values"].usd_per_mtok,
+             hint="blank: " ~ budget.placeholders.usd_per_mtok,
+             invalid=bad and invalid_field in (none, "usd_per_mtok"),
+             id="budget-rate", inputmode="decimal", autocomplete="off") }}
+    {{ field("hourly_rate", labels.hourly_rate, budget["values"].hourly_rate,
+             hint="blank: " ~ budget.placeholders.hourly_rate,
+             invalid=bad and invalid_field in (none, "hourly_rate"),
+             inputmode="decimal", autocomplete="off") }}
     <div><button type="submit">save</button></div>
   </form>
   <script type="application/json" id="budget-rates">{{ budget.rates | tojson }}</script>
@@ -41,6 +42,7 @@
   </script>
   {% else %}
   <table>
+    <caption class="sr-only">Budgeting settings in force</caption>
     <tbody>
     {% for key, label in labels.items() %}
       <tr><td class="muted">{{ label }}</td><td class="title">{{ budget["values"][key] or budget.placeholders[key] }}</td></tr>

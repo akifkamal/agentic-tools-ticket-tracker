@@ -11,7 +11,7 @@ import math
 import re
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -55,6 +55,22 @@ def fmt_tokens(n) -> str:
     return str(n)
 
 
+SOURCE_TERMS = re.compile(r"\bdecider(?: guess)?\b")
+
+
+def source_label(source: str | None) -> str | None:
+    """An estimate source as the pages show it: "decider guess"/"decider" -> "AI estimate", "(pooled)" ->
+       "(all projects)". Display only; the JSON API keeps the stored strings."""
+    if not source:
+        return source
+    return SOURCE_TERMS.sub("AI estimate", source).replace("(pooled)", "(all projects)")
+
+
+def error_pct(error: float) -> str:
+    """A model error (median |log(expected / actual)|) as the typical miss: 0.25 -> "±28 %"."""
+    return f"±{round((math.exp(error) - 1) * 100)} %"
+
+
 # What each token check covers, as the settings page names it.
 TOKEN_PARTS = {"contents": "code (commits)", "issues": "issues", "pulls": "pull requests"}
 # Messages a settings redirect can show, by key, so a URL can't put arbitrary text on the page.
@@ -89,6 +105,64 @@ def fmt_number(v) -> str:
     return text[:-2] if text.endswith(".0") else text
 
 
+def filter_fields(f: queries.Filters) -> dict[str, str]:
+    """The filters as query/form fields: start and end always, project and agent only when set."""
+    pairs = {"start": f.start, "end": f.end, "project": f.project_id, "agent": f.agent}
+    return {k: str(v) for k, v in pairs.items() if v is not None}
+
+
+def filter_query(f: queries.Filters) -> str:
+    """The filters as a query string for links that keep them (project and agent only when set)."""
+    return urlencode(filter_fields(f))
+
+
+def form_filters(data: dict[str, str]) -> queries.Filters:
+    """The filters a ticket-page form carries in hidden fields; values that don't parse fall back to the defaults
+       (a form post has no page to show a 422 on)."""
+    try:
+        return queries.Filters.parse(*((data.get(k) or "").strip() for k in ("start", "end", "project", "agent")))
+    except ValueError:
+        return queries.Filters.parse()
+
+
+METER_WARN = 0.8  # a budget meter turns --warn at 80 % of the limit, --bad over 100 %
+
+
+def budget_meters(in_force: dict | None, lifetime: dict) -> list[dict]:
+    """One meter per limit of the budget in force, against the ticket's lifetime spend: kind (usd / tokens),
+       spent, limit, max (the larger of limit and spent), low / high (80 % and 100 % of the limit, for <meter>),
+       pct (rounded) and level ("", warn or bad)."""
+    meters = []
+    for kind, key, spent in (("usd", "budget_usd", lifetime["cost"]), ("tokens", "budget_tokens", lifetime["tokens"])):
+        limit = (in_force or {}).get(key)
+        if not limit:  # None = no limit of that kind; stored limits are > 0
+            continue
+        ratio = spent / limit
+        # Over the limit, max grows to the spend: the value then lies past `high` (the red region) instead of
+        # being clamped to max, where the browser would draw it at "high" as well.
+        meters.append({"kind": kind, "spent": spent, "limit": limit, "max": max(limit, spent),
+                       "low": round(limit * METER_WARN, 6), "high": limit, "pct": round(ratio * 100),
+                       "level": "bad" if ratio > 1 else "warn" if ratio >= METER_WARN else ""})
+    return meters
+
+
+def usd(v) -> str:
+    return f"${float(v or 0):,.2f}"
+
+
+TEMPLATE_FILTERS = {"tokens": fmt_tokens, "usd": usd, "number": fmt_number, "source_label": source_label,
+                    "error_pct": error_pct, "query": filter_query, "filter_fields": filter_fields}
+
+
+class FieldError(ValueError):
+    """A form value the parser rejected, naming its field, so the page can mark that input (None: the whole
+       form, e.g. "enter at least one")."""
+
+    def __init__(self, message: str, field: str | None):
+        super().__init__(message)
+        self.field = field
+
+
 def parse_rate(raw: str | None, label: str) -> float | None:
     """A budgeting amount from a form field: None when blank, else finite, > 0 and <= BUDGET_MAX."""
     raw = (raw or "").strip()
@@ -103,25 +177,25 @@ def parse_rate(raw: str | None, label: str) -> float | None:
     return value
 
 
-def parse_hours(raw: str | None, label: str) -> float | None:
-    """Hand-entered hours from a form field: None when blank, else a plain ASCII decimal (no exponent, underscore
-       or other digits) from 0 to HOURS_MAX; -0 becomes 0."""
+def parse_hours(raw: str | None, label: str, field: str) -> float | None:
+    """Hand-entered hours from the form field `field`: None when blank, else a plain ASCII decimal (no exponent,
+       underscore or other digits) from 0 to HOURS_MAX; -0 becomes 0. Raises FieldError."""
     raw = (raw or "").strip()
     if not raw:
         return None
     value = float(raw) if HOURS_TEXT.fullmatch(raw) else math.nan
     if not 0 <= value <= HOURS_MAX:  # also false for NaN
-        raise ValueError(f"{label} must be a number from 0 to {HOURS_MAX:,.0f}.")
+        raise FieldError(f"{label} must be a number from 0 to {HOURS_MAX:,.0f}.", field)
     return value + 0.0  # -0.0 + 0.0 == 0.0
 
 
 def parse_admin_budget(data: dict[str, str]) -> tuple[float | None, int | None]:
     """(USD, tokens) from the ticket page's budget form; a blank field is None (no limit of that kind), but not
        both. USD: finite, > 0 and <= ADMIN_USD_MAX. Tokens: a whole number, optionally with a k/M suffix, > 0 and
-       <= ADMIN_TOKENS_MAX."""
+       <= ADMIN_TOKENS_MAX. Raises FieldError (field None when both are blank)."""
     usd_raw, tokens_raw = ((data.get(k) or "").strip() for k in ADMIN_BUDGET_FIELDS)
     if not usd_raw and not tokens_raw:
-        raise ValueError("Enter a USD budget, a token budget or both.")
+        raise FieldError("Enter a USD budget, a token budget or both.", None)
     usd = tokens = None
     if usd_raw:
         try:
@@ -129,13 +203,14 @@ def parse_admin_budget(data: dict[str, str]) -> tuple[float | None, int | None]:
         except ValueError:
             usd = math.nan
         if not math.isfinite(usd) or not 0 < usd <= ADMIN_USD_MAX:
-            raise ValueError(f"The USD budget must be more than 0 and at most {ADMIN_USD_MAX:,.0f}.")
+            raise FieldError(f"The USD budget must be more than 0 and at most {ADMIN_USD_MAX:,.0f}.",
+                             "budget_usd")
     if tokens_raw:
         found = TOKENS_TEXT.fullmatch(tokens_raw)  # Decimal: 1.1M is exactly 1,100,000
         value = Decimal(found.group(1)) * TOKEN_UNITS[found.group(2).lower()] if found else None
         if value is None or value != value.to_integral_value() or not 0 < value <= ADMIN_TOKENS_MAX:
-            raise ValueError(f"The token budget must be a whole number (2000000, 500k or 2M) more than 0 and at "
-                             f"most {ADMIN_TOKENS_MAX:,}.")
+            raise FieldError(f"The token budget must be a whole number (2000000, 500k or 2M) more than 0 and at "
+                             f"most {ADMIN_TOKENS_MAX:,}.", "budget_tokens")
         tokens = int(value)
     return usd, tokens
 
@@ -147,12 +222,17 @@ def form_values(stored: dict) -> dict[str, str]:
 
 
 def parse_budget(data: dict[str, str]) -> tuple[str | None, float | None, float | None]:
-    """(model, USD per 1M tokens, hourly rate) from a budgeting form; blank fields are None."""
+    """(model, USD per 1M tokens, hourly rate) from a budgeting form; blank fields are None. Raises FieldError."""
     model = (data.get("budget_model") or "").strip()
     if len(model) > BUDGET_MODEL_MAX:
-        raise ValueError(f"The budget model can be at most {BUDGET_MODEL_MAX} characters.")
-    return (model or None, parse_rate(data.get("usd_per_mtok"), "The rate"),
-            parse_rate(data.get("hourly_rate"), "The hourly rate"))
+        raise FieldError(f"The budget model can be at most {BUDGET_MODEL_MAX} characters.", "budget_model")
+    rates = []
+    for field, label in (("usd_per_mtok", "The rate"), ("hourly_rate", "The hourly rate")):
+        try:
+            rates.append(parse_rate(data.get(field), label))
+        except ValueError as exc:
+            raise FieldError(str(exc), field) from None
+    return (model or None, *rates)
 
 
 def origin(url: str | None) -> str | None:
@@ -200,9 +280,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     app.state.pool, app.state.registry, app.state.settings = pool, registry, settings
     app.state.http_transport = None  # tests swap in an httpx.MockTransport for provider calls
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
-    templates.env.filters["tokens"] = fmt_tokens
-    templates.env.filters["usd"] = lambda v: f"${float(v or 0):,.2f}"
-    templates.env.filters["number"] = fmt_number
+    templates.env.filters.update(TEMPLATE_FILTERS)
 
     def db():
         if pool is None:
@@ -276,14 +354,20 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     def dashboard(request: Request, _: None = Depends(viewer), f: queries.Filters = Depends(filters),
                   conn=Depends(db)):
         rows = queries.by_ticket(conn, f)
+        groups: dict[int, list[dict]] = {}  # by project id (two providers can share a repo name), in query order
+        for r in rows:
+            r["estimable"] = estimable(r)  # the group row links estimates only for GitHub projects
+            groups.setdefault(r["project_id"], []).append(r)
         top = sorted(rows, key=lambda r: r["cost"], reverse=True)[:15]
         chart = {"labels": [f"{r['repo']} {r['ticket'] or '(no ticket)'}" for r in top],
                  "cost": [round(r["cost"], 4) for r in top],
                  "tokens": [r["tokens"] for r in top]}
-        projects = queries.projects(conn)
+        if top:
+            chart["summary"] = (f"Estimated cost by ticket, top {len(top)}; highest: {chart['labels'][0]} "
+                                f"at {usd(top[0]['cost'])}")
         return templates.TemplateResponse(request, "dashboard.html", {
-            "f": f, "totals": queries.totals(conn, f), "rows": rows, "chart": chart, "projects": projects,
-            "settings_projects": [p for p in projects if estimable(p)], "agents": queries.agents(conn)})
+            "f": f, "totals": queries.totals(conn, f), "rows": rows, "groups": list(groups.values()), "chart": chart,
+            "projects": queries.projects(conn), "agents": queries.agents(conn)})
 
     def known_ticket(conn, ticket_id: int) -> dict:
         ticket = queries.ticket(conn, ticket_id)
@@ -292,17 +376,26 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return ticket
 
     def ticket_context(conn, ticket: dict, f: queries.Filters) -> dict:
+        """The ticket page: the summary (`lifetime` spend, all time, and `meters` against the budget in force),
+           the usage breakdown for the date range, the estimate and the budget."""
         ticket_id = ticket["ticket_id"]
+        budget = queries.ticket_budget(conn, ticket_id)
+        lifetime = queries.ticket_lifetime(conn, ticket_id)
         return {"f": f, "ticket": ticket, "est": views.ticket_estimate(conn, settings, ticket_id),
-                "budget": queries.ticket_budget(conn, ticket_id),
+                "budget": budget, "lifetime": lifetime, "meters": budget_meters(budget["in_force"], lifetime),
                 "budget_history": queries.budget_history(conn, ticket_id),
                 **queries.ticket_breakdown(conn, ticket_id, f)}
 
     def ticket_view(request: Request, context: dict, message: str | None = None, error: str | None = None,
-                    status: int = 200):
+                    status: int = 200, invalid: str | None = None, invalid_field: str | None = None):
+        """`invalid`: the form a 400 is about ("budget" or "effort"), `invalid_field` as in `global_page`."""
         return templates.TemplateResponse(request, "ticket.html", {
-            **context, "message": message, "error": error, "can_edit": bool(settings.dashboard_password)},
-            status_code=status)
+            **context, "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
+            "invalid": invalid, "invalid_field": invalid_field}, status_code=status)
+
+    def ticket_done(ticket_id: int, flash: str, f: queries.Filters) -> RedirectResponse:
+        """A ticket-page save: back to the page with its flash, keeping the date range the form carried."""
+        return RedirectResponse(f"/tickets/{ticket_id}?msg={flash}&{filter_query(f)}", status_code=303)
 
     @app.get("/tickets/{ticket_id}", response_class=HTMLResponse)
     def ticket_page(request: Request, ticket_id: int, msg: str = "", _: None = Depends(viewer),
@@ -313,39 +406,43 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     async def set_effort(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
         ticket = await asyncio.to_thread(known_ticket, conn, ticket_id)
         data = await form(request)
+        f = form_filters(data)
         try:
-            review = parse_hours(data.get("review_hours"), "Actual review hours")
-            by_hand = parse_hours(data.get("by_hand_hours"), "Hours by hand")
-        except ValueError as exc:
-            context = await asyncio.to_thread(ticket_context, conn, ticket, queries.Filters.parse())
+            review = parse_hours(data.get("review_hours"), "Actual review hours", "review_hours")
+            by_hand = parse_hours(data.get("by_hand_hours"), "Hours by hand", "by_hand_hours")
+        except FieldError as exc:
+            context = await asyncio.to_thread(ticket_context, conn, ticket, f)
             context["effort_form"] = {k: data.get(k, "") for k in ("review_hours", "by_hand_hours")}
-            return ticket_view(request, context, error=str(exc), status=400)
+            return ticket_view(request, context, error=str(exc), status=400, invalid="effort",
+                               invalid_field=exc.field)
         await asyncio.to_thread(queries.set_ticket_effort, conn, ticket_id, review, by_hand)
         await asyncio.to_thread(conn.commit)
-        return RedirectResponse(f"/tickets/{ticket_id}?msg=effort-saved", status_code=303)
+        return ticket_done(ticket_id, "effort-saved", f)
 
     # Admin budgets (stage 5): locked on every client, which picks them up at its next sync.
     @app.post("/tickets/{ticket_id}/budget", response_class=HTMLResponse)
     async def set_admin_budget(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
         ticket = await asyncio.to_thread(known_ticket, conn, ticket_id)
         data = await form(request)
+        f = form_filters(data)
         try:
             usd, tokens = parse_admin_budget(data)
-        except ValueError as exc:
-            context = await asyncio.to_thread(ticket_context, conn, ticket, queries.Filters.parse())
+        except FieldError as exc:
+            context = await asyncio.to_thread(ticket_context, conn, ticket, f)
             context["budget_form"] = {k: data.get(k, "") for k in ADMIN_BUDGET_FIELDS}
-            return ticket_view(request, context, error=str(exc), status=400)
+            return ticket_view(request, context, error=str(exc), status=400, invalid="budget",
+                               invalid_field=exc.field)
         await asyncio.to_thread(queries.set_admin_budget, conn, ticket_id, usd, tokens, settings.dashboard_user)
         await asyncio.to_thread(conn.commit)
-        return RedirectResponse(f"/tickets/{ticket_id}?msg=admin-budget-saved", status_code=303)
+        return ticket_done(ticket_id, "admin-budget-saved", f)
 
     @app.post("/tickets/{ticket_id}/budget/clear", response_class=HTMLResponse)
-    async def clear_admin_budget(ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
+    async def clear_admin_budget(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
         await asyncio.to_thread(known_ticket, conn, ticket_id)
+        f = form_filters(await form(request))
         cleared = await asyncio.to_thread(queries.clear_admin_budget, conn, ticket_id, settings.dashboard_user)
         await asyncio.to_thread(conn.commit)
-        flash = "admin-budget-cleared" if cleared else "admin-budget-none"
-        return RedirectResponse(f"/tickets/{ticket_id}?msg={flash}", status_code=303)
+        return ticket_done(ticket_id, "admin-budget-cleared" if cleared else "admin-budget-none", f)
 
     def estimable(project: dict) -> bool:
         return isinstance(registry.get(project["provider"]), GitHub)
@@ -391,11 +488,25 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
                     "usd_per_mtok": f"{rate:.2f} ({rate_source})",
                     "hourly_rate": f"{fmt_number(hourly)} ({hourly_source})" if hourly is not None else "not set"}}
 
+    def global_view(conn) -> dict:
+        """What /settings shows besides its flash, for the GET and a 400 alike: the budgeting form, the pooled
+           models and every project."""
+        return {"budget": global_budget(conn), "models": queries.models_for(conn, None),
+                "projects": project_links(conn)}
+
+    def project_view(conn, project_id: int) -> dict:
+        """What a project's settings page shows besides the project and its flash, for the GET and a 400 alike."""
+        return {"budget": project_budget(conn, project_id), "models": queries.models_for(conn, project_id)}
+
     def global_page(request: Request, budget: dict, message: str | None = None, error: str | None = None,
-                    status: int = 200, models: list | None = None):
+                    status: int = 200, models: list | None = None, invalid: str | None = None,
+                    invalid_field: str | None = None, projects: list | None = None):
+        """`invalid`: the form a 400 is about (its inputs get aria-invalid), `invalid_field` narrows it to one.
+           `projects`: every project, with `estimable`, so idle ones still have a way to their settings."""
         return templates.TemplateResponse(request, "settings.html", {
-            "budget": budget, "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
-            "models": models, "retrain_action": "/settings/retrain"}, status_code=status)
+            "budget": budget, "projects": projects or [], "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
+            "models": models, "retrain_action": "/settings/retrain", "invalid": invalid,
+            "invalid_field": invalid_field}, status_code=status)
 
     def flash(conn, msg: str, project_id: int | None) -> tuple[str | None, str | None]:
         """(message, error) for a settings page's `msg`: a fixed FLASH text, or with `retrained` the scope's stored
@@ -408,8 +519,10 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     @app.get("/settings", response_class=HTMLResponse)
     def global_settings(request: Request, msg: str = "", _: None = Depends(viewer), conn=Depends(db)):
         message, error = flash(conn, msg, None)
-        return global_page(request, global_budget(conn), message=message, error=error,
-                           models=queries.models_for(conn, None))
+        return global_page(request, **global_view(conn), message=message, error=error)
+
+    def project_links(conn) -> list[dict]:
+        return [{**p, "estimable": estimable(p)} for p in queries.projects(conn)]
 
     def retrain(conn, project_id: int | None) -> str:
         """"Retrain now" for one scope (None = pooled): both kinds, forced (the minimum still applies), under the
@@ -436,8 +549,9 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     async def save_global_settings(request: Request, _: None = Depends(editor), conn=Depends(db)):
         try:
             values = parse_budget(await form(request))
-        except ValueError as exc:
-            return global_page(request, await asyncio.to_thread(global_budget, conn), error=str(exc), status=400)
+        except FieldError as exc:
+            return global_page(request, **await asyncio.to_thread(global_view, conn), error=str(exc), status=400,
+                               invalid="budget", invalid_field=exc.field)
 
         def save():
             for key, value in zip(BUDGET_FIELDS, values):
@@ -449,9 +563,12 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return RedirectResponse("/settings?msg=budget-saved", status_code=303)
 
     def settings_page(request: Request, project: dict, budget: dict, message: str | None = None,
-                      error: str | None = None, status: int = 200, models: list | None = None):
+                      error: str | None = None, status: int = 200, models: list | None = None,
+                      invalid: str | None = None, invalid_field: str | None = None):
+        """`invalid` / `invalid_field` as in `global_page`."""
         return templates.TemplateResponse(request, "project.html", {
             "project": project, "budget": budget, "message": message, "error": error, "models": models,
+            "invalid": invalid, "invalid_field": invalid_field,
             "retrain_action": f"/projects/{project['project_id']}/settings/retrain",
             "scan": project["scan_status"] or {},
             "can_edit": bool(settings.dashboard_password), "can_save_token": bool(settings.secret_key),
@@ -473,8 +590,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
                          conn=Depends(db)):
         project = settings_project(conn, project_id)
         message, error = flash(conn, msg, project_id)
-        return settings_page(request, project, project_budget(conn, project_id), message=message, error=error,
-                             models=queries.models_for(conn, project_id))
+        return settings_page(request, project, **project_view(conn, project_id), message=message, error=error)
 
     @app.post("/projects/{project_id}/settings/retrain", response_class=HTMLResponse)
     async def retrain_project(project_id: int, _: None = Depends(editor)):
@@ -489,8 +605,8 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         enabled = (await form(request)).get("enabled")
 
         async def reject(error: str):
-            budget = await asyncio.to_thread(project_budget, conn, project_id)
-            return settings_page(request, project, budget, error=error, status=400)
+            view = await asyncio.to_thread(project_view, conn, project_id)
+            return settings_page(request, project, **view, error=error, status=400)
 
         if enabled not in ("0", "1"):
             return await reject("enabled must be 0 or 1")
@@ -515,8 +631,8 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         provider = registry.get(project["provider"])
 
         async def reject(error: str):
-            budget = await asyncio.to_thread(with_conn, project_budget, project_id)
-            return settings_page(request, project, budget, error=error, status=400)
+            view = await asyncio.to_thread(with_conn, project_view, project_id)
+            return settings_page(request, project, **view, error=error, status=400, invalid="token")
 
         if not settings.secret_key:
             return await reject("Tokens can't be saved: SECRET_KEY is not set on the server.")
@@ -538,9 +654,10 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         project = await asyncio.to_thread(settings_project, conn, project_id)
         try:
             values = parse_budget(await form(request))
-        except ValueError as exc:
-            budget = await asyncio.to_thread(project_budget, conn, project_id)
-            return settings_page(request, project, budget, error=str(exc), status=400)
+        except FieldError as exc:
+            view = await asyncio.to_thread(project_view, conn, project_id)
+            return settings_page(request, project, **view, error=str(exc), status=400, invalid="budget",
+                                 invalid_field=exc.field)
         await asyncio.to_thread(queries.set_project_budgeting, conn, project_id, *values)
         await asyncio.to_thread(conn.commit)
         return done(project_id, "budget-saved")

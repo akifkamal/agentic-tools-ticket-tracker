@@ -327,15 +327,14 @@ class SettingsTest(SettingsCase):
         dashboard = self.client.get("/", params={"start": "2026-11-01", "end": "2026-11-30"}, auth=("u", "p"))
         self.assertIn(f'href="/projects/{self.gh}/settings"', dashboard.text)
 
-    def test_every_github_project_has_a_settings_link(self):
-        with self.app.state.pool.connection() as conn:
-            idle = conn.execute("INSERT INTO projects (provider, repo, web_url) VALUES ('github', 'acme/idle', "
-                                "'https://github.com/acme/idle') RETURNING project_id").fetchone()["project_id"]
+    def test_group_rows_link_project_settings(self):
+        # C2: each project's group row links its settings; the per-project settings line is gone.
+        dashboard = self.client.get("/", params={"start": "2026-11-01", "end": "2026-11-30"}, auth=("u", "p"))
+        for project_id in (self.gh, self.other):
+            self.assertIn(f'href="/projects/{project_id}/settings"', dashboard.text)
         dashboard = self.client.get("/", params={"start": "2020-01-01", "end": "2020-01-02"}, auth=("u", "p"))
         self.assertIn("no usage recorded", dashboard.text)
-        for project_id in (idle, self.gh):  # with and without usage in the period
-            self.assertIn(f'href="/projects/{project_id}/settings"', dashboard.text)
-        self.assertNotIn(f'href="/projects/{self.other}/settings"', dashboard.text)  # not GitHub: nothing to set
+        self.assertNotIn(f'href="/projects/{self.gh}/settings"', dashboard.text)
 
     def test_token_check_holds_no_database_connection(self):
         in_use = []
@@ -511,7 +510,7 @@ class BudgetingTest(SettingsCase):
         for data in bad:
             resp, _ = self.post_global({"usd_per_mtok": "4.5", **data})
             self.assertEqual(resp.status_code, 400, data)
-            self.assertIn('class="panel" style="color:var(--bad)', resp.text)
+            self.assertIn('class="notice err" role="alert"', resp.text)
             self.assertEqual(self.app_settings(), {"usd_per_mtok": "4.5"}, data)
         resp, _ = self.post_global({"budget_model": " " + "m" * 200 + " ", "usd_per_mtok": "10000",
                                     "hourly_rate": "10000"})
@@ -526,13 +525,13 @@ class BudgetingTest(SettingsCase):
             self.assertIn("Budgeting saved", page.text)
             self.assertEqual(self.budgeting(project_id),
                              {"budget_model": None, "usd_per_mtok": 2.5, "hourly_rate": None})
-            self.assertIn('placeholder="claude-opus-5-5', page.text)  # inherited global values
-            self.assertIn('placeholder="90', page.text)
+            self.assertIn('id="budget_model-hint">blank: claude-opus-5-5', page.text)  # inherited global values
+            self.assertIn('id="hourly_rate-hint">blank: 90', page.text)
         self.post(self.gh, "budget", {"budget_model": "claude-sonnet-4-6", "usd_per_mtok": "", "hourly_rate": "120"})
         self.assertEqual(self.budgeting(self.gh),
                          {"budget_model": "claude-sonnet-4-6", "usd_per_mtok": None, "hourly_rate": 120.0})
         page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
-        self.assertIn('placeholder="4.50', page)  # the rate inherits the global setting
+        self.assertIn('id="usd_per_mtok-hint">blank: 4.50', page)  # the rate inherits the global setting
         self.assertIn("global setting", page)
 
     def test_project_invalid_values_are_rejected(self):
@@ -666,7 +665,7 @@ class EstimatesViewTest(EstimatesCase):
         self.assertIn("447.2K", row)            # decider guess: geometric midpoint of 200K-1M
         self.assertIn("200.0K", row)
         self.assertIn("1.00M", row)
-        self.assertIn("decider guess", row)
+        self.assertIn("AI estimate", row)       # the decider guess, as the page names it
         self.assertIn("$1.34", row)             # 447K tokens at the default $3 per 1M
         self.assertIn("668.7K", row)            # suggested budget: p75 of 200K-1M, 200K x 5^0.75
         self.assertIn("(p75)", row)
@@ -728,7 +727,7 @@ class EstimatesViewTest(EstimatesCase):
         for tokens in (100_000, 200_000, 300_000, 400_000):
             self.finished(tokens)
         self.finished(50_000, answers(agent_tier="2"))  # another tier: not part of tier 3's history
-        self.assertIn("decider guess", self.row(self.page(), ticket_id))
+        self.assertIn("AI estimate", self.row(self.page(), ticket_id))
         self.finished(500_000)
         row = self.row(self.page(), ticket_id)
         self.assertIn("history n=5", row)
@@ -764,7 +763,7 @@ class EstimatesViewTest(EstimatesCase):
         self.assertIn("0 of 0 finished tickets", self.page())
 
     def test_links(self):
-        dashboard = self.client.get("/", params={"start": "2020-01-01", "end": "2020-01-02"}, auth=("u", "p"))
+        dashboard = self.client.get("/", params={"start": "2026-11-01", "end": "2026-11-30"}, auth=("u", "p"))
         self.assertIn(f'href="/projects/{self.gh}/estimates"', dashboard.text)
         self.assertNotIn(f'href="/projects/{self.other}/estimates"', dashboard.text)
         settings_page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
@@ -875,6 +874,8 @@ class EstimatesApiTest(EstimatesCase):
 
 
 def section(page: str, name: str) -> str | None:
+    """The `<section id=name>` of a page. The regex stops at the first `</section>`, so it only reads sections
+    without nested ones (on the ticket page: `admin-budget` and `effort`, not their wrapper `admin`)."""
     found = re.search(rf'<section id="{name}">.*?</section>', page, re.S)
     return found.group(0) if found else None
 
@@ -907,7 +908,7 @@ class TicketPageTest(EstimatesCase):
         page = self.ticket_page(ticket_id)
         panel = section(page, "estimate")
         self.assertIsNotNone(panel)
-        for text in ("3 (60%)", "2 (70%)", "447.2K", "200.0K", "1.00M", "decider guess", "$1.34", "default",
+        for text in ("3 (60%)", "2 (70%)", "447.2K", "200.0K", "1.00M", "AI estimate", "$1.34", "default",
                      "Suggested budget", "668.7K", "p75"):
             self.assertIn(text, panel)
         self.assertNotIn(">late<", panel)
@@ -1010,7 +1011,7 @@ class TicketPageTest(EstimatesCase):
         ticket_id = self.issue("Hours")
         resp = self.post_effort(ticket_id, {"review_hours": "1.5", "by_hand_hours": "3"})
         self.assertEqual(resp.status_code, 303, resp.text)
-        self.assertEqual(resp.headers["location"], f"/tickets/{ticket_id}?msg=effort-saved")
+        self.assertTrue(resp.headers["location"].startswith(f"/tickets/{ticket_id}?msg=effort-saved&start="))
         stored = self.effort(ticket_id)
         self.assertEqual((stored["review_hours"], stored["by_hand_hours"]), (1.5, 3.0))
         page = self.client.get(resp.headers["location"], auth=("u", "p")).text

@@ -1,0 +1,731 @@
+"""Dashboard accessibility checks: the templates, their CSS and the shared macros (no DB), and the rendered pages
+(need a Postgres at TEST_DATABASE_URL, see test_api)."""
+import re
+import unittest
+import uuid
+from pathlib import Path
+
+from jinja2 import Environment, FileSystemLoader
+
+from app.main import TEMPLATE_FILTERS, error_pct, source_label
+from app import queries
+from tests.test_api import (RAW_TOKEN, SAME_ORIGIN, TEST_DB, EstimatesCase, SettingsCase, answers, body, section,
+                            session, usage)
+from tests.test_engine_models import ModelCase
+
+TEMPLATES = Path(__file__).resolve().parents[1] / "app" / "templates"
+BASE = (TEMPLATES / "base.html").read_text(encoding="utf-8")
+# E4: every template is free of inline layout and colour styles.
+CLEAN_TEMPLATES = sorted(p.name for p in TEMPLATES.glob("*.html"))
+
+TEXT_TOKENS = ("--text", "--muted", "--link", "--accent", "--ok", "--bad", "--warn", "--neutral")
+
+
+def tokens(block):
+    """The `--name: #hex` pairs declared in a CSS block."""
+    return dict(re.findall(r"(--[\w-]+):\s*(#[0-9a-fA-F]{6})\b", block))
+
+
+def first_root(css):
+    """The body of the first `:root… { … }` rule in css (`:root`, `:root[data-theme=…]`, `:root:not(…)`)."""
+    m = re.search(r":root[^{]*\{([^}]*)\}", css)
+    return m.group(1) if m else ""
+
+
+def chosen_light():
+    """The light tokens applied when the viewer picks light with the theme switch."""
+    m = re.search(r':root\[data-theme="light"\]\s*\{([^}]*)\}', BASE)
+    return tokens(m.group(1)) if m else {}
+
+
+def palettes():
+    dark = tokens(first_root(BASE))
+    m = re.search(r"@media\s*\(prefers-color-scheme:\s*light\)\s*\{(.*?)\n  \}", BASE, re.S)
+    light = tokens(first_root(m.group(1))) if m else {}
+    return {"dark": dark, "light": light}
+
+
+def luminance(hex_color):
+    def channel(c):
+        c /= 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def contrast(a, b):
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class ThemeTest(unittest.TestCase):
+    def test_decorative_content_is_silent(self):
+        # A1: screen readers skip the terminal prefixes and brackets. A rule may lead with a plain `content` as the
+        # fallback for browsers without alt text, as long as its last `content` has the empty alternative.
+        rules = [r for r in re.findall(r"\{([^{}]*)\}", BASE) if re.search(r'content:\s*"[^"]+"', r)]
+        self.assertTrue(rules)
+        for rule in rules:
+            self.assertRegex(re.findall(r"content:[^;}]*", rule)[-1], r'/\s*""', rule)
+
+    def test_text_tokens_reach_aa_contrast(self):
+        # A2: every text colour reaches 4.5:1 on the page and panel backgrounds, and on the hovered and group rows
+        # of tables, in both themes.
+        for theme, palette in palettes().items():
+            for bg in ("--bg", "--panel", "--panel-hover", "--group"):
+                self.assertIn(bg, palette, theme)
+                for token in TEXT_TOKENS:
+                    self.assertIn(token, palette, f"{theme} {token}")
+                    ratio = contrast(palette[token], palette[bg])
+                    self.assertGreaterEqual(ratio, 4.5, f"{theme} {token} on {bg}: {ratio:.2f}")
+
+    def test_light_theme_and_color_scheme_meta(self):
+        # E5
+        self.assertIn('<meta name="color-scheme" content="dark light">', BASE)
+        self.assertIn("prefers-color-scheme: light", BASE)
+
+    def test_theme_switch(self):
+        # E5: the OS setting applies unless the viewer picks a theme; a pick overrides it both ways and uses the
+        # same light palette as the OS setting.
+        self.assertIn(':root:not([data-theme="dark"])', BASE)
+        self.assertEqual(chosen_light(), palettes()["light"])
+        self.assertTrue(chosen_light())
+        self.assertRegex(BASE, r'<button[^>]*id="theme"[^>]*type="button"|<button[^>]*type="button"[^>]*id="theme"')
+        # The pick is set before the first paint, and storage that throws (private mode) leaves the OS setting.
+        head = BASE.split("</head>")[0]
+        self.assertIn("localStorage", head)
+        self.assertIn("try", head)
+        self.assertIn("themechange", (TEMPLATES / "dashboard.html").read_text(encoding="utf-8"))
+
+    def test_no_hard_coded_surface_colours(self):
+        # E5: surfaces follow the tokens, so the light theme has no dark leftovers.
+        css = re.sub(r":root\s*\{[^}]*\}", "", BASE.split("</style>")[0])  # the tokens themselves are fine
+        for literal in ("rgba(10, 10, 10", "#0d0d0d", "#000;"):
+            self.assertFalse(literal in css, literal)
+        dashboard = (TEMPLATES / "dashboard.html").read_text(encoding="utf-8")
+        self.assertNotIn('"#000"', dashboard)
+
+    def test_sticky_header_scroll_container(self):
+        # C4: the table wrapper scrolls vertically, so its sticky th has something to stick to.
+        m = re.search(r"\.table-wrap\s*\{([^}]*)\}", BASE)
+        self.assertIn("max-height", m.group(1))
+        self.assertRegex(m.group(1), r"overflow:\s*auto")
+
+    def test_links_in_headers_and_tiles_are_underlined(self):
+        # A3: the dashboard's group-row repo link (a th) and the estimates tile's "set an hourly rate".
+        rule = re.search(r"([^{}]*\btd a\b[^{}]*)\{[^}]*text-decoration:\s*underline", BASE).group(1)
+        selectors = {s.strip() for s in rule.split(",")}
+        for selector in ("th a", ".tile a"):
+            self.assertIn(selector, selectors)
+
+    def test_breadcrumb_nav(self):
+        # C1
+        self.assertRegex(BASE, r'<nav[^>]*aria-label="Breadcrumb"')
+        self.assertIn("{% block crumbs %}", BASE)
+        self.assertNotIn("{% block crumb %}", BASE)
+        for page in TEMPLATES.glob("*.html"):
+            text = page.read_text(encoding="utf-8")
+            self.assertNotIn("{% block crumb %}", text, page.name)
+            if "{% block crumbs %}" in text:
+                self.assertIn('aria-current="page"', text, page.name)
+
+
+def macros():
+    env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=True)
+    env.filters.update(TEMPLATE_FILTERS)
+    return env.get_template("_macros.html").module
+
+
+def tag(page, name):
+    """The <input> tag of the field `name`."""
+    found = re.search(rf'<input[^>]*\bname="{name}"[^>]*>', page)
+    assert found, f"no input {name}"
+    return found.group(0)
+
+
+class MarkupTest(unittest.TestCase):
+    def test_no_inline_layout_or_colour_styles(self):
+        # E4: layout and flash colours come from classes (.stack, .row, .notice).
+        for name in CLEAN_TEMPLATES:
+            text = (TEMPLATES / name).read_text(encoding="utf-8")
+            for style in re.findall(r'style="([^"]*)"', text):
+                self.assertNotIn("display:flex", style.replace(" ", ""), name)
+                self.assertNotIn("color:var(", style.replace(" ", ""), name)
+
+    def test_source_label(self):
+        # E1: shown sources use plain terms; anything else is left as it is.
+        self.assertEqual(source_label("decider guess"), "AI estimate")
+        self.assertEqual(source_label("decider"), "AI estimate")
+        self.assertEqual(source_label("history or decider guess"), "history or AI estimate")
+        self.assertEqual(source_label("classifier v2 (pooled)"), "classifier v2 (all projects)")
+        self.assertEqual(source_label("classifier v1 (project)"), "classifier v1 (project)")
+        self.assertEqual(source_label("history (12 tickets)"), "history (12 tickets)")
+        self.assertIsNone(source_label(None))
+
+    def test_error_pct(self):
+        self.assertEqual(error_pct(0.25), "±28 %")
+        self.assertEqual(error_pct(0.75), "±112 %")
+        self.assertEqual(error_pct(0.0), "±0 %")
+
+    def test_flash_macro(self):
+        # A5
+        m = macros()
+        self.assertEqual(str(m.flash("Saved.", None)).strip(), '<p class="notice ok" role="status">ok: Saved.</p>')
+        self.assertEqual(str(m.flash(None, "<bad>")).strip(),
+                         '<p class="notice err" role="alert">error: &lt;bad&gt;</p>')
+        self.assertEqual(str(m.flash(None, None)).strip(), "")
+
+    def test_field_macro(self):
+        # A6: the hint is linked to its input, and a rejected input says so.
+        html = str(macros().field("rate", "rate (USD)", "4.5", hint="blank: 3.00 applies", invalid=True,
+                                  id="budget-rate", inputmode="decimal"))
+        self.assertIn('<span class="comment" id="rate-hint">blank: 3.00 applies</span>', html)
+        self.assertRegex(tag(html, "rate"), r'aria-describedby="rate-hint"')
+        self.assertRegex(tag(html, "rate"), r'aria-invalid="true"')
+        self.assertRegex(tag(html, "rate"), r'id="budget-rate"')
+        self.assertRegex(tag(html, "rate"), r'value="4.5"')
+        self.assertIn("<label>rate (USD)", html)
+        plain = str(macros().field("rate", "rate", ""))
+        self.assertNotIn("aria-invalid", plain)
+        self.assertNotIn("aria-describedby", plain)
+
+    def test_danger_form_macro(self):
+        # D1: still submits without JavaScript; with it, asks first.
+        html = str(macros().danger_form("/x/delete", "remove token", "Remove the token?", {"enabled": 0}))
+        self.assertRegex(html, r'<form method="post" action="/x/delete"[^>]*onsubmit="return confirm\(')
+        self.assertIn('data-confirm="Remove the token?"', html)
+        self.assertIn('<button type="submit" class="danger">remove token</button>', html)
+        self.assertIn('<input type="hidden" name="enabled" value="0">', html)
+
+    def test_ext_macro(self):
+        # C6
+        html = str(macros().ext("https://github.com/acme/widgets", "acme/widgets"))
+        self.assertIn('<a href="https://github.com/acme/widgets">acme/widgets</a>', html)
+        self.assertIn('<span class="ext" aria-hidden="true">↗</span>', html)
+        self.assertIn('<span class="sr-only">(opens GitHub)</span>', html)
+
+    def test_busy_script(self):
+        # D2: a page restored from the back/forward cache gets its buttons back.
+        self.assertIn("data-busy", BASE)
+        self.assertIn("working…", BASE)
+        script = re.search(r"<script>(.*?data-busy.*?)</script>", BASE, re.S).group(1)
+        self.assertIn('addEventListener("pageshow"', script)
+        self.assertIn("persisted", script)
+        self.assertIn("disabled = false", script)
+
+    def test_wording(self):
+        # E1
+        settings = (TEMPLATES / "settings.html").read_text(encoding="utf-8")
+        self.assertIn("all-projects classifier models", settings)
+        self.assertNotIn("pooled", settings)
+        estimates = (TEMPLATES / "estimates.html").read_text(encoding="utf-8")
+        self.assertIn("in the predicted token range", estimates)
+        self.assertNotIn("bucket", estimates)
+
+
+def uncaptioned(page):
+    """The opening tags of the tables in `page` that don't start with a <caption>."""
+    return re.findall(r"<table[^>]*>(?!\s*<caption)", page)
+
+
+def back_link(page):
+    """The `cd ..` link of a page."""
+    found = re.search(r"<a [^>]*>cd \.\.</a>", page)
+    assert found, "no cd .. link"
+    return found.group(0)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class SettingsPagesTest(SettingsCase):
+    def test_flash_is_announced(self):
+        page = self.client.get("/settings?msg=budget-saved", auth=("u", "p")).text
+        self.assertIn('<p class="notice ok" role="status">ok: Budgeting saved.</p>', page)
+        page = self.client.get(f"/projects/{self.gh}/settings?msg=token-removed", auth=("u", "p")).text
+        self.assertIn('role="status">ok: Token removed.', page)
+
+    def test_bad_rate_marks_that_input(self):
+        resp = self.client.post("/settings", data={"usd_per_mtok": "abc"}, auth=("u", "p"), headers=SAME_ORIGIN)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('role="alert">error: The rate must be a number.', resp.text)
+        self.assertIn('aria-invalid="true"', tag(resp.text, "usd_per_mtok"))
+        for other in ("budget_model", "hourly_rate"):
+            self.assertNotIn("aria-invalid", tag(resp.text, other))
+        resp, _ = self.post(self.gh, "budget", {"hourly_rate": "20000"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('aria-invalid="true"', tag(resp.text, "hourly_rate"))
+        self.assertNotIn("aria-invalid", tag(resp.text, "usd_per_mtok"))
+        resp, _ = self.post(self.gh, "budget", {"budget_model": "m" * 201})
+        self.assertIn('aria-invalid="true"', tag(resp.text, "budget_model"))
+
+    def test_budget_400_keeps_every_section(self):
+        # A 400 on a budgeting form shows the same page as the GET, models and projects included.
+        resp = self.client.post("/settings", data={"usd_per_mtok": "abc"}, auth=("u", "p"), headers=SAME_ORIGIN)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('<section id="models">', resp.text)
+        self.assertIn(f'href="/projects/{self.other}/settings"', resp.text)
+        resp, _ = self.post(self.gh, "budget", {"hourly_rate": "abc"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('<section id="models">', resp.text)
+
+    def test_cd_links_are_named(self):
+        # A8
+        for path, label in (("/settings", "Back to the dashboard"),
+                            (f"/projects/{self.gh}/settings", "Back to the acme/widgets dashboard"),
+                            (f"/projects/{self.gh}/estimates", "Back to the acme/widgets dashboard")):
+            page = self.client.get(path, auth=("u", "p")).text
+            self.assertIn(f'aria-label="{label}"', back_link(page), path)
+
+    def test_global_settings_lists_every_project(self):
+        # C2: idle projects (no usage in the dashboard's range) still have a way to their settings.
+        page = self.client.get("/settings", auth=("u", "p")).text
+        for project in (self.gh, self.other):
+            self.assertIn(f'href="/projects/{project}/settings"', page)
+        self.assertIn(f'href="/projects/{self.gh}/estimates"', page)
+        self.assertNotIn(f'href="/projects/{self.other}/estimates"', page)
+
+    def test_hints_are_linked(self):
+        for path in ("/settings", f"/projects/{self.gh}/settings"):
+            page = self.client.get(path, auth=("u", "p")).text
+            for name in ("budget_model", "usd_per_mtok", "hourly_rate"):
+                self.assertIn(f'aria-describedby="{name}-hint"', tag(page, name), path)
+                self.assertIn(f'id="{name}-hint"', page, path)
+                self.assertNotIn("placeholder=", tag(page, name), path)
+            self.assertIn('id="budget-model"', tag(page, "budget_model"))  # the prefill script finds them
+            self.assertIn('id="budget-rate"', tag(page, "usd_per_mtok"))
+
+    def test_bad_token_marks_the_token_input(self):
+        resp, _ = self.post(self.gh, "token", {"token": ""})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('aria-invalid="true"', tag(resp.text, "token"))
+        self.assertIn("aria-label=", tag(resp.text, "token"))
+
+    def test_danger_forms_confirm(self):
+        # D1
+        self.post(self.gh, "estimates", {"enabled": "1"})
+        self.post(self.gh, "token", {"token": RAW_TOKEN})
+        page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
+        for action in ("estimates", "token/delete"):
+            form = re.search(rf'<form[^>]*action="/projects/{self.gh}/settings/{action}".*?</form>', page, re.S)
+            self.assertIsNotNone(form, action)
+            self.assertIn("return confirm(", form.group(0), action)
+            self.assertIn('class="danger"', form.group(0), action)
+        self.post(self.gh, "estimates", {"enabled": "0"})
+        page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
+        form = re.search(rf'<form[^>]*action="/projects/{self.gh}/settings/estimates".*?</form>', page, re.S)
+        self.assertNotIn("confirm(", form.group(0))  # enabling isn't destructive
+
+    def test_retrain_form_is_busy(self):
+        # D2
+        for path, action in (("/settings", "/settings/retrain"),
+                             (f"/projects/{self.gh}/settings", f"/projects/{self.gh}/settings/retrain")):
+            page = self.client.get(path, auth=("u", "p")).text
+            self.assertRegex(page, rf'<form[^>]*action="{action}"[^>]*data-busy')
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class DashboardPageTest(SettingsCase):
+    """acme/widgets #12 (GitHub) and gitlab.com/team/app PROJ-7, both with usage on 2026-11-18."""
+    PERIOD = {"start": "2026-11-01", "end": "2026-11-30"}
+
+    def page(self, **params):
+        return self.client.get("/", params={**self.PERIOD, **params}, auth=("u", "p")).text
+
+    def group(self, page, repo):
+        """The group row of `repo`."""
+        found = re.search(rf'<tr class="group">(?:(?!</tr>).)*?{re.escape(repo)}.*?</tr>', page, re.S)
+        self.assertIsNotNone(found, repo)
+        return found.group(0)
+
+    def test_narrow_table_with_row_groups(self):
+        # C3, A7
+        page = self.page()
+        self.assertNotIn("Cache read", page)
+        self.assertNotIn(">Input<", page)
+        self.assertIn("<th>Ticket</th>", page)
+        self.assertIn('<th class="num">Total tokens</th>', page)
+        self.assertRegex(page, r'<caption class="sr-only">[^<]+</caption>')
+        self.assertEqual(page.count('scope="rowgroup"'), 2)
+        self.assertNotRegex(page, r"<th[^>]*>\s*</th>")
+
+    def test_each_group_has_its_own_tbody(self):
+        # A7: scope="rowgroup" covers only that project's rows; projects are grouped by id, not by repo name.
+        with self.app.state.pool.connection() as conn:
+            client_id = conn.execute("SELECT client_id FROM clients").fetchone()["client_id"]
+            twin = conn.execute("INSERT INTO projects (provider, repo) VALUES ('gitlab', 'acme/widgets') "
+                                "RETURNING project_id").fetchone()["project_id"]
+            conn.execute("INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, input_tokens, "
+                         "cost_usd, recorded_at) VALUES (%s, 'tw1', 'stw', 'claude', %s, 10, 0.01, "
+                         "'2026-11-18T10:00:00Z')", (client_id, twin))
+        page = self.page()
+        self.assertEqual(page.count('<tr class="group">'), 3)
+        tbodies = re.findall(r"<tbody>(.*?)</tbody>", page, re.S)
+        self.assertEqual(len(tbodies), 3)
+        self.assertEqual(page.count("<tbody>"), 3)
+        for tbody in tbodies:
+            self.assertEqual(tbody.count('<tr class="group">'), 1)
+            self.assertTrue(tbody.lstrip().startswith('<tr class="group">'), tbody)
+        self.assertIn(f'href="/projects/{twin}/settings"', page)
+
+    def test_bad_filters_are_422_not_500(self):
+        # Dates or project ids that overflow are rejected like any other bad filter.
+        for params in ({"end": "9999-12-31"}, {"start": "9999-12-31"}, {"project": "99999999999"},
+                       {"project": "0"}, {"end": "0001-01-01"}):
+            resp = self.client.get("/", params=params, auth=("u", "p"))
+            self.assertEqual(resp.status_code, 422, params)
+
+    def test_group_row_links(self):
+        # C2, C6: the settings line is gone; each group row links its settings, GitHub ones also estimates.
+        page = self.page()
+        self.assertNotIn("settings: <a", page)
+        gh, other = self.group(page, "acme/widgets"), self.group(page, "gitlab.com/team/app")
+        self.assertIn(f'href="/projects/{self.gh}/settings"', gh)
+        self.assertIn(f'href="/projects/{self.gh}/estimates"', gh)
+        self.assertIn(f'href="/projects/{self.other}/settings"', other)
+        self.assertNotIn("/estimates", other)
+        self.assertIn('<span class="sr-only">(opens GitHub)</span>', gh)  # the repo link
+
+    def test_ticket_links_keep_the_filters(self):
+        # B3
+        page = self.page(project=str(self.gh), agent="claude")
+        link = re.search(r'<a href="(/tickets/\d+\?[^"]*)"', page).group(1)
+        for part in ("start=2026-11-01", "end=2026-11-30", f"project={self.gh}", "agent=claude"):
+            self.assertIn(part, link)
+        ticket = self.client.get(link.replace("&amp;", "&"), auth=("u", "p"))
+        self.assertEqual(ticket.status_code, 200)
+
+    def test_validation_error_and_unpriced_are_visible(self):
+        # A4
+        with self.app.state.pool.connection() as conn:
+            conn.execute("UPDATE tickets SET validation_status = 'unverified', validation_error = 'rate limited'")
+        self.sync(body(str(uuid.uuid4()), sessions=[session("s5", "12")], usage=[usage("u9", "s5", "12", cost=None)]))
+        page = self.page()
+        self.assertRegex(page, r'<span class="badge unverified" title="rate limited">unverified</span>\s*'
+                               r'<div class="muted wrap">rate limited</div>')
+        self.assertIn("+1 unpriced", page)
+
+    def test_filters_have_accessible_names(self):
+        # A8: the terminal labels stay visible.
+        page = self.page()
+        self.assertRegex(page, r'--from <input[^>]*aria-label="From date"')
+        self.assertRegex(page, r'--to <input[^>]*aria-label="To date"')
+        self.assertRegex(page, r'<select name="project" aria-label="Project">')
+        self.assertRegex(page, r'<select name="agent" aria-label="Agent">')
+        self.assertEqual(page.count('<option value="" aria-label="all">*</option>'), 2)
+        self.assertIn('<button type="submit" aria-label="Apply filters">run ↵</button>', page)
+
+    def test_chart_and_tiles(self):
+        # A7, E2
+        page = self.page()
+        canvas = re.search(r"<canvas[^>]*>", page).group(0)
+        self.assertIn('role="img"', canvas)
+        self.assertRegex(canvas, r'aria-label="[^"]*acme/widgets #12[^"]*\$0\.50')
+        self.assertEqual(page.count('class="panel tile primary"'), 2)
+        self.assertRegex(page, r'class="panel tile primary"><div class="label">Estimated cost')
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ModelsTableTest(ModelCase):
+    def test_errors_show_as_percent_with_footnote(self):
+        # E1, A4
+        self.save()
+        page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
+        models = re.search(r'<section id="models">.*?</section>', page, re.S).group(0)
+        row = re.search(r"<tr data-model=.*?</tr>", models, re.S).group(0)
+        self.assertIn("±28 %", row)
+        self.assertIn("±112 %", row)
+        self.assertNotIn("0.250", row)
+        self.assertIn("history or AI estimate", row)
+        self.assertNotIn("decider", models)
+        note = re.search(r'</table>.*?<p class="comment">(error = .*?)</p>', models, re.S)  # under the table
+        self.assertIsNotNone(note)
+        self.assertIn("median |log(expected ÷ actual)| on the held-out tickets", note.group(1))
+        self.assertIn("0.250", note.group(1))
+        self.assertIn("0.750", note.group(1))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class TicketPageUxTest(EstimatesCase):
+    """acme/widgets #12 has one call (2.0K tokens, $0.50) on 2026-11-18."""
+    OCTOBER = {"start": "2026-10-01", "end": "2026-10-31"}
+
+    def setUp(self):
+        super().setUp()
+        self.ticket = self.sql("SELECT ticket_id FROM tickets WHERE ticket = '#12'")["ticket_id"]
+
+    def page(self, ticket_id=None, **params):
+        resp = self.client.get(f"/tickets/{ticket_id or self.ticket}", params=params, auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.text
+
+    def set_admin(self, usd=None, tokens=None):
+        with self.app.state.pool.connection() as conn:
+            queries.set_admin_budget(conn, self.ticket, usd, tokens, "u")
+
+    def meter(self, summary, kind):
+        """(level class, the <meter>'s attributes, the whole meter block) of the `kind` limit."""
+        found = re.search(rf'<div class="meter( \w+)?" data-kind="{kind}">\s*<meter([^>]*)>.*?</div>', summary, re.S)
+        self.assertIsNotNone(found, kind)
+        return (found.group(1) or "").strip(), dict(re.findall(r'(\w+)="([^"]*)"', found.group(2))), found.group(0)
+
+    def test_summary_is_lifetime(self):
+        # B1: the date range excludes the only call; the summary still counts it.
+        page = self.page(**self.OCTOBER)
+        summary = section(page, "summary")
+        self.assertIsNotNone(summary)
+        for text in ("2.0K", "$0.50", "all time", "no budget set", "not yet scored"):
+            self.assertIn(text, summary)
+        self.assertIn("no usage in this period", section(page, "usage"))
+        self.assertNotIn("<meter", summary)
+
+    def test_summary_meters(self):
+        # B1: one meter per limit, warn at 80 % or more, bad over 100 %.
+        self.set_admin(usd=0.6, tokens=1600)
+        summary = section(self.page(), "summary")
+        self.assertIn('<span class="badge info">admin</span>', summary)
+        level, attrs, html = self.meter(summary, "usd")
+        self.assertEqual(level, "warn")
+        self.assertEqual((float(attrs["value"]), float(attrs["max"])), (0.5, 0.6))
+        self.assertAlmostEqual(float(attrs["low"]), 0.48)
+        self.assertAlmostEqual(float(attrs["high"]), 0.6)
+        self.assertIn("83 %", html)
+        level, attrs, html = self.meter(summary, "tokens")
+        self.assertEqual(level, "bad")
+        # Over the limit, max grows to the spend so the value sits past `high` (red) instead of being clamped.
+        self.assertEqual((attrs["value"], attrs["max"], attrs["high"]), ("2000", "2000", "1600"))
+        self.assertAlmostEqual(float(attrs["low"]), 1280)
+        self.assertIn("125 %", html)
+        self.set_admin(tokens=10_000)
+        summary = section(self.page(), "summary")
+        self.assertNotIn('data-kind="usd"', summary)
+        self.assertEqual(self.meter(summary, "tokens")[0], "")
+
+    def test_unpriced_lifetime_calls_are_noted(self):
+        self.sync(body(str(uuid.uuid4()), sessions=[session("s5", "12")], usage=[usage("u9", "s5", "12", cost=None)]))
+        self.set_admin(usd=5.0)
+        self.assertIn("1 unpriced call", section(self.page(), "summary"))
+
+    def test_summary_estimate(self):
+        self.score(self.ticket, answers())
+        page = self.page()
+        summary = section(page, "summary")
+        for text in ("447.2K", "668.7K", "AI estimate"):
+            self.assertIn(text, summary)
+        self.assertNotIn("decider", page)
+
+    def test_section_order(self):
+        # B2
+        ticket_id = self.finished(500_000)
+        self.pr(ticket_id, 5, 6, 2, 3, 100, 20)
+        ids = re.findall(r'<section id="([\w-]+)"', self.page(ticket_id))
+        self.assertEqual(ids, ["summary", "usage", "estimate", "actual", "prs", "budget", "admin", "admin-budget",
+                               "effort"])
+
+    def test_cd_and_forms_keep_the_filters(self):
+        # B3
+        params = {**self.OCTOBER, "project": str(self.gh), "agent": "claude"}
+        page = self.page(**params)
+        back = re.search(r'<a href="(/\?[^"]*)"[^>]*>cd \.\.</a>', page).group(1)
+        for part in ("start=2026-10-01", "end=2026-10-31", f"project={self.gh}", "agent=claude"):
+            self.assertIn(part, back)
+        for action in ("effort", "budget"):
+            form = re.search(rf'<form[^>]*action="/tickets/{self.ticket}/{action}".*?</form>', page, re.S).group(0)
+            for name, value in params.items():
+                self.assertIn(f'<input type="hidden" name="{name}" value="{value}">', form, action)
+
+    def test_effort_400_keeps_the_range_and_marks_the_input(self):
+        resp = self.client.post(f"/tickets/{self.ticket}/effort", auth=("u", "p"), headers=SAME_ORIGIN,
+                                data={"review_hours": "2", "by_hand_hours": "abc", **self.OCTOBER})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('role="alert">error: Hours by hand', resp.text)
+        self.assertIn('<input type="hidden" name="start" value="2026-10-01">', section(resp.text, "effort"))
+        self.assertIn("2026-10-01 → 2026-10-31", resp.text)
+        self.assertIn('aria-invalid="true"', tag(resp.text, "by_hand_hours"))
+        self.assertNotIn("aria-invalid", tag(resp.text, "review_hours"))
+        self.assertIn('aria-describedby="review_hours-hint"', tag(resp.text, "review_hours"))
+        self.assertNotIn("placeholder=", tag(resp.text, "review_hours"))
+
+    def test_bad_filters_in_a_post_fall_back(self):
+        resp = self.client.post(f"/tickets/{self.ticket}/effort", auth=("u", "p"), headers=SAME_ORIGIN,
+                                data={"review_hours": "abc", "start": "nope", "project": "x"})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post(f"/tickets/{self.ticket}/effort", auth=("u", "p"), headers=SAME_ORIGIN,
+                                data={"review_hours": "1", "start": "nope"}, follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+
+    def test_overflowing_filters_in_a_post_fall_back(self):
+        for hidden in ({"end": "9999-12-31"}, {"project": "99999999999"}):
+            resp = self.client.post(f"/tickets/{self.ticket}/effort", auth=("u", "p"), headers=SAME_ORIGIN,
+                                    data={"review_hours": "1", **hidden}, follow_redirects=False)
+            self.assertEqual(resp.status_code, 303, hidden)
+            self.assertNotIn("9999", resp.headers["location"])
+            resp = self.client.post(f"/tickets/{self.ticket}/effort", auth=("u", "p"), headers=SAME_ORIGIN,
+                                    data={"review_hours": "abc", **hidden})
+            self.assertEqual(resp.status_code, 400, hidden)
+
+    def test_admin_budget_400_marks_inputs(self):
+        resp = self.client.post(f"/tickets/{self.ticket}/budget", auth=("u", "p"), headers=SAME_ORIGIN,
+                                data={"budget_usd": "abc", "budget_tokens": "7"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('aria-invalid="true"', tag(resp.text, "budget_usd"))
+        self.assertNotIn("aria-invalid", tag(resp.text, "budget_tokens"))
+        resp = self.client.post(f"/tickets/{self.ticket}/budget", auth=("u", "p"), headers=SAME_ORIGIN, data={})
+        self.assertEqual(resp.status_code, 400)
+        for name in ("budget_usd", "budget_tokens"):
+            self.assertIn('aria-invalid="true"', tag(resp.text, name))
+
+    def test_saves_redirect_with_the_range(self):
+        for action, data in (("effort", {"review_hours": "1"}), ("budget", {"budget_usd": "5"}),
+                             ("budget/clear", {})):
+            resp = self.client.post(f"/tickets/{self.ticket}/{action}", auth=("u", "p"), headers=SAME_ORIGIN,
+                                    data={**data, **self.OCTOBER, "agent": "claude"}, follow_redirects=False)
+            self.assertEqual(resp.status_code, 303, action)
+            location = resp.headers["location"]
+            self.assertTrue(location.startswith(f"/tickets/{self.ticket}?msg="), location)
+            for part in ("start=2026-10-01", "end=2026-10-31", "agent=claude"):
+                self.assertIn(part, location, action)
+
+    def test_wording_and_links(self):
+        # E1, E3, C6, D1, A4
+        self.sql("UPDATE tickets SET url = 'https://github.com/acme/widgets/issues/12' WHERE ticket_id = %s",
+                 self.ticket)
+        self.score(self.ticket, answers(), late=True)
+        self.set_admin(usd=5.0)
+        page = self.page()
+        estimate = section(page, "estimate")
+        self.assertIn("AI estimate", estimate)
+        self.assertIn("scored after work began", estimate)
+        self.assertIn('<span class="badge info">set by admin</span>', section(page, "budget"))
+        admin = section(page, "admin-budget")
+        form = re.search(rf'<form[^>]*action="/tickets/{self.ticket}/budget/clear".*?</form>', admin, re.S).group(0)
+        self.assertIn('class="danger"', form)
+        self.assertIn("return confirm(", form)
+        self.assertRegex(form, r'data-confirm="[^"]*next sync[^"]*"')
+        self.assertIn('<input type="hidden" name="start"', form)
+        self.assertRegex(page, r'<h1>\s*<a href="https://github.com/acme/widgets/issues/12">#12</a>'
+                               r'<span class="ext" aria-hidden="true">')
+
+    def test_finished_ticket_says_first_estimate(self):
+        ticket_id = self.finished(500_000)
+        self.pr(ticket_id, 5, 6, 2, 3, 100, 20)
+        self.sql("UPDATE projects SET web_url = 'https://github.com/acme/widgets' WHERE project_id = %s", self.gh)
+        page = self.page(ticket_id)
+        self.assertIn("first estimate", section(page, "actual"))
+        self.assertNotIn("baseline", page)
+        self.assertIn('<span class="sr-only">(opens GitHub)</span>', section(page, "prs"))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class EstimatesPageUxTest(EstimatesCase):
+    HEADERS = ["Ticket", "Title", "Budget", "Agent tier", "Expected tokens", "Agent cost", "Net saving", "Flags"]
+
+    def setUp(self):
+        super().setUp()
+        self.scored = self.issue("Scored")
+        self.score(self.scored, answers(), late=True)
+        self.unscored = self.issue("Unscored")
+
+    def table(self, page):
+        return re.search(r"<table>.*?</table>", page, re.S).group(0)
+
+    def test_narrow_table(self):
+        # C3, A7
+        table = self.table(self.page())
+        headers = [re.sub(r"<[^>]+>", "", h).strip() for h in re.findall(r"<th(?:\s[^>]*)?>(.*?)</th>", table, re.S)]
+        self.assertEqual(headers, self.HEADERS)
+        self.assertRegex(table, r'<caption class="sr-only">[^<]+</caption>')
+        unscored = self.row(table, self.unscored)
+        spans = [int(n) for n in re.findall(r'colspan="(\d+)"', unscored)]
+        self.assertEqual(unscored.count("<td") - len(spans) + sum(spans), len(self.HEADERS))
+
+    def test_details_per_scored_row(self):
+        # C3, A4, E1: the rest of the estimate sits in the Flags cell, with plain source names.
+        row = self.row(self.page(), self.scored)
+        flags = re.search(r"<td[^>]*>((?:(?!<td).)*)</td>\s*</tr>", row, re.S).group(1)
+        self.assertIn(">late<", flags)
+        details = re.search(r"<details[^>]*><summary>more</summary>(.*?)</details>", flags, re.S)
+        self.assertIsNotNone(details)
+        for text in ("Human tier", "2 (70%)", "Implement", "2.5", "Review", "Human cost", "Review cost",
+                     "Suggested budget", "668.7K", "(p75)", "Token source", "AI estimate"):
+            self.assertIn(text, details.group(1))
+        self.assertNotIn("decider", row)
+        self.assertNotIn("<details", self.row(self.page(), self.unscored))
+
+    def test_one_hourly_rate_prompt(self):
+        # C5
+        page = self.page()
+        self.assertEqual(page.count("set an hourly rate"), 1)
+        for cell in re.findall(r"<td(?:\s[^>]*)?>.*?</td>", page, re.S):
+            self.assertNotIn("set an hourly rate", cell)
+        self.set_budget(hourly=100.0)
+        self.assertIn("$250.00", self.row(self.page(), self.scored))
+
+    def test_footnote_tiles_and_badges(self):
+        # A4, E1, E3, C6
+        self.sql("UPDATE tickets SET url = 'https://github.com/acme/widgets/issues/7' WHERE ticket_id = %s",
+                 self.scored)
+        with self.app.state.pool.connection() as conn:
+            queries.set_admin_budget(conn, self.scored, 5.0, None, "u")
+        page = self.page()
+        note = re.search(r'</table>\s*</div>\s*<p class="comment">(.*?)</p>', page, re.S)
+        self.assertIsNotNone(note)
+        for text in ("[admin] = set by the admin, locked on clients", "pN = the percentile of the estimate",
+                     "late = scored after work on the ticket started"):
+            self.assertIn(text, note.group(1))
+        self.assertIn('<span class="badge info">admin</span>', self.row(page, self.scored))
+        self.assertIn("In predicted range", page)
+        self.assertNotIn("Bucket accuracy", page)
+        self.assertIn("Actual ÷ expected", page)
+        self.assertIn('<span class="sr-only">(opens GitHub)</span>', self.row(page, self.scored))
+        self.assertRegex(page, r'<b aria-current="true">net saving</b>')
+
+    def test_error_row_uses_a_class(self):
+        self.score(self.unscored, error="decider down")
+        self.assertIn('<span class="bad">last error: decider down</span>', self.row(self.page(), self.unscored))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class TableCaptionTest(ModelCase):
+    """A7: every data table on every page has a caption."""
+
+    def setUp(self):
+        super().setUp()
+        self.save()
+        self.save(project_id=None)
+        self.sql("""UPDATE projects SET scan_status = '{"scored": 3, "late": 1, "skipped": 0}' WHERE project_id = %s""",
+                 self.gh)
+        self.done = self.finished(500_000)
+        self.pr(self.done, 5, 6, 2, 3, 100, 20)
+        with self.app.state.pool.connection() as conn:
+            queries.set_admin_budget(conn, self.done, 5.0, None, "u")
+        self.score(self.issue("Scored"), answers())
+
+    def pages(self):
+        return {path: self.client.get(path, auth=("u", "p")) for path in (
+            f"/tickets/{self.done}", f"/projects/{self.gh}/settings", "/settings", f"/projects/{self.gh}/estimates",
+            "/?start=2026-11-01&end=2026-11-30")}
+
+    def test_every_table_has_a_caption(self):
+        pages = self.pages()
+        for path, resp in pages.items():
+            self.assertEqual(resp.status_code, 200, path)
+            self.assertIn("<table", resp.text, path)
+            self.assertEqual(uncaptioned(resp.text), [], path)
+        captions = re.findall(r'<caption class="sr-only">([^<]+)</caption>', pages[f"/tickets/{self.done}"].text)
+        for name in ("by model", "by user", "by day", "Pull requests", "Budget history"):
+            self.assertTrue(any(name in c for c in captions), (name, captions))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ReadOnlyTableCaptionTest(TableCaptionTest):
+    password = None
+
+    def test_every_table_has_a_caption(self):
+        for path in (f"/projects/{self.gh}/settings", "/settings"):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, path)
+            self.assertNotIn("<form", resp.text, path)
+            self.assertGreaterEqual(resp.text.count("<table"), 2, path)  # the budget table and the models
+            self.assertEqual(uncaptioned(resp.text), [], path)
+
+
+if __name__ == "__main__":
+    unittest.main()

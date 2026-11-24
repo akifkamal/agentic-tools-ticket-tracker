@@ -264,3 +264,15 @@ network.
 **Costs are the clients' estimates.** OpenCode reports its own cost. Claude Code and Codex calls are priced
 from `scripts/pricing.json` on each developer's machine, so a stale copy prices differently. Calls on models
 with no price count as $0 and are flagged as unpriced on the dashboard.
+
+## Dashboard
+
+**The ticket page's summary is all time; the usage below it follows the date range.** Spend against the budget
+has to cover the ticket's whole life, so the summary and its bars ignore the dashboard filters. The usage tiles
+and tables still show only the chosen range, so the two totals differ when the range doesn't cover all the work.
+
+**Projects with no usage in the range aren't in the dashboard table.** Their settings and estimates are linked
+from the list on `/settings`.
+
+**Destructive buttons ask for confirmation in the browser.** "disable", "remove token" and "clear admin budget"
+use a `confirm()` dialog; with JavaScript off they submit straight away.

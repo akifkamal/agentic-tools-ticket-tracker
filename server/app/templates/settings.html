@@ -1,17 +1,28 @@
 {% extends "base.html" %}
+{% from "_macros.html" import flash %}
 {% block title %}settings{% endblock %}
-{% block crumb %}dashboard/settings{% endblock %}
+{% block crumbs %}<a href="/">dashboard</a>/<a href="/settings" aria-current="page">settings</a>{% endblock %}
 {% block content %}
-<div class="muted" style="margin-bottom:10px"><a href="/">cd ..</a></div>
+<div class="muted" style="margin-bottom:10px"><a href="/" aria-label="Back to the dashboard">cd ..</a></div>
 <h1>settings</h1>
 <div class="comment">{% if can_edit %}changes need the dashboard login{% else %}read-only: set DASHBOARD_PASSWORD on the server to change settings{% endif %}</div>
 
-{% if message %}<p class="panel" style="color:var(--ok);margin-top:16px">{{ message }}</p>{% endif %}
-{% if error %}<p class="panel" style="color:var(--bad);margin-top:16px">{{ error }}</p>{% endif %}
+{{ flash(message, error) }}
 
 <h2>budgeting</h2>
 <p class="comment">used for issue estimates; a project's own settings override these</p>
 {% include "_budget.html" %}
 
-{% with title = "pooled classifier models", note = "learnt from every project's finished tickets; used for projects without an active model of their own" %}{% include "_models.html" %}{% endwith %}
+<h2>projects</h2>
+{% if projects %}
+<ul class="panel links">
+  {% for p in projects %}
+  <li>{{ p.repo }} <span class="muted">· {{ p.provider }} · <a href="/projects/{{ p.project_id }}/settings">settings</a>{% if p.estimable %} · <a href="/projects/{{ p.project_id }}/estimates">estimates</a>{% endif %}</span></li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="comment">no projects yet; they appear as clients sync</p>
+{% endif %}
+
+{% with title = "all-projects classifier models", note = "learnt from every project's finished tickets; used for projects without an active model of their own" %}{% include "_models.html" %}{% endwith %}
 {% endblock %}
