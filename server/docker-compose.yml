@@ -4,6 +4,13 @@
 # fine-grained token with "Issues: read-only" on them (without one their tickets stay "unverified", and the
 # API allows only 60 lookups an hour).
 #
+# Services (docs/prd/worker-jobs.md): `api` serves the dashboard and /api/v1/sync and runs no background job.
+# `beat` enqueues the periodic jobs (ticket validation + PR signals, issue scoring, the training check) on `redis`,
+# and `worker` runs them, plus "retrain now" and clone removal; only the worker clones repos, runs git and
+# CodeGraph and talks to the decider (the `decider` network). Only api and worker get the secrets. WORKER_CONCURRENCY (default 3) is how many jobs the worker runs at once, so a
+# long scoring pass doesn't hold up validation or training. Without CELERY_BROKER_URL the API runs every job
+# in-process instead (local dev and tests; it then needs the `repos` volume itself).
+#
 # Issue estimates (optional, docs/prd/issue-estimates.md) need the `decider` service, which is behind the
 # `estimates` profile so a plain `up` never starts it. To turn them on, add to server/.env:
 #   COMPOSE_PROFILES=estimates
@@ -11,7 +18,35 @@
 #   SECRET_KEY=<long random value>      # encrypts per-project tokens; python -c "import secrets; print(secrets.token_urlsafe(32))"
 # GPU: also pass -f server/docker-compose.gpu.yml (needs the NVIDIA container toolkit).
 # A decider already running on the host instead: leave the profile off, set
-# DECIDER_URL=http://host.docker.internal:<port> and uncomment `extra_hosts` under `api`.
+# DECIDER_URL=http://host.docker.internal:<port> and uncomment `extra_hosts` under `worker`.
+
+# Settings shared by api, worker and beat, none of them secret: the jobs read them in the worker, beat takes the
+# intervals (and whether DECIDER_URL is set) from them, and the API uses the decider model and the budgeting
+# defaults in its views.
+x-app-env: &app-env
+  CELERY_BROKER_URL: redis://redis:6379/0
+  VALIDATE_INTERVAL_SECONDS: ${VALIDATE_INTERVAL_SECONDS:-60}
+  # Issue estimates. Scoring is off while DECIDER_URL is empty.
+  DECIDER_URL: ${DECIDER_URL:-}
+  DECIDER_MODEL: ${DECIDER_MODEL:-}
+  SCORE_INTERVAL_SECONDS: ${SCORE_INTERVAL_SECONDS:-86400}
+  SCORE_RETRY_SECONDS: ${SCORE_RETRY_SECONDS:-300}
+  SCORE_MAX_ISSUES: ${SCORE_MAX_ISSUES:-100}
+  SCORE_MAX_REPO_MB: ${SCORE_MAX_REPO_MB:-500}
+  TRAIN_MIN_TICKETS: ${TRAIN_MIN_TICKETS:-50}
+  TRAIN_EVERY: ${TRAIN_EVERY:-20}
+  TRAIN_CHECK_SECONDS: ${TRAIN_CHECK_SECONDS:-3600}
+  AGENT_TOKEN_BUCKETS: ${AGENT_TOKEN_BUCKETS:-200K,1M,3M,10M}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DEFAULT_USD_PER_MTOK: ${DEFAULT_USD_PER_MTOK:-3.0}
+
+# Secrets, for api and worker only: beat only enqueues, so it gets none (it doesn't need the database either).
+# Project tokens can't be saved while SECRET_KEY is empty.
+x-app-secrets: &app-secrets
+  DATABASE_URL: postgresql://tracker:${POSTGRES_PASSWORD:-tracker}@db:5432/tracker
+  GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+  SECRET_KEY: ${SECRET_KEY:-}
+
 services:
   db:
     image: postgres:16
@@ -26,42 +61,33 @@ services:
       interval: 5s
       retries: 20
 
+  # The job queue. No published port, and no persistence (appendonly off): a restart loses the queued jobs, which
+  # is acceptable because beat enqueues the periodic ones again on its next tick (a queued "retrain now" is lost
+  # and shown as queued for at most 30 minutes, then as never reported back).
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+
   api:
+    # One image for api, worker and beat: the same build and tag, so it is built once.
+    image: ${SERVER_IMAGE:-ticket-tracker-server}
     build:
       context: .
     environment:
-      DATABASE_URL: postgresql://tracker:${POSTGRES_PASSWORD:-tracker}@db:5432/tracker
+      <<: [*app-env, *app-secrets]
       API_KEYS: ${API_KEYS:?set API_KEYS to name:key pairs}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       DASHBOARD_USER: ${DASHBOARD_USER:-}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
-      VALIDATE_INTERVAL_SECONDS: ${VALIDATE_INTERVAL_SECONDS:-60}
-      # Issue estimates. Scoring is off while DECIDER_URL is empty; tokens can't be saved while SECRET_KEY is.
-      DECIDER_URL: ${DECIDER_URL:-}
-      DECIDER_MODEL: ${DECIDER_MODEL:-}
-      SECRET_KEY: ${SECRET_KEY:-}
-      SCORE_INTERVAL_SECONDS: ${SCORE_INTERVAL_SECONDS:-86400}
-      SCORE_RETRY_SECONDS: ${SCORE_RETRY_SECONDS:-300}
-      SCORE_MAX_ISSUES: ${SCORE_MAX_ISSUES:-100}
-      SCORE_MAX_REPO_MB: ${SCORE_MAX_REPO_MB:-500}
-      TRAIN_MIN_TICKETS: ${TRAIN_MIN_TICKETS:-50}
-      TRAIN_EVERY: ${TRAIN_EVERY:-20}
-      TRAIN_CHECK_SECONDS: ${TRAIN_CHECK_SECONDS:-3600}
-      AGENT_TOKEN_BUCKETS: ${AGENT_TOKEN_BUCKETS:-200K,1M,3M,10M}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DEFAULT_USD_PER_MTOK: ${DEFAULT_USD_PER_MTOK:-3.0}
       # Addresses whose X-Forwarded-Proto/-For uvicorn trusts. Behind the TLS proxy, the settings page's
       # same-origin check compares the browser's https:// Origin with the request URL, which is only https when
       # the proxy's X-Forwarded-Proto is trusted; otherwise every settings write gets a 403. A proxy on the host
       # reaches the container from the Docker bridge gateway (a 172.16/12 or 192.168/16 address), hence the
       # default. A proxy elsewhere: set its address. The proxy must also pass the original Host header.
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12,192.168.0.0/16}
-    volumes:
-      # Repo clones, retriever caches and CodeGraph indexes. A named volume: a host bind mount (on Windows
-      # especially) makes CodeGraph indexing ~10x slower.
-      - repos:/data/repos
-    # extra_hosts:
-    #   - "host.docker.internal:host-gateway"   # for DECIDER_URL=http://host.docker.internal:<port>
     ports:
       # Localhost only by default: in production a TLS reverse proxy on this host forwards to it.
       # BIND_ADDRESS=0.0.0.0 exposes it directly (e.g. to test from another machine on a trusted network).
@@ -69,6 +95,45 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Runs the background jobs (app/worker.py). Applies the schema at start-up, like the API.
+  worker:
+    image: ${SERVER_IMAGE:-ticket-tracker-server}
+    build:
+      context: .
+    command: celery -A app.worker worker --loglevel INFO --concurrency ${WORKER_CONCURRENCY:-3}
+    environment:
+      <<: [*app-env, *app-secrets]
+    # `default` for db and redis, `decider` to score issues (the only service besides the decider on it).
+    networks: [default, decider]
+    volumes:
+      # Repo clones, retriever caches and CodeGraph indexes. A named volume: a host bind mount (on Windows
+      # especially) makes CodeGraph indexing ~10x slower.
+      - repos:/data/repos
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"   # for DECIDER_URL=http://host.docker.internal:<port>
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Enqueues the periodic jobs at their intervals. Run exactly one. Its schedule state lives in /tmp (writable by
+  # the image's `app` user) and is rebuilt on every start.
+  beat:
+    image: ${SERVER_IMAGE:-ticket-tracker-server}
+    build:
+      context: .
+    command: ["celery", "-A", "app.worker", "beat", "--loglevel", "INFO", "-s", "/tmp/celerybeat-schedule"]
+    environment:
+      <<: *app-env      # no secrets
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
   # Strands Decider, the local decision model that scores issues. Built from the decider repo's own Dockerfile
   # at a pinned commit, fetched by Docker straight from GitHub (no clone needed). To build from a local clone
@@ -77,9 +142,12 @@ services:
   # The first start downloads ~4.8 GB of weights into the `hf` volume, then warms up (~1 min on GPU, ~6.5 min on
   # CPU); /health fails until then. Needs ~10 GB RAM on CPU or ~4.2 GB VRAM on GPU. One issue takes ~40 s on
   # CPU and ~1 s on GPU.
-  # No ports: the decider has no authentication, so it is reachable only by `api` on the compose network.
+  # The decider has no authentication. On its own network, `decider`, shared only with `worker` (which scores
+  # issues): not on `default`, so api, beat, db and redis can't reach it, nor it them. Its port is published on
+  # localhost only (below).
   decider:
     profiles: ["estimates"]
+    networks: [decider]
     image: ${DECIDER_IMAGE:-ticket-tracker-decider:c3c8457}
     build:
       context: ${DECIDER_CONTEXT:-https://github.com/strands-labs/strands-decider.git#c3c845782095b31d438963ac2afcdfe41b49f757}
@@ -108,6 +176,10 @@ services:
       # Localhost only by default: in production a TLS reverse proxy on this host forwards to it.
       # BIND_ADDRESS=0.0.0.0 exposes it directly (e.g. to test from another machine on a trusted network).
       - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
+
+networks:
+  # Only decider and worker. Not `internal`: the decider's first start downloads its weights from Hugging Face.
+  decider:
 
 volumes:
   pgdata:

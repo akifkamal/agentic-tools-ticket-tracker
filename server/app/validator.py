@@ -157,16 +157,17 @@ async def collect_pr_signals(pool: ConnectionPool, registry: Registry, http: htt
     return handled
 
 
+def http_client() -> httpx.AsyncClient:
+    """The client of a validation run (the loop, or one worker pass)."""
+    return httpx.AsyncClient(timeout=10, follow_redirects=True)
+
+
 async def run_validator(pool: ConnectionPool, registry: Registry, interval: int,
                         secret_key: str | None = None) -> None:
-    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as http:
+    """The validation loop: `jobs.validate_pass` (the job lock, `validate_due`, then `collect_pr_signals`, each
+       logged when it fails) every `interval` seconds."""
+    from . import jobs  # jobs imports this module
+    async with http_client() as http:
         while True:
-            try:
-                await validate_due(pool, registry, http, secret_key=secret_key)
-            except Exception:  # keep the loop alive; the next pass retries
-                log.exception("ticket validation pass failed")
-            try:
-                await collect_pr_signals(pool, registry, http, secret_key)
-            except Exception:
-                log.exception("PR signals pass failed")
+            await jobs.validate_pass(pool, registry, http, secret_key)
             await asyncio.sleep(interval)

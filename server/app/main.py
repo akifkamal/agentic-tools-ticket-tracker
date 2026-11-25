@@ -9,6 +9,8 @@ import hmac
 import logging
 import math
 import re
+import threading
+import time
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -20,7 +22,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicCredentials, HTTPBearer
 from fastapi.templating import Jinja2Templates
 
-from . import estimates, queries, repos, secrets, trainer, views
+from . import estimates, jobs, queries, repos, secrets, trainer, views
 from .config import Settings, key_id
 from .db import init_schema, make_pool
 from .models import SyncRequest, SyncResponse
@@ -33,6 +35,7 @@ from .validator import run_validator
 
 log = logging.getLogger("ticket_tracker")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+JOB_JOIN_SECONDS = 30  # how long shutdown waits, in all, for in-process background jobs before closing the pool
 
 
 def configure_logging(level: str) -> None:
@@ -89,6 +92,7 @@ FLASH = {
     "enabled": "Estimates enabled.",
     "disabled": "Estimates disabled; the clone was deleted, scores are kept.",
     "disabled-clone-kept": "Estimates disabled, but the clone couldn't be deleted (see the server log).",
+    "disabled-clone-queued": "Estimates disabled; the clone will be deleted by the worker, scores are kept.",
     "token-saved": "Token saved.",
     "token-removed": "Token removed.",
     "budget-saved": "Budgeting saved.",
@@ -96,7 +100,11 @@ FLASH = {
     "admin-budget-saved": "Admin budget saved.",
     "admin-budget-cleared": "Admin budget cleared.",
     "admin-budget-none": "No admin budget to clear.",
-    "retrain-running": "Training is already running for these models; reload this page later to see them.",
+    "retrain-queued": "Retraining queued; reload this page in a minute to see the outcome.",
+}
+# The same for redirects reporting a failure, shown as errors.
+FLASH_ERRORS = {
+    "retrain-failed": "Couldn't queue the retrain: the job queue is unreachable.",
 }
 BUDGET_FIELDS = ("budget_model", "usd_per_mtok", "hourly_rate")
 BUDGET_MAX = 10_000.0      # upper bound for the rate (USD per 1M tokens) and the hourly rate (USD)
@@ -312,23 +320,60 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         await asyncio.to_thread(pool.open, True, 30) # type: ignore
         await asyncio.to_thread(init_schema, pool)  # type: ignore[reportUnknownArgumentType]
         tasks = []
-        if settings.validate_interval > 0:
-            tasks.append(asyncio.create_task(run_validator(pool, registry, settings.validate_interval,
-                                                           settings.secret_key)))
-        if settings.decider_url and settings.score_interval > 0:
-            tasks.append(asyncio.create_task(run_scorer(pool, registry, settings)))
-        if settings.train_check_seconds > 0:
-            tasks.append(asyncio.create_task(run_trainer(pool, settings)))
+        if not settings.worker_mode:  # in worker mode, the Celery worker and beat run the background jobs
+            if settings.validate_interval > 0:
+                tasks.append(asyncio.create_task(run_validator(pool, registry, settings.validate_interval,
+                                                               settings.secret_key)))
+            if settings.decider_url and settings.score_interval > 0:
+                tasks.append(asyncio.create_task(run_scorer(pool, registry, settings)))
+            if settings.train_check_seconds > 0:
+                tasks.append(asyncio.create_task(run_trainer(pool, settings)))
         yield
         for task in tasks:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        await asyncio.to_thread(join_jobs)
         await asyncio.to_thread(pool.close)
+
+    def join_jobs() -> None:
+        """Wait up to `JOB_JOIN_SECONDS` in all for the in-process jobs' threads, so a retrain isn't cut off by the
+           pool closing under it. One still running then is left to fail (its scope shows "never reported back"
+           after `queries.RETRAIN_STALE`)."""
+        deadline = time.monotonic() + JOB_JOIN_SECONDS
+        for thread in list(app.state.job_threads):
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if running := [t.name for t in app.state.job_threads if t.is_alive()]:
+            log.warning("closing the pool with background jobs still running: %s", ", ".join(running))
 
     app = FastAPI(title="Ticket Tracker", lifespan=lifespan)
     app.state.pool, app.state.registry, app.state.settings = pool, registry, settings
     app.state.http_transport = None  # tests swap in an httpx.MockTransport for provider calls
+    app.state.job_threads = set()     # the in-process jobs running, joined at shutdown
+
+    def dispatch(name: str, *args) -> None:
+        """Run job `name` in the background. Worker mode publishes the Celery task (`retrain`, `remove_clone`): a
+           broker error is raised, after a few seconds, so call this in a thread. In-process mode runs
+           `jobs.<name>(pool, settings, *args)` in a daemon thread, which logs a failure and is joined at shutdown
+           (`join_jobs`); only `retrain` comes here, since disabling estimates deletes the clone in the request."""
+        if settings.worker_mode:
+            from . import worker  # lazily: worker imports configure_logging from this module
+            getattr(worker, name).delay(*args)
+            return
+
+        def run():
+            try:
+                getattr(jobs, name)(pool, settings, *args)
+            except Exception:
+                log.exception("background job %s%s failed", name, args)
+            finally:
+                app.state.job_threads.discard(threading.current_thread())
+
+        thread = threading.Thread(target=run, name=f"job-{name}{args}", daemon=True)
+        app.state.job_threads.add(thread)
+        thread.start()
+
+    app.state.dispatch = dispatch  # the routes call it through app.state, so tests can swap it
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
     templates.env.filters.update(TEMPLATE_FILTERS)
 
@@ -560,58 +605,55 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         """What /settings shows besides its flash, for the GET and a 400 alike: the budgeting form, the pooled
            models and every project."""
         return {"budget": global_budget(conn), "models": queries.models_for(conn, None),
-                "projects": project_links(conn)}
+                "retrain_outcome": queries.retrain_outcome(conn, None), "projects": project_links(conn)}
 
     def project_view(conn, project_id: int) -> dict:
         """What a project's settings page shows besides the project and its flash, for the GET and a 400 alike."""
-        return {"budget": project_budget(conn, project_id), "models": queries.models_for(conn, project_id)}
+        return {"budget": project_budget(conn, project_id), "models": queries.models_for(conn, project_id),
+                "retrain_outcome": queries.retrain_outcome(conn, project_id)}
 
     def global_page(request: Request, budget: dict, message: str | None = None, error: str | None = None,
                     status: int = 200, models: list | None = None, invalid: str | None = None,
-                    invalid_field: str | None = None, projects: list | None = None):
+                    invalid_field: str | None = None, projects: list | None = None,
+                    retrain_outcome: dict | None = None):
         """`invalid`: the form a 400 is about (its inputs get aria-invalid), `invalid_field` narrows it to one.
-           `projects`: every project, with `estimable`, so idle ones still have a way to their settings."""
+           `projects`: every project, with `estimable`, so idle ones still have a way to their settings.
+           `retrain_outcome`: the pooled scope's `queries.retrain_outcome`."""
         return templates.TemplateResponse(request, "settings.html", {
             "budget": budget, "projects": projects or [], "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
-            "models": models, "retrain_action": "/settings/retrain", "invalid": invalid,
-            "invalid_field": invalid_field}, status_code=status)
+            "models": models, "retrain_action": "/settings/retrain", "retrain_outcome": retrain_outcome,
+            "invalid": invalid, "invalid_field": invalid_field}, status_code=status)
 
-    def flash(conn, msg: str, project_id: int | None) -> tuple[str | None, str | None]:
-        """(message, error) for a settings page's `msg`: a fixed FLASH text, or with `retrained` the scope's stored
-           "retrain now" outcome (free text, which Jinja escapes)."""
-        if msg == "retrained":
-            outcome = queries.retrain_outcome(conn, project_id)
-            return (outcome["message"], outcome["error"]) if outcome else (None, None)
-        return FLASH.get(msg), None
+    def flash(msg: str) -> tuple[str | None, str | None]:
+        """(message, error) for a settings page's `msg`: fixed texts, so a URL can't put arbitrary text on the page."""
+        return FLASH.get(msg), FLASH_ERRORS.get(msg)
 
     @app.get("/settings", response_class=HTMLResponse)
     def global_settings(request: Request, msg: str = "", _: None = Depends(viewer), conn=Depends(db)):
-        message, error = flash(conn, msg, None)
+        message, error = flash(msg)
         return global_page(request, **global_view(conn), message=message, error=error)
 
     def project_links(conn) -> list[dict]:
         return [{**p, "estimable": estimable(p)} for p in queries.projects(conn)]
 
-    def retrain(conn, project_id: int | None) -> str:
-        """"Retrain now" for one scope (None = pooled): both kinds, forced (the minimum still applies), under the
-           scope's training lock (`trainer.train_scope`). Stores the outcome lines for the settings page and returns
-           its `msg`: `retrained`, or `retrain-running` when the scope is being trained elsewhere."""
-        outcomes = trainer.train_scope(conn, settings, project_id, force=True)
-        if outcomes is None:
-            return "retrain-running"
-        lines, failed = [], []
-        for kind, outcome in outcomes.items():
-            (failed if outcome.status == trainer.ERROR else lines).append(f"{kind} model: {outcome.message}.")
-        queries.save_retrain_outcome(conn, project_id, " ".join(lines) or None, " ".join(failed) or None)
-        conn.commit()
-        return "retrained"
+    async def retrain(project_id: int | None) -> str:
+        """"Retrain now" for one scope (None = pooled): marks it queued (committed), then runs the `retrain` job in
+           the background. Returns the settings page's `msg`: `retrain-queued`, or `retrain-failed` when the job
+           couldn't be queued (the mark is undone, so the page doesn't say "queued")."""
+        queued = await asyncio.to_thread(with_conn, queries.queue_retrain, project_id)
+        try:
+            await asyncio.to_thread(app.state.dispatch, "retrain", project_id)
+        except Exception:  # kombu's OperationalError: the broker is unreachable
+            log.exception("could not queue the retrain of the %s models", trainer.scope_name(project_id))
+            await asyncio.to_thread(with_conn, queries.unqueue_retrain, project_id, queued)
+            return "retrain-failed"
+        return "retrain-queued"
 
-    # Train in a thread (seconds), on a pooled connection held only for the training (no `db` dependency), then
-    # redirect: the outcome is stored, so reloading the page shows it again without training again.
+    # No `db` dependency: publishing to an unreachable broker takes seconds. The job stores its outcome, which the
+    # settings page shows, so reloading it doesn't train again.
     @app.post("/settings/retrain", response_class=HTMLResponse)
     async def retrain_pooled(_: None = Depends(editor)):
-        msg = await asyncio.to_thread(with_conn, retrain, None)
-        return RedirectResponse(f"/settings?msg={msg}", status_code=303)
+        return RedirectResponse(f"/settings?msg={await retrain(None)}", status_code=303)
 
     @app.post("/settings", response_class=HTMLResponse)
     async def save_global_settings(request: Request, _: None = Depends(editor), conn=Depends(db)):
@@ -632,12 +674,15 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
 
     def settings_page(request: Request, project: dict, budget: dict, message: str | None = None,
                       error: str | None = None, status: int = 200, models: list | None = None,
-                      invalid: str | None = None, invalid_field: str | None = None):
-        """`invalid` / `invalid_field` as in `global_page`."""
+                      invalid: str | None = None, invalid_field: str | None = None,
+                      retrain_outcome: dict | None = None):
+        """`invalid` / `invalid_field` as in `global_page`; `retrain_outcome`: the project's
+           `queries.retrain_outcome`."""
         return templates.TemplateResponse(request, "project.html", {
             "project": project, "budget": budget, "message": message, "error": error, "models": models,
             "invalid": invalid, "invalid_field": invalid_field,
             "retrain_action": f"/projects/{project['project_id']}/settings/retrain",
+            "retrain_outcome": retrain_outcome,
             "scan": project["scan_status"] or {},
             "can_edit": bool(settings.dashboard_password), "can_save_token": bool(settings.secret_key),
             "estimable": estimable(project),
@@ -657,33 +702,44 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     def project_settings(request: Request, project_id: int, msg: str = "", _: None = Depends(viewer),
                          conn=Depends(db)):
         project = settings_project(conn, project_id)
-        message, error = flash(conn, msg, project_id)
+        message, error = flash(msg)
         return settings_page(request, project, **project_view(conn, project_id), message=message, error=error)
 
     @app.post("/projects/{project_id}/settings/retrain", response_class=HTMLResponse)
     async def retrain_project(project_id: int, _: None = Depends(editor)):
         await asyncio.to_thread(with_conn, settings_project, project_id)
-        msg = await asyncio.to_thread(with_conn, retrain, project_id)
-        return done(project_id, msg)
+        return done(project_id, await retrain(project_id))
 
     # The POST handlers are async to read the form body; their database calls go through to_thread.
+    # No `db` dependency: in worker mode, publishing the clone's removal can take seconds (an unreachable broker),
+    # so the change is committed on a connection held only for it, and the publish holds none.
     @app.post("/projects/{project_id}/settings/estimates", response_class=HTMLResponse)
-    async def set_estimates(request: Request, project_id: int, _: None = Depends(editor), conn=Depends(db)):
-        project = await asyncio.to_thread(settings_project, conn, project_id)
+    async def set_estimates(request: Request, project_id: int, _: None = Depends(editor)):
         enabled = (await form(request)).get("enabled")
 
-        async def reject(error: str):
-            view = await asyncio.to_thread(project_view, conn, project_id)
-            return settings_page(request, project, **view, error=error, status=400)
+        def apply(conn) -> str | tuple[dict, dict, str]:
+            """Stores the change and returns "ok", or (project, its view, error) for the 400 page."""
+            project = settings_project(conn, project_id)
+            error = ("enabled must be 0 or 1" if enabled not in ("0", "1") else
+                     "Estimates are only available for GitHub projects." if enabled == "1" and not estimable(project)
+                     else None)
+            if error:
+                return project, project_view(conn, project_id), error
+            queries.set_estimates(conn, project_id, enabled == "1")
+            return "ok"
 
-        if enabled not in ("0", "1"):
-            return await reject("enabled must be 0 or 1")
-        if enabled == "1" and not estimable(project):
-            return await reject("Estimates are only available for GitHub projects.")
-        await asyncio.to_thread(queries.set_estimates, conn, project_id, enabled == "1")
-        await asyncio.to_thread(conn.commit)
+        result = await asyncio.to_thread(with_conn, apply)
+        if result != "ok":
+            project, view, error = result
+            return settings_page(request, project, **view, error=error, status=400)
         if enabled == "1":
             return done(project_id, "enabled")
+        if settings.worker_mode:  # the clone is on the worker
+            try:
+                await asyncio.to_thread(app.state.dispatch, "remove_clone", project_id)
+            except Exception:  # the broker is unreachable: the scorer's sweep deletes the clone later
+                log.exception("could not queue the removal of project %s's clone", project_id)
+            return done(project_id, "disabled-clone-queued")
         try:
             await asyncio.to_thread(repos.remove, project_id, settings.score_data_dir)
         except OSError:

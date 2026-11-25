@@ -13,9 +13,130 @@ All three agents write to the same database (`~/.ticket-tracker/usage.db`), so a
 work from every tool. An optional [central server](#central-sync-and-dashboard) collects every developer's
 usage into Postgres, checks tickets against the repo's issues, and shows a team dashboard.
 
+- How it fits together: [Architecture](#architecture)
 - Setting up: [Development setup](#development-setup), [Production deployment](#production-deployment)
 - [gotchas.md](gotchas.md): behaviour that surprises people, and why
 - [recipes.md](recipes.md): step-by-step answers to common tasks (rotate a key, re-send data, add a provider, ...)
+
+## Architecture
+
+### Logical architecture
+
+```mermaid
+flowchart LR
+  subgraph client["Client (each developer machine)"]
+    agents["Claude Code / Codex / OpenCode"]
+    adapters["Adapters<br/>hooks/*.json, opencode/server.js + tui.js"]
+    core["scripts/ticket_tracker.py<br/>ticket gating, usage, cost, budgets"]
+    sqlite[("~/.ticket-tracker/usage.db<br/>SQLite")]
+    syncer["sync (detached process)"]
+    agents -- "hook events (JSON on stdin)" --> adapters --> core
+    core <--> sqlite
+    core -. "starts after a turn" .-> syncer
+    syncer <--> sqlite
+  end
+
+  subgraph server["Central server (server/, optional)"]
+    api["API + dashboard<br/>FastAPI: /api/v1/sync, /, /settings"]
+    pg[("Postgres")]
+    queue[["Job queue<br/>Redis"]]
+    beat["Scheduler<br/>Celery beat"]
+    worker["Worker<br/>Celery: app/jobs.py"]
+    api <--> pg
+    beat -- "periodic jobs" --> queue
+    api -- "retrain now, delete clone" --> queue
+    queue --> worker
+    worker <--> pg
+  end
+
+  github["GitHub API + git"]
+  decider["Decider<br/>local scoring model"]
+
+  syncer -- "POST /api/v1/sync<br/>usage, sessions, budgets" --> api
+  api -- "admin budgets, estimates, repos" --> syncer
+  worker -- "validate tickets, PR signals,<br/>list issues, shallow clones" --> github
+  worker -- "score issues" --> decider
+```
+
+- **Client.** Each agent integration is a thin adapter that feeds hook events to `scripts/ticket_tracker.py`.
+  That script asks for the ticket, records every model call with its tokens and cost in a local SQLite database,
+  and applies budgets. Hooks never use the network: syncing runs in a detached process after a turn, so the
+  agent never waits on the server. All three agents share one database.
+- **Server.** The API takes client syncs, which are idempotent, so resending is safe. It also serves the
+  dashboard and settings pages. Each sync response brings back admin budgets and issue estimates, so clients
+  can use them locally.
+- **Background jobs.** These all run in the worker, from `app/jobs.py`:
+  - ticket validation and PR signals;
+  - issue scoring (clone, index, then the decider);
+  - classifier training, plus the queued "retrain now";
+  - clone deletion.
+
+  Beat schedules the periodic jobs. A Postgres lock per job means a run never overlaps the previous one.
+  Without `CELERY_BROKER_URL`, the API runs the same job functions itself (see
+  [Background jobs](#background-jobs)).
+- **State.** Postgres holds the server's state, including job outcomes. Redis holds only the transient queue.
+
+### Physical architecture
+
+```mermaid
+flowchart TB
+  subgraph dev["Developer machines"]
+    plugin["Agent + plugin<br/>Python 3.8+, SQLite"]
+  end
+
+  subgraph host["Server host (Docker Compose, server/docker-compose.yml)"]
+    proxy["TLS reverse proxy<br/>e.g. Caddy, :443"]
+    subgraph netdefault["network: default"]
+      api["api<br/>uvicorn, 127.0.0.1:8000"]
+      worker["worker<br/>celery worker, concurrency 3"]
+      beat["beat<br/>celery beat"]
+      redis[("redis<br/>redis:7-alpine, no persistence")]
+      db[("db<br/>postgres:16")]
+    end
+    subgraph netdecider["network: decider"]
+      decider["decider<br/>profile 'estimates', CPU or GPU"]
+    end
+    pgdata[/"volume: pgdata"/]
+    repos[/"volume: repos (/data/repos)"/]
+    hf[/"volume: hf (model weights)"/]
+  end
+
+  ext["github.com / GitHub API<br/>huggingface.co (first start)"]
+
+  plugin -- "HTTPS sync" --> proxy --> api
+  api --> db
+  api --> redis
+  beat --> redis
+  worker --> redis
+  worker --> db
+  worker --> decider
+  db --- pgdata
+  worker --- repos
+  decider --- hf
+  worker -- "HTTPS, git" --> ext
+  api -- "HTTPS (token check)" --> ext
+  decider -- "weights download" --> ext
+```
+
+| Container | Image | Runs | Networks | Ports | Volumes |
+|---|---|---|---|---|---|
+| `api` | `ticket-tracker-server` | `uvicorn app.main:app` | default | `127.0.0.1:8000` | - |
+| `worker` | `ticket-tracker-server` | `celery -A app.worker worker` | default, decider | - | `repos` |
+| `beat` | `ticket-tracker-server` | `celery -A app.worker beat` | default | - | - |
+| `redis` | `redis:7-alpine` | broker, no persistence | default | - | - |
+| `db` | `postgres:16` | database | default | - | `pgdata` |
+| `decider` | `ticket-tracker-decider` | scoring model (`estimates` profile) | decider | `127.0.0.1:8080` | `hf` |
+
+- **One image.** `api`, `worker` and `beat` share one image, which includes git and CodeGraph. Only the
+  worker uses git and CodeGraph and mounts `repos`.
+- **What's exposed.** Only the API is published, on localhost, behind the TLS proxy. Postgres and Redis aren't
+  published. The decider is on its own network, which only the worker joins, so the API, Redis and Postgres
+  can't reach it, and it can't reach them. Its `127.0.0.1:8080` port is for local checks only.
+- **Secrets.** `DATABASE_URL`, `GITHUB_TOKEN` and `SECRET_KEY` go to `api` and `worker` only. `beat` needs
+  only the broker URL and the job intervals.
+- **Scaling.** The API runs no jobs in worker mode, so it can be replicated. More workers, or a higher
+  `WORKER_CONCURRENCY`, run more jobs side by side. Run exactly one `beat`.
+- **GPU.** `server/docker-compose.gpu.yml` runs the decider on an NVIDIA GPU, with the rest unchanged.
 
 ## Requirements
 
@@ -179,6 +300,8 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | Env var | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string (set by the compose file) |
+| `CELERY_BROKER_URL` | Redis URL of the job queue, e.g. `redis://redis:6379/0` (set by the compose file). With it, the API runs no background job: the `worker` service runs them and `beat` schedules them. Without it, the API runs every job itself (see [Background jobs](#background-jobs)) |
+| `WORKER_CONCURRENCY` | Compose only: how many jobs the worker runs at once (default `3`, so a long scoring pass doesn't hold up validation or training) |
 | `API_KEYS` | comma-separated `name:key` pairs that clients authenticate with. A client is bound to the key it first synced with, and other keys can't write as it. Once that key is removed from the list, the client's next key takes it over |
 | `GITHUB_TOKEN` | token used to look tickets up. Required for private repos: a fine-grained token with "Issues: read-only" on them ("Pull requests: read-only" too for PR signals) |
 | `DASHBOARD_USER`, `DASHBOARD_PASSWORD` | optional basic auth for the dashboard and the summary API |
@@ -196,11 +319,23 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `SCORE_MAX_REPO_MB` | larger clones are skipped and flagged (default `500`) |
 | `AGENT_TOKEN_BUCKETS` | bucket boundaries for the agent-token question (default `200K,1M,3M,10M`) |
 | `DEFAULT_USD_PER_MTOK` | blended USD per 1M tokens for agent cost when no rate is set or observed (default `3`) |
-| `LOG_LEVEL` | level of the server's own log lines (scoring and validation) in `docker compose logs api` (default `INFO`) |
+| `LOG_LEVEL` | level of the server's own log lines (scoring and validation) in `docker compose logs worker` (or `api` without a worker) (default `INFO`) |
 | `SCORE_DATA_DIR`, `CODEGRAPH_BIN` | where clones live (default `/data/repos`) and the CodeGraph binary (default `codegraph`) |
 | `TRAIN_MIN_TICKETS` | finished tickets a scope needs before its first classifier (default `50`) |
 | `TRAIN_EVERY` | new finished tickets before the next training (default `20`) |
 | `TRAIN_CHECK_SECONDS` | seconds between training checks (default `3600`; `0` turns training off) |
+
+<a id="background-jobs"></a>**Background jobs.** Ticket validation and PR signals, issue scoring, the classifier's training check, "Retrain
+now" and the deletion of a project's clone are background jobs. They run in one of two ways:
+
+- **Worker mode** (`CELERY_BROKER_URL` set; what Compose does). `beat` enqueues the periodic jobs on Redis at
+  their intervals, and `worker` (Celery) runs them. When `beat` starts it queues validate and score at once and train a minute later, then each job runs at its interval. Only
+  the worker clones repos, runs git and CodeGraph, talks to the decider and mounts the `repos` volume, so a long
+  pass never slows the dashboard or `/api/v1/sync`, and an API restart doesn't interrupt it. A job that is
+  still running when its next tick comes skips that tick (a Postgres lock, so this holds across workers). Redis
+  keeps no data: a lost queue is refilled by the next tick.
+- **In-process mode** (unset). The API runs the same jobs in background loops of its own, as in the development
+  setup below; no Redis is needed.
 
 **How clients sync.** Set `sync_url` and `sync_api_key` in the client config (see
 [Configuration](#configuration)). After each turn (in OpenCode, after each model step) and at session end, the
@@ -316,11 +451,14 @@ page and through an API (below).
   own. A review-hours model trains only on tickets with hand-entered review hours and, once active, replaces the
   decider's review hours (the source is shown next to them). A new version is trained on all but the newest 20 %
   (at least 10) and promoted only if its median error on those beats what the estimates would show otherwise;
-  it is then refitted on all of them. The check runs every `TRAIN_CHECK_SECONDS` (hourly; the first one a minute
-  after start-up) and doesn't need the decider. Each settings page (pooled: `/settings`) lists every version with
-  its sizes, both errors and status, and has a "Retrain now" button that trains regardless of `TRAIN_EVERY` (the
-  minimum still applies) and shows the outcome. A scope trains in one place at a time: while it is training,
-  "Retrain now" says so and the hourly check skips it. A failed training is listed with its error and never stops
+  it is then refitted on all of them. The check runs every `TRAIN_CHECK_SECONDS` (hourly; the first one a minute after
+  the API starts in-process, or after beat starts with a worker) and doesn't need the decider. Each settings page (pooled: `/settings`) lists every
+  version with its sizes, both errors and status, and has a "Retrain now" button that trains regardless of
+  `TRAIN_EVERY` (the minimum still applies). It queues the training and returns at once: the page says "retrain
+  queued" until the outcome is stored, then shows the outcome with its time (reload to see it); the previous
+  outcome stays shown meanwhile. A retrain that hasn't reported back after 30 minutes (lost with the queue, a
+  killed worker) is shown as such, so you can click again. A scope trains in
+  one place at a time: a retrain that finds it training reports that as its outcome, and the hourly check skips it. A failed training is listed with its error and never stops
   the loop.
 - **Ticket page panels.** Every ticket page shows its current estimate. A finished ticket also shows its baseline
   prediction against actual tokens and cost, predicted against measured review hours, and its merged PRs. When
@@ -454,6 +592,17 @@ python scripts/ticket_tracker.py sync
 
 The environment variables override `~/.ticket-tracker/config.json`, so your real configuration is left alone.
 
+**A worker locally (optional).** The API above runs every job in-process. To try worker mode, start Redis and
+run the worker and beat from `server/` with the same `DATABASE_URL`, and add
+`CELERY_BROKER_URL=redis://localhost:6379/0` to all three (the API included). Celery's default pool doesn't work
+on Windows, so pass `--pool solo` there:
+
+```
+docker run -d --name tt-redis -p 6379:6379 redis:7-alpine
+../.venv/bin/python -m celery -A app.worker worker --loglevel INFO        # Windows: ..\.venv\Scripts\python ... --pool solo
+../.venv/bin/python -m celery -A app.worker beat --loglevel INFO -s ../.venv/celerybeat-schedule   # state file in the git-ignored venv
+```
+
 **Tests** (from the repo root):
 
 ```
@@ -466,11 +615,13 @@ TEST_DATABASE_URL=postgresql://postgres:dev@localhost:55432/postgres \
 ```
 
 Without `TEST_DATABASE_URL` the server's database tests are skipped. With it, they work in a temporary schema
-that is dropped afterwards, so a dev database is safe to use. The validator tests log tracebacks on purpose.
+that is dropped afterwards, so a dev database is safe to use. The validator tests log tracebacks on purpose. No
+Redis is needed: Celery tasks are tested eagerly or with the queue mocked.
 
 ## Production deployment
 
-The supported setup is the Compose stack (Postgres plus the API) on one host, behind a TLS reverse proxy.
+The supported setup is the Compose stack on one host, behind a TLS reverse proxy: Postgres, the API, Redis, and
+the `worker` and `beat` that run the background jobs (see [Background jobs](#background-jobs)).
 
 1. **Create `server/.env`.** It's git-ignored, and Compose reads it automatically.
 
@@ -486,7 +637,7 @@ The supported setup is the Compose stack (Postgres plus the API) on one host, be
    machine its own key, so one can be revoked without affecting the others.
 
 2. **Start it:** `docker compose -f server/docker-compose.yml up -d --build`. The API listens on
-   `127.0.0.1:8000`, and Postgres isn't published at all.
+   `127.0.0.1:8000`, and neither Postgres nor Redis is published.
 
 3. **Put TLS in front.** API keys and dashboard passwords travel in headers, so never expose plain HTTP. For
    example, with Caddy on the same host (which also gets the certificate):
@@ -523,13 +674,17 @@ The supported setup is the Compose stack (Postgres plus the API) on one host, be
 - **Upgrades:** `git pull && docker compose -f server/docker-compose.yml up -d --build`. The schema is created
   with `CREATE ... IF NOT EXISTS` on start, so a release that changes an existing table needs a manual
   migration (see [gotchas.md](gotchas.md)).
-- **Run one API instance.** Each instance runs its own background validator, scorer and trainer. With several
-  replicas, give all but one `VALIDATE_INTERVAL_SECONDS=0`, `SCORE_INTERVAL_SECONDS=0` and `TRAIN_CHECK_SECONDS=0`.
-- **Issue estimates:** the first scoring pass runs when the API starts. While the decider is still downloading or
+- **Run one `beat`.** Each beat enqueues every periodic job. The API runs no job in worker mode, so it can be
+  replicated; more workers (or a higher `WORKER_CONCURRENCY`) run jobs side by side, and a job never overlaps a
+  run of itself. Without `CELERY_BROKER_URL` every API instance runs its own loops: give all but one
+  `VALIDATE_INTERVAL_SECONDS=0`, `SCORE_INTERVAL_SECONDS=0` and `TRAIN_CHECK_SECONDS=0`.
+- **Issue estimates:** the first scoring pass runs when `beat` starts (in-process: when the API starts). While the decider is still downloading or
   warming up, nothing is cloned, the settings page says "decider not ready, retrying", and the scorer tries again
   every `SCORE_RETRY_SECONDS` (5 minutes) until it answers; no restart is needed. Once the weights are
   downloaded, `DECIDER_HF_OFFLINE=1` stops the decider from contacting Hugging Face on each start. Clones and
-  indexes live in the `repos` volume, weights in `hf`. The API runs as a non-root user; a `repos` volume left
+  indexes live in the `repos` volume (mounted on `worker` only), weights in `hf`. The image runs as a non-root user; a `repos` volume left
   by an older, root-run image has to be removed or re-owned (see [gotchas.md](gotchas.md)).
-- **Logs:** `docker compose -f server/docker-compose.yml logs api`. Ticket-check failures are logged there too.
+- **Logs:** `docker compose -f server/docker-compose.yml logs api worker`. The jobs (ticket checks, scoring,
+  training) log in `worker`, requests in `api`. `docker compose ... exec worker celery -A app.worker inspect active`
+  lists the running jobs.
   On a client, look in `~/.ticket-tracker/sync.log` and `errors.log`.

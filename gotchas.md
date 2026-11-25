@@ -87,7 +87,7 @@ time) and they must stay out of estimate-vs-actual comparisons and classifier tr
 redone; a failed late attempt is retried once per pass like any other error.
 
 **CodeGraph telemetry must stay off.** CodeGraph sends usage events by default, and the API container has
-network access for GitHub. The Dockerfile sets `CODEGRAPH_TELEMETRY=0` (and `CODEGRAPH_NO_DAEMON=1`); keep
+network access for GitHub. The Dockerfile (the image of `api`, `worker` and `beat`) sets `CODEGRAPH_TELEMETRY=0` (and `CODEGRAPH_NO_DAEMON=1`); keep
 both if you run the server another way.
 
 **The decider refuses prompts over 4,096 tokens instead of truncating them.** It has no token-count endpoint,
@@ -102,10 +102,25 @@ cloned, each project's status gets a "decider not ready, retrying" note, and the
 error, timeout, 503 after retries) ends the pass the same way, without error rows for the issues left; a bad
 answer or a too-long prompt is still saved as that issue's error.
 
-**The API image runs as a non-root user (`app`, uid 10001).** A fresh `repos` volume inherits `/data/repos`'s
+**The server image runs as a non-root user (`app`, uid 10001).** A fresh `repos` volume inherits `/data/repos`'s
 ownership from the image, but one created by an older, root-run image stays root-owned and every clone fails with
 a permission error. Clones are disposable: `docker compose -f server/docker-compose.yml down`, then `docker volume
 rm <project>_repos`, or `chown -R 10001:10001 /data/repos` in a root shell of the container.
+
+**Every `beat` start queues a first run of each periodic job** (`worker.first_runs` on `beat_init`: validate and
+score at once, train after `START_DELAY_SECONDS`). Beat keeps its last-run times in `/tmp` inside its container, so
+without this a recreated beat would wait a full interval (a day for scoring) before the first pass. Restarting beat
+during a long pass is harmless: the extra run finds the job lock taken and skips.
+
+**A job lock holds one pooled connection for the whole pass.** The periodic jobs' advisory locks are session
+level, so each running pass keeps a connection checked out besides the ones it queries with: up to 3 of the API
+pool's 10 in in-process mode (validate, score and train at once). If that connection is killed while idle (a
+Postgres restart, `idle_session_timeout`, a proxy dropping it), the lock is lost silently and another run can
+start an overlapping pass.
+
+**Celery's default worker pool doesn't run on Windows.** Start a local worker with `--pool solo` (one job at a
+time), or leave `CELERY_BROKER_URL` unset so the API runs the jobs in-process. The Compose worker runs on Linux
+and uses the default pool.
 
 **git and CodeGraph never see the server's environment.** They get an allowlist (`PATH`, `HOME`, locale and temp
 variables, plus `SYSTEMROOT`/`COMSPEC`/`USERPROFILE` on Windows) and their own `GIT_*` / `CODEGRAPH_*` variables, so

@@ -373,16 +373,55 @@ def last_model(conn: psycopg.Connection, kind: str, project_id: int | None, scor
 
 def save_retrain_outcome(conn: psycopg.Connection, project_id: int | None, message: str | None,
                          error: str | None) -> None:
-    """Store a scope's (project_id None = pooled) latest "retrain now" outcome lines."""
-    conn.execute("""INSERT INTO retrain_outcomes (scope, message, error) VALUES (%s, %s, %s)
+    """Store a scope's (project_id None = pooled) latest "retrain now" outcome lines; `queued_at` is kept."""
+    conn.execute("""INSERT INTO retrain_outcomes (scope, message, error, at) VALUES (%s, %s, %s, now())
                     ON CONFLICT (scope) DO UPDATE SET message = EXCLUDED.message, error = EXCLUDED.error,
-                                                      at = now()""", (project_id or 0, message, error))
+                                                      at = EXCLUDED.at""", (project_id or 0, message, error))
+
+
+def queue_retrain(conn: psycopg.Connection, project_id: int | None) -> tuple[datetime | None, datetime]:
+    """Mark a scope's "retrain now" as queued for a worker; the previous outcome stays until the new one is saved.
+       Returns (the previous queued_at, the new one), for `unqueue_retrain`."""
+    previous = conn.execute("SELECT queued_at FROM retrain_outcomes WHERE scope = %s FOR UPDATE",
+                            (project_id or 0,)).fetchone()
+    row = conn.execute("""INSERT INTO retrain_outcomes (scope, queued_at) VALUES (%s, now())
+                          ON CONFLICT (scope) DO UPDATE SET queued_at = EXCLUDED.queued_at
+                          RETURNING queued_at""", (project_id or 0,)).fetchone()
+    return (previous["queued_at"] if previous else None), row["queued_at"]
+
+
+def unqueue_retrain(conn: psycopg.Connection, project_id: int | None, queued: tuple[datetime | None, datetime]) -> None:
+    """Undo `queue_retrain` (the job couldn't be queued): restore the previous queued_at, and drop a row the queue
+       created. Left alone when another retrain was queued, or an outcome saved, since."""
+    previous, ours = queued
+    conn.execute("UPDATE retrain_outcomes SET queued_at = %s WHERE scope = %s AND queued_at = %s",
+                 (previous, project_id or 0, ours))
+    conn.execute("""DELETE FROM retrain_outcomes WHERE scope = %s AND queued_at IS NULL AND at IS NULL
+                    AND message IS NULL AND error IS NULL""", (project_id or 0,))
+
+
+RETRAIN_STALE = timedelta(minutes=30)  # a queued retrain with no outcome after this long never reported back
 
 
 def retrain_outcome(conn: psycopg.Connection, project_id: int | None) -> dict | None:
-    """A scope's latest "retrain now" outcome (message, error, at); None when there was none."""
-    return conn.execute("SELECT message, error, at FROM retrain_outcomes WHERE scope = %s",
-                        (project_id or 0,)).fetchone()
+    """A scope's latest "retrain now" outcome (message, error, at, queued_at, `pending`: queued after the last
+       outcome, or with none yet, within `RETRAIN_STALE`, and `stale`: the same but queued longer ago, e.g. lost
+       with the broker or a killed worker); None when there was none. now() is transaction time, so a queue and an
+       outcome stored in one transaction are not pending."""
+    return conn.execute("""SELECT message, error, at, queued_at, waiting AND queued_at > now() - %(stale)s AS pending,
+                                  waiting AND queued_at <= now() - %(stale)s AS stale
+                           FROM (SELECT *, queued_at IS NOT NULL AND (at IS NULL OR queued_at > at) AS waiting
+                                 FROM retrain_outcomes WHERE scope = %(scope)s) r""",
+                        {"scope": project_id or 0, "stale": RETRAIN_STALE}).fetchone()
+
+
+def claim_retry(conn: psycopg.Connection, name: str, seconds: int) -> bool:
+    """Claim job `name`'s next self-retry, due in `seconds`: True (and `job_state.retry_at` set) unless one is
+       pending already, i.e. its `retry_at` hasn't passed. The caller queues the retry only on True."""
+    return conn.execute("""INSERT INTO job_state (name, retry_at) VALUES (%s, now() + make_interval(secs => %s))
+                           ON CONFLICT (name) DO UPDATE SET retry_at = EXCLUDED.retry_at
+                           WHERE job_state.retry_at IS NULL OR job_state.retry_at <= now()
+                           RETURNING retry_at""", (name, seconds)).fetchone() is not None
 
 
 def models_for(conn: psycopg.Connection, project_id: int | None) -> list[dict]:

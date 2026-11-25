@@ -198,10 +198,23 @@ CREATE TABLE IF NOT EXISTS ticket_admin_budgets (
 );
 
 -- The last "retrain now" outcome per scope (project_id, 0 = pooled): the settings page shows it after the
--- POST/redirect/GET, so a reload doesn't train again.
+-- POST/redirect/GET, so a reload doesn't train again. With workers, `queued_at` is when a retrain was queued and
+-- `at` when its outcome was stored (NULL until the first one): pending while `queued_at` is the later (and
+-- newer than queries.RETRAIN_STALE; older, it never reported back).
 CREATE TABLE IF NOT EXISTS retrain_outcomes (
     scope       integer PRIMARY KEY,
     message     text,
     error       text,
-    at          timestamptz NOT NULL DEFAULT now()
+    at          timestamptz
+);
+ALTER TABLE retrain_outcomes ADD COLUMN IF NOT EXISTS queued_at timestamptz;
+ALTER TABLE retrain_outcomes ALTER COLUMN at DROP NOT NULL;
+ALTER TABLE retrain_outcomes ALTER COLUMN at DROP DEFAULT;
+
+-- Per background job state shared by the workers (worker mode): `retry_at` is when the job's pending self-retry
+-- runs (the score job, while the decider isn't ready). One retry at a time: a run claims it only once it is due
+-- (queries.claim_retry), so retries queued by overlapping runs don't pile up.
+CREATE TABLE IF NOT EXISTS job_state (
+    name        text PRIMARY KEY,
+    retry_at    timestamptz
 );

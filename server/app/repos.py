@@ -91,7 +91,10 @@ def size_mb(project_id: int, data_dir: str | Path) -> float:
 
 
 def remove(project_id: int, data_dir: str | Path) -> None:
-    """Delete the clone, its CodeGraph index and its retriever cache; a no-op when they are already gone."""
+    """Delete the clone, its CodeGraph index and its retriever cache; a no-op when they are already gone. A
+       `project_id` that isn't a positive int is refused (ValueError): `Path(data_dir) / "/"` is the root."""
+    if not isinstance(project_id, int) or isinstance(project_id, bool) or project_id < 1:
+        raise ValueError(f"not a project id: {project_id!r}")
     dest = clone_dir(project_id, data_dir)
     remove_tree(dest)
     cache_path(dest).unlink(missing_ok=True)

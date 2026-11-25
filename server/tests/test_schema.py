@@ -1,5 +1,6 @@
 """Schema tests. Need a Postgres at TEST_DATABASE_URL; each test works in its own schema, dropped afterwards."""
 import os
+import threading
 import unittest
 import uuid
 
@@ -142,6 +143,56 @@ class SchemaTest(unittest.TestCase):
                 conn.execute(event, (client, "e1", "user"))
             with self.assertRaises(psycopg.errors.CheckViolation):
                 conn.execute(event, (client, "e2", "guess"))
+
+    def test_retrain_outcomes_can_be_queued(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            # A table from before queueing (`at` NOT NULL with a default) is migrated.
+            conn.execute("CREATE TABLE retrain_outcomes (scope integer PRIMARY KEY, message text, error text, "
+                         "at timestamptz NOT NULL DEFAULT now())")
+            conn.execute("INSERT INTO retrain_outcomes (scope, message) VALUES (0, 'old')")
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            self.assertEqual(self.columns(conn, "retrain_outcomes"), {"scope", "message", "error", "at", "queued_at"})
+            self.assertEqual(conn.execute("SELECT message, queued_at FROM retrain_outcomes").fetchone(),
+                             ("old", None))
+            conn.execute("INSERT INTO retrain_outcomes (scope, queued_at) VALUES (1, now())")
+            self.assertIsNone(conn.execute("SELECT at FROM retrain_outcomes WHERE scope = 1").fetchone()[0])
+
+    def init_schema_pool(self):
+        from app.db import make_pool
+        pool = make_pool(self.url)
+        pool.open(True, 30)
+        self.addCleanup(pool.close)
+        return pool
+
+    def test_init_schema_twice(self):
+        from app.db import init_schema
+        pool = self.init_schema_pool()
+        init_schema(pool)
+        init_schema(pool)
+        with pool.connection() as conn:
+            self.assertIn("queued_at", {r["column_name"] for r in conn.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = %s "
+                "AND table_name = 'retrain_outcomes'", (self.schema,))})
+
+    def test_concurrent_init_schema(self):
+        # The API and the workers start together: both apply the schema to an empty database.
+        from app.db import init_schema
+        pools = [self.init_schema_pool() for _ in range(4)]
+        errors = []
+
+        def run(pool):
+            try:
+                init_schema(pool)
+            except Exception as e:      # noqa: BLE001 - collected and asserted below
+                errors.append(e)
+
+        threads = [threading.Thread(target=run, args=(p,)) for p in pools]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

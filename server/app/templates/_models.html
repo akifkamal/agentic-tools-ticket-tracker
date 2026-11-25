@@ -1,5 +1,7 @@
 {# The classifier model list and "retrain now", shared by /settings (pooled) and the project settings page. `models`
-   comes from queries.models_for (None: not loaded, the section is left out), `retrain_action` from main.py. #}
+   comes from queries.models_for (None: not loaded, the section is left out), `retrain_action` from main.py,
+   `retrain_outcome` (the scope's last "retrain now": queued or stale, and its last outcome) from
+   queries.retrain_outcome. #}
 {% if models is not none %}
 <section id="models">
 <h2>{{ title }}</h2>
@@ -36,6 +38,17 @@
   <form method="post" action="{{ retrain_action }}" data-busy style="margin-top:10px">
     <button type="submit">retrain now</button>
   </form>
+  {% endif %}
+  {% set r = retrain_outcome %}
+  {% if r and r.pending %}
+  <p class="comment" role="status">retrain queued at {{ r.queued_at.strftime("%Y-%m-%d %H:%M UTC") }}; reload to see the outcome</p>
+  {% elif r and r.stale %}
+  <p class="comment" role="status">the queued retrain never reported back; try again</p>
+  {% endif %}
+  {% if r and r.at %}
+  {% set at = r.at.strftime("%Y-%m-%d %H:%M UTC") %}
+  {% if r.message %}<p class="comment">last retrain at {{ at }}: {{ r.message }}</p>{% endif %}
+  {% if r.error %}<p class="notice err">error: {{ r.error }} (retrain at {{ at }})</p>{% endif %}
   {% endif %}
 </div>
 {% if models %}

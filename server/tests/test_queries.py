@@ -474,5 +474,88 @@ class SettingsTest(DbCase):
         self.assertEqual([r["pr_number"] for r in queries.ticket_prs(self.conn, self.ticket)], [5, 7])
 
 
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class RetrainOutcomeTest(DbCase):
+    def test_queued_then_finished(self):
+        self.assertIsNone(queries.retrain_outcome(self.conn, self.project))
+        queries.queue_retrain(self.conn, self.project)
+        row = queries.retrain_outcome(self.conn, self.project)
+        self.assertEqual((row["message"], row["error"], row["at"]), (None, None, None))
+        self.assertIsNotNone(row["queued_at"])
+        self.assertTrue(row["pending"])
+        queries.save_retrain_outcome(self.conn, self.project, "tokens model: promoted.", None)
+        done = queries.retrain_outcome(self.conn, self.project)
+        self.assertEqual(done["message"], "tokens model: promoted.")
+        self.assertEqual(done["queued_at"], row["queued_at"])      # the outcome keeps when it was queued
+        self.assertIsNotNone(done["at"])
+        self.assertFalse(done["pending"])
+        # Queued again: pending, and the previous outcome is kept until the new one arrives.
+        queries.queue_retrain(self.conn, self.project)
+        again = queries.retrain_outcome(self.conn, self.project)
+        self.assertTrue(again["pending"])
+        self.assertEqual((again["message"], again["at"]), (done["message"], done["at"]))
+
+    def test_outcome_without_queue_and_scopes(self):
+        queries.save_retrain_outcome(self.conn, None, None, "boom")
+        row = queries.retrain_outcome(self.conn, None)
+        self.assertEqual(row["error"], "boom")
+        self.assertIsNone(row["queued_at"])
+        self.assertFalse(row["pending"])
+        queries.queue_retrain(self.conn, None)
+        self.assertTrue(queries.retrain_outcome(self.conn, None)["pending"])
+        self.assertIsNone(queries.retrain_outcome(self.conn, self.project))   # pooled is its own scope
+
+    def test_queue_and_save_in_one_transaction_is_not_pending(self):
+        with self.conn.transaction():
+            queries.queue_retrain(self.conn, self.project)
+            queries.save_retrain_outcome(self.conn, self.project, "done", None)
+        self.assertFalse(queries.retrain_outcome(self.conn, self.project)["pending"])
+
+    def test_unqueue_restores_the_previous_state(self):
+        # A row the queue created goes away; an earlier outcome and queued_at come back.
+        queries.unqueue_retrain(self.conn, self.project, queries.queue_retrain(self.conn, self.project))
+        self.assertIsNone(queries.retrain_outcome(self.conn, self.project))
+        queries.queue_retrain(self.conn, None)
+        queries.save_retrain_outcome(self.conn, None, "done", None)
+        before = queries.retrain_outcome(self.conn, None)
+        queries.unqueue_retrain(self.conn, None, queries.queue_retrain(self.conn, None))
+        self.assertEqual(queries.retrain_outcome(self.conn, None), before)
+        # Queued again meanwhile: that newer queue is kept.
+        queued = queries.queue_retrain(self.conn, None)
+        newer = queries.queue_retrain(self.conn, None)[1]
+        queries.unqueue_retrain(self.conn, None, queued)
+        self.assertEqual(queries.retrain_outcome(self.conn, None)["queued_at"], newer)
+
+    def test_a_queue_older_than_the_stale_limit_is_stale_not_pending(self):
+        self.assertEqual(queries.RETRAIN_STALE, timedelta(minutes=30))
+        queries.queue_retrain(self.conn, self.project)
+        row = queries.retrain_outcome(self.conn, self.project)
+        self.assertEqual((row["pending"], row["stale"]), (True, False))
+        self.conn.execute("UPDATE retrain_outcomes SET queued_at = now() - interval '31 minutes' WHERE scope = %s",
+                          (self.project,))
+        row = queries.retrain_outcome(self.conn, self.project)
+        self.assertEqual((row["pending"], row["stale"]), (False, True))
+        # An outcome newer than the queue: neither
+        queries.save_retrain_outcome(self.conn, self.project, "done", None)
+        row = queries.retrain_outcome(self.conn, self.project)
+        self.assertEqual((row["pending"], row["stale"]), (False, False))
+        # Never queued: neither
+        queries.save_retrain_outcome(self.conn, None, "done", None)
+        row = queries.retrain_outcome(self.conn, None)
+        self.assertEqual((row["pending"], row["stale"]), (False, False))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ClaimRetryTest(DbCase):
+    def test_one_claim_until_it_is_due(self):
+        self.assertTrue(queries.claim_retry(self.conn, "score", 300))
+        self.assertFalse(queries.claim_retry(self.conn, "score", 300))
+        self.assertTrue(queries.claim_retry(self.conn, "other", 300))      # per job name
+        self.conn.execute("UPDATE job_state SET retry_at = now() WHERE name = 'score'")
+        self.assertTrue(queries.claim_retry(self.conn, "score", 300))
+        left = self.conn.execute("SELECT retry_at - now() AS left FROM job_state WHERE name = 'score'").fetchone()
+        self.assertAlmostEqual(left["left"].total_seconds(), 300, delta=5)
+
+
 if __name__ == "__main__":
     unittest.main()

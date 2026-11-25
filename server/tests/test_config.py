@@ -66,5 +66,17 @@ class SettingsTest(unittest.TestCase):
                 parse_token_buckets(bad)
 
 
+    def test_broker_url(self):
+        for env in ({}, {"CELERY_BROKER_URL": ""}):
+            with mock.patch.dict(os.environ, env, clear=True):
+                s = Settings.from_env()
+            self.assertIsNone(s.broker_url)
+            self.assertFalse(s.worker_mode)
+        with mock.patch.dict(os.environ, {"CELERY_BROKER_URL": "redis://redis:6379/0"}, clear=True):
+            s = Settings.from_env()
+        self.assertEqual(s.broker_url, "redis://redis:6379/0")
+        self.assertTrue(s.worker_mode)
+
+
 if __name__ == "__main__":
     unittest.main()

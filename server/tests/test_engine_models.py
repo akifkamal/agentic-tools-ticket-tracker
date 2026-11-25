@@ -2,13 +2,16 @@
 the model lists and the "retrain now" actions. Need a Postgres at TEST_DATABASE_URL (see test_api)."""
 import json
 import re
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import sklearn
+from kombu.exceptions import OperationalError
 
-from app import classifier, queries, trainer
+from app import classifier, jobs, queries, trainer
 from app.questions import question_set
 from tests.test_api import SAME_ORIGIN, TEST_DB, EstimatesCase, answers
 
@@ -166,20 +169,69 @@ class ModelSettingsTest(ModelCase):
         project = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
         self.assertNotIn("<tr data-model=", project)
 
+    def retrain(self, scope):
+        """POST "retrain now" for a scope (None = pooled); returns the redirect."""
+        path = "/settings/retrain" if scope is None else f"/projects/{scope}/settings/retrain"
+        return self.client.post(path, auth=("u", "p"), headers=SAME_ORIGIN, follow_redirects=False)
+
+    def outcome(self, scope):
+        with self.app.state.pool.connection() as conn:
+            return queries.retrain_outcome(conn, scope)
+
+    def wait_outcome(self, scope):
+        """Wait for the in-process retrain thread to store the scope's outcome."""
+        deadline = time.monotonic() + 20
+        while (row := self.outcome(scope)) is None or row["pending"]:
+            self.assertLess(time.monotonic(), deadline, "the retrain outcome was never stored")
+            time.sleep(0.05)
+        return row
+
+    def page(self, scope):
+        path = "/settings" if scope is None else f"/projects/{scope}/settings"
+        resp = self.client.get(path, auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return re.search(r'<section id="models">.*?</section>', resp.text, re.S).group(0)
+
     def test_retrain_below_threshold(self):
-        # POST/redirect/GET: the outcome is stored per scope and shown by the settings page, so a reload doesn't
-        # train again.
-        resp = self.client.post(f"/projects/{self.gh}/settings/retrain", auth=("u", "p"), headers=SAME_ORIGIN,
-                                follow_redirects=False)
+        # POST/redirect/GET: the retrain runs in a thread (in-process mode), its outcome is stored per scope and
+        # shown by the settings page, so a reload doesn't train again.
+        resp = self.retrain(self.gh)
         self.assertEqual(resp.status_code, 303, resp.text)
-        self.assertEqual(resp.headers["location"], f"/projects/{self.gh}/settings?msg=retrained")
-        resp = self.client.get(resp.headers["location"], auth=("u", "p"))
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertIn("tokens model: 0 of 50 finished tickets", resp.text)
-        self.assertIn("review model: 0 of 50 finished tickets with review hours", resp.text)
-        resp = self.client.post("/settings/retrain", auth=("u", "p"), headers=SAME_ORIGIN)
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertIn("training starts at 50", resp.text)
+        self.assertEqual(resp.headers["location"], f"/projects/{self.gh}/settings?msg=retrain-queued")
+        page = self.client.get(resp.headers["location"], auth=("u", "p"))
+        self.assertIn("Retraining queued", page.text)
+        self.wait_outcome(self.gh)
+        models = self.page(self.gh)
+        self.assertIn("tokens model: 0 of 50 finished tickets", models)
+        self.assertIn("review model: 0 of 50 finished tickets with review hours", models)
+        self.assertNotIn("retrain queued", models)
+        self.assertEqual(self.retrain(None).status_code, 303)
+        self.wait_outcome(None)
+        self.assertIn("training starts at 50", self.page(None))
+
+    def test_retrain_returns_before_training_finishes(self):
+        release, started = threading.Event(), threading.Event()
+
+        def slow(conn, settings, kind, project_id, force=False):
+            started.set()
+            release.wait(10)
+            return trainer.Outcome(trainer.BELOW, "done slowly", None)
+
+        with mock.patch("app.jobs.trainer.train_due", slow):
+            try:
+                resp = self.retrain(self.gh)
+                self.assertEqual(resp.status_code, 303)
+                self.assertTrue(started.wait(10))
+                row = self.outcome(self.gh)
+                self.assertTrue(row["pending"])
+                self.assertIsNotNone(row["queued_at"])
+                models = self.page(self.gh)
+                self.assertIn("retrain queued at", models)
+                self.assertIn("reload to see the outcome", models)
+            finally:
+                release.set()
+            self.wait_outcome(self.gh)
+        self.assertIn("done slowly", self.page(self.gh))
 
     def test_retrain_forces_both_kinds_and_escapes_the_outcome(self):
         calls = []
@@ -188,36 +240,91 @@ class ModelSettingsTest(ModelCase):
             calls.append((kind, project_id, force))
             return trainer.Outcome(trainer.ERROR if kind == "review" else trainer.PROMOTED, "<b>v9</b> done", 9)
 
-        with mock.patch("app.main.trainer.train_due", fake):
-            resp = self.client.post(f"/projects/{self.gh}/settings/retrain", auth=("u", "p"),
-                                    headers=SAME_ORIGIN)
-            pooled = self.client.post("/settings/retrain", auth=("u", "p"), headers=SAME_ORIGIN)
+        with mock.patch("app.jobs.trainer.train_due", fake):
+            self.retrain(self.gh)
+            self.wait_outcome(self.gh)
+            self.retrain(None)
+            self.wait_outcome(None)
         self.assertEqual(calls, [("tokens", self.gh, True), ("review", self.gh, True),
                                  ("tokens", None, True), ("review", None, True)])
-        for r in (resp, pooled):
-            self.assertEqual(r.status_code, 200)
-            self.assertIn("&lt;b&gt;v9&lt;/b&gt; done", r.text)
-            self.assertNotIn("<b>v9</b>", r.text)
+        for scope in (self.gh, None):
+            models = self.page(scope)
+            self.assertIn("&lt;b&gt;v9&lt;/b&gt; done", models)
+            self.assertNotIn("<b>v9</b>", models)
+            self.assertIn('class="notice err"', models)    # the failed review model is shown as an error
+            self.assertRegex(models, r"at \d{4}-\d\d-\d\d \d\d:\d\d UTC")
 
     def test_retrain_while_training_says_already_running(self):
         calls = []
-        with mock.patch("app.main.trainer.train_due", lambda *a, **k: calls.append(a)),                 self.app.state.pool.connection() as busy:
-            for scope, path in ((self.gh, f"/projects/{self.gh}/settings/retrain"), (None, "/settings/retrain")):
+        with mock.patch("app.jobs.trainer.train_due", lambda *a, **k: calls.append(a)), \
+                self.app.state.pool.connection() as busy:
+            for scope in (self.gh, None):
                 with trainer.scope_lock(busy, scope) as got:
                     self.assertTrue(got)
-                    resp = self.client.post(path, auth=("u", "p"), headers=SAME_ORIGIN, follow_redirects=False)
+                    resp = self.retrain(scope)
                     self.assertEqual(resp.status_code, 303)
-                    self.assertTrue(resp.headers["location"].endswith("?msg=retrain-running"))
-                    page = self.client.get(resp.headers["location"], auth=("u", "p"))
-                    self.assertEqual(page.status_code, 200)
-                    self.assertIn("Training is already running", page.text)
-                    self.assertNotIn('class="notice err"', page.text)  # a status, not an error
+                    self.assertTrue(resp.headers["location"].endswith("?msg=retrain-queued"))
+                    self.assertEqual(self.wait_outcome(scope)["error"], jobs.BUSY_TEXT)
+                    self.assertIn("already running", self.page(scope))
         self.assertEqual(calls, [])
 
     def test_retrain_outcome_is_per_scope(self):
-        self.client.post("/settings/retrain", auth=("u", "p"), headers=SAME_ORIGIN)
-        page = self.client.get(f"/projects/{self.gh}/settings?msg=retrained", auth=("u", "p")).text
-        self.assertNotIn("training starts at 50", page)       # the pooled outcome isn't the project's
+        self.retrain(None)
+        self.wait_outcome(None)
+        self.assertIsNone(self.outcome(self.gh))
+        models = self.page(self.gh)
+        self.assertNotIn("training starts at 50", models)       # the pooled outcome isn't the project's
+        self.assertNotIn("retrain queued", models)
+
+    def test_retrain_in_worker_mode_publishes_the_task(self):
+        self.app.state.settings.broker_url = "redis://broker:6379/0"
+        from app import worker
+        with mock.patch.object(worker.retrain, "delay") as delay:
+            resp = self.retrain(self.gh)
+        self.assertEqual(resp.headers["location"], f"/projects/{self.gh}/settings?msg=retrain-queued")
+        delay.assert_called_once_with(self.gh)
+        self.assertTrue(self.outcome(self.gh)["pending"])
+        self.assertIn("retrain queued at", self.page(self.gh))
+        # The worker runs the job: the page shows its outcome instead.
+        jobs.retrain(self.app.state.pool, self.app.state.settings, self.gh)
+        models = self.page(self.gh)
+        self.assertIn("tokens model: 0 of 50 finished tickets", models)
+        self.assertNotIn("retrain queued", models)
+        # Queued again: the previous outcome stays shown, with its time, below the queued line
+        with mock.patch.object(worker.retrain, "delay"):
+            self.retrain(self.gh)
+        models = self.page(self.gh)
+        self.assertIn("retrain queued at", models)
+        self.assertIn("last retrain at", models)
+        self.assertIn("tokens model: 0 of 50 finished tickets", models)
+        # A queue that never reported back (lost by the broker, a killed worker) stops saying "queued"
+        with self.app.state.pool.connection() as conn:
+            conn.execute("UPDATE retrain_outcomes SET queued_at = now() - interval '31 minutes', "
+                         "at = now() - interval '40 minutes' WHERE scope = %s", (self.gh,))
+        models = self.page(self.gh)
+        self.assertNotIn("retrain queued at", models)
+        self.assertIn("the queued retrain never reported back; try again", models)
+        self.assertIn("last retrain at", models)
+
+    def test_retrain_with_the_queue_unreachable(self):
+        jobs.retrain(self.app.state.pool, self.app.state.settings, None)    # the pooled scope has an outcome
+        before = self.outcome(None)
+
+        def unreachable(name, *args):
+            raise OperationalError("Error 111 connecting to broker:6379. Connection refused.")
+
+        self.app.state.dispatch = unreachable
+        with self.assertLogs("ticket_tracker", "ERROR"):
+            for scope in (self.gh, None):
+                resp = self.retrain(scope)
+                self.assertEqual(resp.status_code, 303)
+                self.assertTrue(resp.headers["location"].endswith("?msg=retrain-failed"))
+                page = self.client.get(resp.headers["location"], auth=("u", "p")).text
+                self.assertIn('<p class="notice err" role="alert">error: Couldn&#39;t queue the retrain', page)
+                self.assertNotIn("retrain queued", page)
+        self.assertIsNone(self.outcome(self.gh))           # nothing stored for a scope without an outcome
+        self.assertEqual(self.outcome(None), before)       # the earlier outcome is kept, not pending
+        self.assertIn("training starts at 50", self.page(None))
 
     def test_retrain_needs_login_and_same_origin(self):
         for path in (f"/projects/{self.gh}/settings/retrain", "/settings/retrain"):

@@ -14,6 +14,7 @@ from unittest import mock
 import httpx
 import psycopg
 from fastapi.testclient import TestClient
+from kombu.exceptions import OperationalError
 from psycopg.conninfo import make_conninfo
 
 from app import queries, views
@@ -392,6 +393,41 @@ class SettingsTest(SettingsCase):
         with mock.patch("app.main.repos.remove") as remove:
             self.post(self.gh, "estimates", {"enabled": "0"})
         remove.assert_called_once_with(self.gh, self.data_dir)
+
+    def test_disable_in_worker_mode_queues_the_removal(self):
+        # The clone lives on the worker: the API queues its removal instead of deleting it.
+        self.app.state.settings.broker_url = "redis://broker:6379/0"
+        from app import worker
+        with mock.patch("app.main.repos.remove") as remove, mock.patch.object(worker.remove_clone, "delay") as delay:
+            resp, page = self.post(self.gh, "estimates", {"enabled": "0"})
+        self.assertEqual(resp.headers["location"], f"/projects/{self.gh}/settings?msg=disabled-clone-queued")
+        self.assertIn("the clone will be deleted by the worker", page.text)
+        delay.assert_called_once_with(self.gh)
+        remove.assert_not_called()
+        self.assertFalse(self.project(self.gh)["estimates_enabled"])
+        # An unreachable queue doesn't fail the request: the scorer's sweep deletes the clone later.
+        self.post(self.gh, "estimates", {"enabled": "1"})
+        with mock.patch.object(worker.remove_clone, "delay", side_effect=OperationalError("refused")), \
+                self.assertLogs("ticket_tracker", "ERROR"):
+            resp, _ = self.post(self.gh, "estimates", {"enabled": "0"})
+        self.assertEqual(resp.headers["location"], f"/projects/{self.gh}/settings?msg=disabled-clone-queued")
+        self.assertFalse(self.project(self.gh)["estimates_enabled"])
+
+    def test_disable_in_worker_mode_publishes_without_a_connection(self):
+        # Publishing can take seconds (an unreachable broker): the change is committed first, and no pooled
+        # connection is held meanwhile
+        self.app.state.settings.broker_url = "redis://broker:6379/0"
+        pool, seen = self.app.state.pool, []
+
+        def dispatch(name, *args):
+            stats = pool.get_stats()       # before `self.project` takes a connection of its own
+            seen.append((name, args, stats["pool_size"] - stats.get("pool_available", 0),
+                         self.project(self.gh)["estimates_enabled"]))
+
+        self.app.state.dispatch = dispatch
+        resp, _ = self.post(self.gh, "estimates", {"enabled": "0"})
+        self.assertEqual(resp.headers["location"], f"/projects/{self.gh}/settings?msg=disabled-clone-queued")
+        self.assertEqual(seen, [("remove_clone", (self.gh,), 0, False)])
 
     def test_non_github_project_cannot_be_enabled(self):
         resp, _ = self.post(self.other, "estimates", {"enabled": "1"})

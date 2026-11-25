@@ -81,6 +81,12 @@ class Settings:
     train_min_tickets: int = 50
     train_every: int = 20
     train_check_seconds: int = 3600
+    # Celery broker (docs/prd/worker-jobs.md): set, the background passes run in workers instead of the API process.
+    broker_url: str | None = None
+
+    @property
+    def worker_mode(self) -> bool:
+        return bool(self.broker_url)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -108,4 +114,5 @@ class Settings:
             train_min_tickets=int(env.get("TRAIN_MIN_TICKETS") or 50),
             train_every=int(env.get("TRAIN_EVERY") or 20),
             train_check_seconds=int(env.get("TRAIN_CHECK_SECONDS") or 3600),
+            broker_url=env.get("CELERY_BROKER_URL") or None,
         )

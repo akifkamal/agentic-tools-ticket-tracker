@@ -23,12 +23,14 @@ clones and retriever caches of projects that aren't enabled.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import AsyncIterator
 
 import httpx
 from psycopg.types.json import Jsonb
@@ -198,7 +200,7 @@ def _sweep(pool: ConnectionPool, data_dir: str) -> None:
     stale = set()
     for entry in root.iterdir():
         name = entry.name.removesuffix(CACHE_SUFFIX)
-        if name.isascii() and name.isdigit() and int(name) not in enabled:
+        if name.isascii() and name.isdigit() and int(name) >= 1 and int(name) not in enabled:
             stale.add(int(name))
     for project_id in sorted(stale):
         try:
@@ -423,16 +425,20 @@ async def _score_projects(pool: ConnectionPool, registry: Registry, decider: Dec
     summary["projects"] = len(projects)
 
 
-async def run_scorer(pool: ConnectionPool, registry: Registry, settings: Settings) -> None:
+@contextlib.asynccontextmanager
+async def clients(settings: Settings) -> AsyncIterator[tuple[httpx.AsyncClient, Decider]]:
+    """The GitHub client and the decider of a scoring run (the loop, or one worker pass)."""
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as http, \
             httpx.AsyncClient(timeout=DECIDER_TIMEOUT) as decider_http:
-        decider = Decider(settings.decider_url or "", decider_http, model=settings.decider_model,
-                          timeout=DECIDER_TIMEOUT)
+        yield http, Decider(settings.decider_url or "", decider_http, model=settings.decider_model,
+                            timeout=DECIDER_TIMEOUT)
+
+
+async def run_scorer(pool: ConnectionPool, registry: Registry, settings: Settings) -> None:
+    """The scoring loop: `jobs.score_pass` (the job lock, `score_due`, its log lines), then the next pass after
+       `score_interval`, or `score_retry` while the decider isn't ready."""
+    from . import jobs  # jobs imports this module
+    async with clients(settings) as (http, decider):
         while True:
-            summary: dict = {}
-            try:
-                summary = await score_due(pool, registry, decider, settings, http)
-                log.info("scoring pass: %s", summary)
-            except Exception:  # keep the loop alive; the next pass retries
-                log.exception("issue scoring pass failed")
-            await asyncio.sleep(settings.score_retry if summary.get("retry") else settings.score_interval)
+            summary = await jobs.score_pass(pool, registry, settings, decider, http)
+            await asyncio.sleep(settings.score_retry if summary and summary.get("retry") else settings.score_interval)

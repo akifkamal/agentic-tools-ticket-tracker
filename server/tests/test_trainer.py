@@ -14,6 +14,7 @@ from app import classifier, queries, trainer
 from app.config import Settings
 from app.db import make_pool
 from app.questions import question_set, scorer_version
+from tests import no_job_lock
 from tests.test_queries import CLIENT, DbCase
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -328,7 +329,8 @@ class LoopTest(unittest.TestCase):
                 raise asyncio.CancelledError
 
         async def go():
-            with mock.patch("app.trainer.train_pass", failing), mock.patch("app.trainer.asyncio.sleep", fake_sleep):
+            with mock.patch("app.trainer.train_pass", failing), \
+                    mock.patch("app.trainer.asyncio.sleep", fake_sleep), no_job_lock():
                 await trainer.run_trainer(None, Settings(train_check_seconds=77))
 
         with self.assertLogs("ticket_tracker.trainer", "ERROR"):
@@ -352,7 +354,8 @@ class LoopTest(unittest.TestCase):
             return {}
 
         async def go():
-            with mock.patch("app.trainer.train_pass", slow), mock.patch.object(trainer, "START_DELAY_SECONDS", 0):
+            with mock.patch("app.trainer.train_pass", slow), \
+                    mock.patch.object(trainer, "START_DELAY_SECONDS", 0), no_job_lock():
                 task = asyncio.create_task(trainer.run_trainer(None, Settings(train_check_seconds=77)))
                 await asyncio.to_thread(started.wait, 5)
                 task.cancel()

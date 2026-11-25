@@ -35,12 +35,12 @@ from dataclasses import dataclass
 from typing import Iterator
 
 import psycopg
-from psycopg import pq
 import sklearn
 from psycopg_pool import ConnectionPool
 
 from . import classifier, queries, views
 from .config import Settings
+from .db import advisory_lock
 from .questions import question_set
 from .views import Engine, current_scorer_version
 
@@ -160,21 +160,11 @@ def train_due(conn: psycopg.Connection, settings: Settings, kind: str, project_i
 
 @contextlib.contextmanager
 def scope_lock(conn: psycopg.Connection, project_id: int | None) -> Iterator[bool]:
-    """Try to take the training lock of one scope (project_id None = pooled) on `conn`: a session-level
-       `pg_try_advisory_lock`, so it spans the commits in between and works across processes. Yields whether it was
-       taken (never waits); released on exit. A connection that breaks meanwhile loses the lock with its session."""
+    """Try to take the training lock of one scope (project_id None = pooled) on `conn` (`db.advisory_lock`: session
+       level, never waits). Yields whether it was taken; released on exit."""
     key = (TRAIN_LOCK, -1 if project_id is None else project_id)
-    got = conn.execute("SELECT pg_try_advisory_lock(%s, %s) AS got", key).fetchone()["got"]
-    try:
+    with advisory_lock(conn, key, f"the {scope_name(project_id)} training lock") as got:
         yield got
-    finally:
-        if got:
-            try:
-                if conn.info.transaction_status == pq.TransactionStatus.INERROR:
-                    conn.rollback()
-                conn.execute("SELECT pg_advisory_unlock(%s, %s)", key)
-            except Exception:
-                log.exception("%s: releasing the training lock failed", scope_name(project_id))
 
 
 def busy(project_id: int | None) -> Outcome:
@@ -231,11 +221,13 @@ def train_pass(pool: ConnectionPool, settings: Settings,
     return outcomes
 
 
-async def _pass(pool: ConnectionPool, settings: Settings) -> dict:
-    """`train_pass` in a thread. Cancelled (shutdown), it tells the pass to stop after its current scope and waits
-       for it, so the pass never outlives the pool the lifespan closes next."""
+async def _pass(pool: ConnectionPool, settings: Settings) -> dict | None:
+    """`jobs.train` (the job lock, `train_pass`, its log lines) in a thread. Cancelled (shutdown), it tells the pass
+       to stop after its current scope and waits for it, so the pass never outlives the pool the lifespan closes
+       next."""
+    from . import jobs  # jobs imports this module
     stop = threading.Event()
-    running = asyncio.ensure_future(asyncio.to_thread(train_pass, pool, settings, stop))
+    running = asyncio.ensure_future(asyncio.to_thread(jobs.train, pool, settings, stop))
     try:
         return await asyncio.shield(running)
     except asyncio.CancelledError:
@@ -247,15 +239,8 @@ async def _pass(pool: ConnectionPool, settings: Settings) -> dict:
 
 async def run_trainer(pool: ConnectionPool, settings: Settings) -> None:
     """The training loop: a short delay first (so start-up isn't spent training), then a check every
-       `train_check_seconds`."""
+       `train_check_seconds`. A failing check is logged by `jobs.train`; the next one retries."""
     await asyncio.sleep(min(START_DELAY_SECONDS, settings.train_check_seconds))
     while True:
-        try:
-            outcomes = await _pass(pool, settings)
-            counts: dict[str, int] = {}
-            for outcome in outcomes.values():
-                counts[outcome.status] = counts.get(outcome.status, 0) + 1
-            log.info("training check: %s", counts)
-        except Exception:  # keep the loop alive; the next check retries
-            log.exception("training check failed")
+        await _pass(pool, settings)
         await asyncio.sleep(settings.train_check_seconds)

@@ -24,7 +24,7 @@ from app.providers import Registry
 from app.providers.github import GitHub
 from app.repos import remove_tree
 from app.secrets import encrypt
-from tests import drop_app_log_handler
+from tests import drop_app_log_handler, no_job_lock
 from tests.test_repos import bare_and_work, copy_tree, git
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -640,7 +640,8 @@ class RunScorerTest(unittest.TestCase):
             sleeps.append(seconds)
 
         async def go():
-            with mock.patch("app.scorer.score_due", fake_score_due), mock.patch("app.scorer.asyncio.sleep", fake_sleep):
+            with mock.patch("app.scorer.score_due", fake_score_due), \
+                    mock.patch("app.scorer.asyncio.sleep", fake_sleep), no_job_lock():
                 await scorer.run_scorer(None, Registry([]), Settings(decider_url="http://decider", score_interval=86400,
                                                                      score_retry=300))
 
@@ -658,7 +659,8 @@ class RunScorerTest(unittest.TestCase):
             raise RuntimeError("boom")
 
         async def go():
-            with mock.patch("app.scorer.score_due", failing), mock.patch("app.scorer.asyncio.sleep", return_value=None):
+            with mock.patch("app.scorer.score_due", failing), \
+                    mock.patch("app.scorer.asyncio.sleep", return_value=None), no_job_lock():
                 await scorer.run_scorer(None, Registry([]), Settings(decider_url="http://decider", score_interval=1))
 
         with self.assertLogs("ticket_tracker.scorer", "ERROR"):
