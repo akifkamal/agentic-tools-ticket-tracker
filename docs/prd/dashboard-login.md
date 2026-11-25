@@ -1,7 +1,7 @@
 # PRD: Dashboard login and logout pages
 
 Status: L/S/A/O/D shipped (plan in `docs/archive/plan-dashboard-login.md`, 2026-11-24); R (login throttling) shipped, plan in
-`docs/plan.md`.
+`docs/archive/plan-login-throttle.md`.
 
 ## Problem
 
