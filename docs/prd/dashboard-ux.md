@@ -73,6 +73,9 @@ Each criterion is pass/fail and, where it can be, checked by a test on the rende
 - **C3 Narrower tables.** Dashboard: Ticket, Title, Status, Sessions, Turns, Calls, Total tokens, Est. cost (the
   token breakdown stays on the ticket page; Turns counts top-level sessions only, see `delivery-trends.md`). Estimates: Ticket, Title, Budget, Agent tier, Expected tokens, Agent cost,
   Net saving, Flags; the remaining figures are in a per-row `<details>` ("more") or on the ticket page.
+- **C3a Activity flow panel** (added 2026-11-24, `activity-flow.md`). Between the tiles and "cost by ticket", only
+  when the range has usage: the people → agents → models → tickets graph, its replay controls, and a `<details>`
+  table with the same figures (A4/A7: nothing chart-only).
 - **C4 Sticky headers work.** Long tables keep their header row visible while scrolling (the scroll container
   is the table wrapper, with a max height, or the wrapper no longer clips vertically).
 - **C5 One hourly-rate prompt.** When no hourly rate is set, the estimates table cells show `—`; the hourly rate

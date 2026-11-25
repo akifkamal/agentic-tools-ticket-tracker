@@ -35,6 +35,65 @@
 </div>
 
 {% if rows %}
+{# Activity flow (docs/prd/activity-flow.md): people -> agents -> models -> tickets, replayed over the period by
+   the script in the scripts block, from the embedded flow-data. The table under it is the same data as text. #}
+{% set flow_top = [10, flow.people | length] | min %}
+{% set known_agents = ("claude", "codex", "opencode") %}
+<h2>activity flow</h2>
+<div class="panel flow-panel">
+  <div class="flow-scroll">
+    <canvas id="flowChart" role="img" aria-label="{{ flow.summary }}"></canvas>
+  </div>
+  <div class="flow-controls">
+    <button type="button" id="flow-play">play</button>
+    <label>speed
+      <select id="flow-speed" aria-label="Replay speed">
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="3">3×</option>
+      </select>
+    </label>
+    <div class="flow-scrubber">
+      <input type="range" id="flow-scrub" min="0" max="{{ flow.buckets }}" step="any" value="{{ flow.buckets }}" aria-label="Replay position">
+      <div class="flow-dates"><span class="flow-date">{{ flow.start }}</span><span class="flow-date">{{ flow.end }}</span></div>
+    </div>
+    <span class="flow-clock" id="flow-clock">{{ flow.end }} end (UTC)</span>
+    <label>top N people
+      <input type="number" id="flow-top" min="1" max="{{ flow.people | length }}" value="{{ flow_top }}">
+    </label>
+  </div>
+  <div class="flow-foot">
+    <ul class="flow-legend" aria-label="Agents">
+      {% for a in flow.agents %}<li><span class="swatch agent-{{ a.id if a.id in known_agents else 'other' }}" aria-hidden="true"></span>{{ a.label }}</li>{% endfor %}
+    </ul>
+    <a id="flow-open" class="flow-open" hidden>open ticket</a>
+  </div>
+  <details class="flow-table">
+    <summary>tokens and cost as a table</summary>
+    <div class="table-wrap">
+    <table>
+      <caption class="sr-only">Tokens and estimated cost per person, agent and model</caption>
+      <thead><tr><th>Kind</th><th>Name</th><th class="num">Calls</th><th class="num">Tokens</th><th class="num">Est. cost</th></tr></thead>
+      <tbody class="flow-rows" id="flow-people-rows">
+        {% for n in flow.people[:flow_top] %}
+        <tr><td>person</td><td>{{ n.label }}</td><td class="num">{{ n.calls }}</td><td class="num">{{ n.tokens | tokens }}</td><td class="num">{{ n.cost | usd }}</td></tr>
+        {% endfor %}
+        {% set rest = flow.people[flow_top:] %}
+        {% if rest %}
+        <tr><td>person</td><td>other ({{ rest | length }})</td><td class="num">{{ rest | sum(attribute="calls") }}</td><td class="num">{{ rest | sum(attribute="tokens") | tokens }}</td><td class="num">{{ rest | sum(attribute="cost") | usd }}</td></tr>
+        {% endif %}
+      </tbody>
+      <tbody class="flow-rows">
+        {% for kind, nodes in (("agent", flow.agents), ("model", flow.models)) %}{% for n in nodes %}
+        <tr><td>{{ kind }}</td><td>{{ n.label }}</td><td class="num">{{ n.calls }}</td><td class="num">{{ n.tokens | tokens }}</td><td class="num">{{ n.cost | usd }}</td></tr>
+        {% endfor %}{% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </details>
+  <script type="application/json" id="flow-data">{{ flow | tojson }}</script>
+</div>
+
 <h2>cost by ticket · top {{ chart.labels | length }}</h2>
 <div class="panel"><div class="chart-box"><canvas id="costChart" role="img" aria-label="{{ chart.summary }}"></canvas></div></div>
 
@@ -113,5 +172,6 @@
     },
   }); }
 </script>
+<script>{% include "_flow.js" %}</script>
 {% endif %}
 {% endblock %}

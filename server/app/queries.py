@@ -8,6 +8,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from . import auth, estimates
+from .activity import ACTIVITY_BUCKETS
 
 TOKENS = "u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens"
 
@@ -97,6 +98,27 @@ def by_ticket(conn: psycopg.Connection, f: Filters) -> list[dict]:
             LEFT JOIN ss ON ss.project_id = u.project_id AND ss.ticket_id IS NOT DISTINCT FROM u.ticket_id
             GROUP BY p.project_id, t.ticket_id, ss.turns
             ORDER BY p.repo, cost DESC, tokens DESC""", f.params()).fetchall()
+
+
+def activity(conn: psycopg.Connection, f: Filters) -> list[dict]:
+    """The filtered usage summed per time bucket, person, agent, model and ticket (docs/prd/activity-flow.md, D1):
+       `bucket` (0..ACTIVITY_BUCKETS-1, equal slices of `f`'s range), `user_name`, `host`, `agent`, `model`,
+       `ticket_id`, `ticket`, `repo`, `calls`, `tokens`, `cost`. Ticket-less usage keeps its project's `repo`;
+       `activity.graph` merges it into one node."""
+    params = f.params()
+    step = (params["end"] - params["start"]).total_seconds() / ACTIVITY_BUCKETS  # > 0: the range is >= 1 day
+    return conn.execute(
+        f"""SELECT LEAST(%(last)s, floor(extract(epoch FROM u.recorded_at - %(start)s) / %(step)s))::int AS bucket,
+                   c.user_name, c.host, u.agent, u.model, u.ticket_id, t.ticket, p.repo,
+                   COUNT(*) AS calls, COALESCE(SUM({TOKENS}), 0)::bigint AS tokens,
+                   COALESCE(SUM(u.cost_usd), 0)::double precision AS cost
+            FROM usage u
+            JOIN clients c ON c.client_id = u.client_id
+            JOIN projects p ON p.project_id = u.project_id
+            LEFT JOIN tickets t ON t.ticket_id = u.ticket_id
+            WHERE {WHERE}
+            GROUP BY 1, c.user_name, c.host, u.agent, u.model, u.ticket_id, t.ticket, p.repo
+            ORDER BY 1""", {**params, "step": step, "last": ACTIVITY_BUCKETS - 1}).fetchall()
 
 
 def projects(conn: psycopg.Connection) -> list[dict]:

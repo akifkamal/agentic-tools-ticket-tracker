@@ -21,6 +21,7 @@
     --accent: #4ade80; --accent-soft: rgba(74, 222, 128, 0.14); --glow: rgba(74, 222, 128, 0.25); --link: #67e8f9;
     --on-fill: #000000;
     --ok: #4ade80; --bad: #f87171; --warn: #fbbf24; --neutral: #8b8b8b;
+    --agent-claude: #fb923c; --agent-codex: #67e8f9; --agent-opencode: #c084fc;
     --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   }
   /* The light palette applies when the OS asks for it, unless the theme switch picked dark, and whenever the
@@ -33,6 +34,7 @@
       --accent: #14783a; --accent-soft: rgba(20, 120, 58, 0.12); --glow: transparent; --link: #0e7490;
       --on-fill: #ffffff;
       --ok: #14783a; --bad: #b91c1c; --warn: #92400e; --neutral: #666666;
+      --agent-claude: #c2410c; --agent-codex: #0e7490; --agent-opencode: #7e22ce;
     }
   }
   :root[data-theme="light"] {
@@ -42,6 +44,7 @@
     --accent: #14783a; --accent-soft: rgba(20, 120, 58, 0.12); --glow: transparent; --link: #0e7490;
     --on-fill: #ffffff;
     --ok: #14783a; --bad: #b91c1c; --warn: #92400e; --neutral: #666666;
+    --agent-claude: #c2410c; --agent-codex: #0e7490; --agent-opencode: #7e22ce;
   }
   :root[data-theme="light"] { color-scheme: light; } :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -157,6 +160,38 @@
   .badge[title]:not([title=""]) { cursor: help; text-decoration: underline dotted var(--dim); text-underline-offset: 3px; }
 
   .chart-box { position: relative; height: 340px; }
+
+  /* Activity flow panel (docs/prd/activity-flow.md): the canvas scrolls inside the panel past 900px; controls
+     wrap on narrow screens. Agent colours are non-text (3:1 on --panel); unknown agents use --neutral. */
+  .flow-scroll { position: relative; max-height: 900px; overflow-y: auto; overflow-x: hidden; }
+  .flow-scroll canvas { display: block; width: 100%; min-height: 380px; touch-action: pan-y; }
+  .flow-controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; margin-top: 12px; }
+  .flow-controls label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  .flow-controls input[type=number] { width: 7ch; }
+  .flow-scrubber { display: flex; flex-direction: column; flex: 1 1 220px; min-width: 0; }
+  .flow-scrubber input[type=range] { width: 100%; height: auto; padding: 0; border: 0; background: none;
+                                     accent-color: var(--accent); }
+  .flow-dates { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .flow-clock { color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .flow-foot { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin-top: 10px; }
+  .flow-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; list-style: none;
+                 color: var(--muted); }
+  .swatch { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px;
+            background: var(--neutral); }
+  .swatch.agent-claude { background: var(--agent-claude); } .swatch.agent-codex { background: var(--agent-codex); }
+  .swatch.agent-opencode { background: var(--agent-opencode); }
+  /* The hover/pin tooltip, positioned by the script inside .flow-scroll. */
+  .flow-tip { position: absolute; z-index: 2; pointer-events: none; min-width: 180px; max-width: 280px;
+              padding: 8px 10px; font-size: 12px; background: var(--bg); border: 1px solid var(--line-strong);
+              border-radius: 4px; }
+  .flow-tip[hidden] { display: none; }
+  .flow-tip-head { font-weight: 700; margin-bottom: 2px; overflow-wrap: anywhere; }
+  .flow-tip-row { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); }
+  .flow-tip-row b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right;
+                    overflow-wrap: anywhere; }
+  details.flow-table { margin-top: 12px; }
+  details.flow-table summary { cursor: pointer; color: var(--link); }
+  details.flow-table .table-wrap { margin-top: 8px; }
   .ext { color: var(--muted); margin-left: 2px; }
   /* The estimates table's "more": the rest of a row's estimate as a small two-column list. */
   details.more { display: inline-block; vertical-align: top; }

@@ -206,6 +206,10 @@ scheduler sends anything.
 job object, but some setups don't allow that. A killed sync loses nothing: its rows are still pending, and
 its lock goes stale after 2 minutes.
 
+**A console window flashes on Windows when a process without a console starts Python without hiding it.** The
+OpenCode bridge passes `windowsHide: true` and the background sync uses `CREATE_NO_WINDOW` for that reason; keep
+both when changing how Python is started.
+
 **A rejected row is skipped for good.** If the server rejects a single row as invalid (422), the client
 logs it to `sync.log` and marks it as sent, so it can't block everything after it. Over-long text is
 truncated by the server, not rejected, so this should be rare. A rejection of every request (for example
@@ -238,6 +242,10 @@ old one from `API_KEYS` at the same time (see [recipes.md](recipes.md#rotate-or-
 
 **Once a key is removed, its clients can be claimed by any valid key.** That's what makes rotation work.
 It also means a client's id should be treated like a username: unguessable, but not secret.
+
+**`sync_api_key` is only the key, not the `name:key` pair.** `API_KEYS` on the server holds `name:key`; the
+client's `sync_api_key` (or `TICKET_TRACKER_SYNC_KEY`) gets the part after the colon. Copying the whole pair gives
+`401 invalid API key` in `sync.log`.
 
 **Key names are what the dashboard records.** Use `name:key` pairs. A bare key is named `key-<fingerprint>`,
 which is stable but not readable.

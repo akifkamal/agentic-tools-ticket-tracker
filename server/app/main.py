@@ -22,7 +22,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicCredentials, HTTPBearer
 from fastapi.templating import Jinja2Templates
 
-from . import estimates, jobs, queries, repos, secrets, trainer, views
+from . import activity, estimates, jobs, queries, repos, secrets, trainer, views
 from .auth import (LOGIN_MAX_DELAY_SECONDS, SESSION_COOKIE, client_ip, login_delay, make_session, safe_next,
                    session_key, valid_session, wait_text)
 from .config import Settings, key_id
@@ -210,6 +210,40 @@ def trend_chart(rows: list[dict], start: date, end: date) -> dict:
             summary += f"; first week ({first}) {fmt(a)}, last week ({last}) {fmt(b)}"
         series[metric] = {"p50": p50, "p75": [value(by_week.get(w), "p75") for w in weeks], "summary": summary}
     return {"weeks": [w.isoformat() for w in weeks], "series": series}
+
+
+def _count(n: int, noun: str, plural: str | None = None) -> str:
+    return f"{n} {noun if n == 1 else plural or noun + 's'}"
+
+
+def flow_summary(flow: dict) -> str:
+    """The activity flow canvas's aria-label: the period, how many people, agents, models and tickets (the
+       `(no ticket)` node is "work without a ticket", not a ticket), and the person -> ticket path with the most
+       tokens (summed over every bucket, agent and model)."""
+    tickets = sum(t["ticket_id"] is not None for t in flow["tickets"])
+    untracked = len(flow["tickets"]) > tickets
+    work = " and ".join(([_count(tickets, "ticket")] if tickets or not untracked else [])
+                        + (["work without a ticket"] if untracked else []))
+    text = (f"Activity flow, {flow['start']} to {flow['end']}: {_count(len(flow['people']), 'person', 'people')}, "
+            f"{_count(len(flow['agents']), 'agent')}, {_count(len(flow['models']), 'model')}, {work}")
+    paths: dict[tuple[int, int], int] = {}
+    for _, person, _, _, ticket, tokens, *_ in flow["events"]:
+        paths[person, ticket] = paths.get((person, ticket), 0) + tokens
+    if not paths:
+        return text
+    # most tokens first; ties go to the earlier (bigger) nodes
+    (person, ticket), tokens = min(paths.items(), key=lambda kv: (-kv[1], kv[0]))
+    return (f"{text}; biggest path {flow['people'][person]['label']} → {flow['tickets'][ticket]['label']}, "
+            f"{fmt_tokens(tokens)} tokens")
+
+
+def flow_view(flow: dict, f: queries.Filters) -> dict:
+    """`activity.graph()` output as the dashboard embeds it: each ticket node gets `url` (its ticket page, keeping
+       the filters; None for "(no ticket)") and the whole gets `summary` (the canvas's aria-label)."""
+    query = filter_query(f)
+    tickets = [{**t, "url": None if t["ticket_id"] is None else f"/tickets/{t['ticket_id']}?{query}"}
+               for t in flow["tickets"]]
+    return {**flow, "tickets": tickets, "summary": flow_summary(flow)}
 
 
 TEMPLATE_FILTERS = {"tokens": fmt_tokens, "usd": usd, "number": fmt_number, "source_label": source_label,
@@ -590,9 +624,10 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         if top:
             chart["summary"] = (f"Estimated cost by ticket, top {len(top)}; highest: {chart['labels'][0]} "
                                 f"at {usd(top[0]['cost'])}")
+        flow = flow_view(activity.graph(queries.activity(conn, f), f.start, f.end), f) if rows else None
         return templates.TemplateResponse(request, "dashboard.html", {
             "f": f, "totals": queries.totals(conn, f), "rows": rows, "groups": list(groups.values()), "chart": chart,
-            "projects": queries.projects(conn), "agents": queries.agents(conn)})
+            "flow": flow, "projects": queries.projects(conn), "agents": queries.agents(conn)})
 
     @app.get("/trends", response_class=HTMLResponse)
     def trends(request: Request, _: None = Depends(viewer), f: queries.Filters = Depends(trend_filters),

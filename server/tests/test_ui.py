@@ -1,6 +1,10 @@
 """Dashboard accessibility checks: the templates, their CSS and the shared macros (no DB), and the rendered pages
 (need a Postgres at TEST_DATABASE_URL, see test_api)."""
+import json
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 import uuid
 from datetime import date
@@ -8,7 +12,8 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from app.main import TEMPLATE_FILTERS, duration, error_pct, source_label, trend_chart
+from app.main import (TEMPLATE_FILTERS, duration, error_pct, flow_summary, flow_view, source_label,
+                      trend_chart)
 from app import queries
 from app.config import Settings
 from app.main import create_app
@@ -23,6 +28,7 @@ BASE = (TEMPLATES / "base.html").read_text(encoding="utf-8")
 CLEAN_TEMPLATES = sorted(p.name for p in TEMPLATES.glob("*.html"))
 
 TEXT_TOKENS = ("--text", "--muted", "--link", "--accent", "--ok", "--bad", "--warn", "--neutral")
+AGENT_TOKENS = ("--agent-claude", "--agent-codex", "--agent-opencode")
 
 
 def tokens(block):
@@ -81,6 +87,15 @@ class ThemeTest(unittest.TestCase):
                     self.assertIn(token, palette, f"{theme} {token}")
                     ratio = contrast(palette[token], palette[bg])
                     self.assertGreaterEqual(ratio, 4.5, f"{theme} {token} on {bg}: {ratio:.2f}")
+
+    def test_agent_tokens_reach_non_text_contrast(self):
+        # Activity flow A4: the agent colours are in every palette block (the two light ones still match, see
+        # test_theme_switch) and reach 3:1 on --panel in both themes.
+        for theme, palette in palettes().items():
+            for token in AGENT_TOKENS:
+                self.assertIn(token, palette, f"{theme} {token}")
+                ratio = contrast(palette[token], palette["--panel"])
+                self.assertGreaterEqual(ratio, 3, f"{theme} {token} on --panel: {ratio:.2f}")
 
     def test_light_theme_and_color_scheme_meta(self):
         # E5
@@ -186,6 +201,151 @@ class MarkupTest(unittest.TestCase):
     def test_topbar_links_trends(self):
         # M1: dashboard (crumb) -> trends -> settings.
         self.assertRegex(BASE, r'<a class="nav" href="/trends">trends</a>\s*<a class="nav" href="/settings">settings</a>')
+
+
+FLOW_JS = TEMPLATES / "_flow.js"
+
+
+class FlowScriptTest(unittest.TestCase):
+    """Activity flow P2-P6, A3: the panel's script (templates/_flow.js), checked as text; the animation itself is
+    checked by hand in a browser."""
+
+    def script(self):
+        return FLOW_JS.read_text(encoding="utf-8")
+
+    def test_dashboard_includes_the_script(self):
+        dashboard = (TEMPLATES / "dashboard.html").read_text(encoding="utf-8")
+        self.assertRegex(dashboard, r'<script>\s*\{% include "_flow.js" %\}\s*</script>')
+
+    def test_reads_the_data_and_the_preferences(self):
+        js = self.script()
+        self.assertIn('getElementById("flow-data")', js)
+        self.assertIn("prefers-reduced-motion", js)
+        self.assertIn("prefers-color-scheme", js)
+        self.assertIn('"themechange"', js)
+        self.assertIn("ResizeObserver", js)
+        self.assertIn("devicePixelRatio", js)
+
+    def test_storage_is_wrapped_in_try(self):
+        # Storage that throws (private mode, blocked site data) must not break the panel.
+        js = self.script()
+        lines = [line for line in js.splitlines() if "localStorage" in line]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertRegex(line, r"try\s*\{.*localStorage", line)
+
+    def test_labels_are_outlined_over_the_bands(self):
+        # A label can sit on a band (the replay's fill), so it is stroked with the background to stay readable.
+        js = self.script()
+        self.assertIn("strokeText", js)
+        self.assertIn("text(fit(label, room, !left), x, cy - 6, labelColor, size, align, weight, true);", js)
+
+    def test_no_html_built_from_data(self):
+        # Labels are user-controlled (user names, hosts, models): DOM nodes and textContent only.
+        js = self.script()
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(sink, js)
+
+    def test_plain_javascript(self):
+        # No Jinja inside: the data comes from the flow-data element.
+        js = self.script()
+        for marker in ("{{", "{%", "{#"):
+            self.assertNotIn(marker, js)
+
+    def test_no_debug_hooks(self):
+        js = self.script()
+        self.assertNotIn("__dbg", js)
+        self.assertNotIn("console.", js)
+
+    def test_play_button_swaps_its_text(self):
+        # P4: the button reads "play" or "pause"; aria-pressed on top of a changing name would contradict it.
+        js = self.script()
+        self.assertIn('playBtn.textContent = on ? "pause" : "play"', js)
+        self.assertNotIn("aria-pressed", js)
+
+    def test_known_agents_is_not_an_object_lookup(self):
+        # An agent named "constructor" or "toString" must get the neutral colour, not an inherited property.
+        js = self.script()
+        self.assertRegex(js, r"KNOWN_AGENTS = new Set\(")
+        self.assertIn("KNOWN_AGENTS.has(", js)
+
+    def test_pointer_cancel_and_scrub_drag(self):
+        # P4, P5: a cancelled pointer leaves no half-click; the scrubber follows playback after a drag.
+        js = self.script()
+        self.assertIn('cv.addEventListener("pointercancel"', js)
+        for event in ("pointerdown", "pointerup", "pointercancel", "change"):
+            self.assertIn(f'scrub.addEventListener("{event}"', js)
+        self.assertNotIn("document.activeElement !== scrub", js)
+
+    def test_labels_keep_full_contrast(self):
+        # A dimmed node's label is drawn in --muted at full alpha: muted text at 0.8 alpha falls under 4.5:1 on
+        # --panel (3.5:1 dark, 4.1:1 light), while the tokens themselves are checked at full strength above.
+        js = self.script()
+        self.assertNotIn("dimmed ? 0.8", js)
+        self.assertIn("dimmed ? C.muted : C.text", js)
+
+    def test_canvas_size_limits(self):
+        # Very tall canvases (hundreds of tickets) at high pixel ratios stay inside browser canvas limits.
+        js = self.script()
+        self.assertIn("16384", js)
+        self.assertIn("16e6", js)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_parses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flow.js"
+            path.write_text(self.script(), encoding="utf-8")
+            result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+def flow_node(id, tokens, **extra):
+    return {"id": id, "label": id, "tokens": tokens, "cost": 0.0, "calls": 1, **extra}
+
+
+class FlowViewTest(unittest.TestCase):
+    """Activity flow A1 and the ticket links (D2): the canvas label and the nodes' urls, no DB."""
+
+    def flow(self):
+        return {"start": "2026-11-01", "end": "2026-11-30", "buckets": 240,
+                "people": [flow_node("ann@a", 3000), flow_node("bob@b", 1500)],
+                "agents": [flow_node("claude", 4500)],
+                "models": [flow_node("claude-opus-5-5", 4500)],
+                "tickets": [flow_node("17", 2500, label="acme/widgets #12", ticket_id=17),
+                            flow_node("none", 2000, label="(no ticket)", ticket_id=None)],
+                # ann: 2000 on (no ticket), 1000 on #12; bob: 1500 on #12
+                "events": [[0, 0, 0, 0, 1, 2000, 0.0, 1], [3, 0, 0, 0, 0, 1000, 0.0, 1],
+                           [5, 1, 0, 0, 0, 1500, 0.0, 1]]}
+
+    def test_summary(self):
+        self.assertEqual(flow_summary(self.flow()),
+                         "Activity flow, 2026-11-01 to 2026-11-30: 2 people, 1 agent, 1 model, 1 ticket and "
+                         "work without a ticket; biggest path ann@a → (no ticket), 2.0K tokens")
+
+    def test_summary_sums_the_path_over_buckets(self):
+        flow = self.flow()
+        flow["events"].append([9, 1, 0, 0, 0, 600, 0.0, 1])  # bob on #12: 2100 in all, more than ann's 2000
+        self.assertTrue(flow_summary(flow).endswith("; biggest path bob@b → acme/widgets #12, 2.1K tokens"))
+
+    def test_summary_singular_and_empty(self):
+        flow = self.flow()
+        flow.update(people=flow["people"][:1], tickets=flow["tickets"][:1], events=[])
+        self.assertEqual(flow_summary(flow),
+                         "Activity flow, 2026-11-01 to 2026-11-30: 1 person, 1 agent, 1 model, 1 ticket")
+
+    def test_summary_only_work_without_a_ticket(self):
+        flow = self.flow()
+        flow.update(tickets=flow["tickets"][1:], events=[])
+        self.assertEqual(flow_summary(flow), "Activity flow, 2026-11-01 to 2026-11-30: 2 people, 1 agent, 1 model, "
+                                             "work without a ticket")
+
+    def test_view_adds_ticket_urls_and_summary(self):
+        f = queries.Filters(date(2026, 11, 1), date(2026, 11, 30), 3, "claude")
+        flow = flow_view(self.flow(), f)
+        self.assertEqual(flow["tickets"][0]["url"],
+                         "/tickets/17?start=2026-11-01&end=2026-11-30&project=3&agent=claude")
+        self.assertIsNone(flow["tickets"][1]["url"])
+        self.assertEqual(flow["summary"], flow_summary(self.flow()))
 
 
 def trend_row(week, tickets=1, **values):
@@ -492,11 +652,87 @@ class DashboardPageTest(SettingsCase):
     def test_chart_and_tiles(self):
         # A7, E2
         page = self.page()
-        canvas = re.search(r"<canvas[^>]*>", page).group(0)
+        canvas = re.search(r'<canvas id="costChart"[^>]*>', page).group(0)
         self.assertIn('role="img"', canvas)
         self.assertRegex(canvas, r'aria-label="[^"]*acme/widgets #12[^"]*\$0\.50')
         self.assertEqual(page.count('class="panel tile primary"'), 2)
         self.assertRegex(page, r'class="panel tile primary"><div class="label">Estimated cost')
+
+    def flow_panel(self, page):
+        """The activity flow panel: from its heading to the next h2."""
+        found = re.search(r"<h2>activity flow</h2>(.*?)<h2>", page, re.S)
+        self.assertIsNotNone(found)
+        return found.group(1)
+
+    def test_activity_flow_panel(self):
+        # Activity flow P1, P2, A1, A2: between the tiles and the cost chart, with labelled controls.
+        page = self.page()
+        self.assertLess(page.index('class="tiles"'), page.index("<h2>activity flow</h2>"))
+        self.assertLess(page.index("<h2>activity flow</h2>"), page.index("<h2>cost by ticket"))
+        panel = self.flow_panel(page)
+        canvas = re.search(r'<canvas id="flowChart"[^>]*>', panel).group(0)
+        self.assertIn('role="img"', canvas)
+        self.assertIn('aria-label="Activity flow, 2026-11-01 to 2026-11-30: 1 person, 1 agent, 1 model, '
+                      '2 tickets; biggest path dev@laptop → ', canvas)
+        self.assertRegex(panel, r'<div class="flow-scroll">\s*<canvas id="flowChart"')
+        self.assertRegex(panel, r'<button type="button" id="flow-play"[^>]*>play</button>')
+        speed = re.search(r'<select id="flow-speed"[^>]*>(.*?)</select>', panel, re.S)
+        self.assertIn('aria-label="Replay speed"', speed.group(0))
+        self.assertEqual(re.findall(r"<option[^>]*>([^<]*)</option>", speed.group(1)), ["0.5×", "1×", "3×"])
+        self.assertIn('<option value="1" selected>1×</option>', speed.group(1))
+        self.assertRegex(panel, r'<input type="range" id="flow-scrub"[^>]*aria-label="Replay position"')
+        self.assertIn('<span class="flow-date">2026-11-01</span>', panel)
+        self.assertIn('<span class="flow-date">2026-11-30</span>', panel)
+        self.assertIn('id="flow-clock"', panel)
+        top = re.search(r'<label[^>]*>top N people\s*<input type="number" id="flow-top"[^>]*>', panel)
+        self.assertIsNotNone(top)
+        self.assertIn('min="1"', top.group(0))
+        self.assertIn('max="1"', top.group(0))
+        self.assertIn('value="1"', top.group(0))
+        self.assertRegex(panel, r'<a id="flow-open"[^>]*hidden')
+        self.assertIn('<span class="swatch agent-claude" aria-hidden="true"></span>claude', panel)
+        table = re.search(r'<details[^>]*>.*?<table[^>]*>\s*<caption class="sr-only">([^<]+)</caption>(.*?)</table>',
+                          panel, re.S)
+        self.assertIn("per person, agent and model", table.group(1))
+        for kind, name in (("person", "dev@laptop"), ("agent", "claude"), ("model", "claude-opus-5-5")):
+            self.assertRegex(table.group(2), rf'<td>{kind}</td>\s*<td>{re.escape(name)}</td>\s*'
+                                             r'<td class="num">2</td>\s*<td class="num">4.0K</td>\s*'
+                                             r'<td class="num">\$1.00</td>')
+        self.assertEqual(uncaptioned(page), [])
+
+    def test_activity_flow_data(self):
+        # D3: the data is embedded; ticket links keep the filters.
+        page = self.page(project=str(self.gh), agent="claude")
+        data = re.search(r'<script type="application/json" id="flow-data">(.*?)</script>', page, re.S)
+        flow = json.loads(data.group(1))
+        self.assertEqual([t["label"] for t in flow["tickets"]], ["acme/widgets #12"])
+        with self.app.state.pool.connection() as conn:
+            ticket_id = conn.execute("SELECT ticket_id FROM tickets WHERE ticket = '#12'").fetchone()["ticket_id"]
+        self.assertEqual(flow["tickets"][0]["url"],
+                         f"/tickets/{ticket_id}?start=2026-11-01&end=2026-11-30&project={self.gh}&agent=claude")
+        self.assertTrue(flow["summary"].startswith("Activity flow"))
+        self.assertEqual(sum(e[5] for e in flow["events"]), 2000)
+        self.assertIn('document.getElementById("flow-data")', page)  # the panel's script
+
+    def test_top_people_default_is_at_most_ten(self):
+        # P2: the default is min(10, people); the max is the number of people. Past ten, the table folds the
+        # rest into "other", as the graph does by default.
+        for i in range(11):
+            payload = body(str(uuid.uuid4()), sessions=[session(f"q{i}", "12")],
+                           usage=[usage(f"qu{i}", f"q{i}", "12")])
+            payload["client"]["user"] = f"user{i}"
+            self.sync(payload)
+        panel = self.flow_panel(self.page())
+        top = re.search(r'<input type="number" id="flow-top"[^>]*>', panel).group(0)
+        self.assertIn('max="12"', top)
+        self.assertIn('value="10"', top)
+        self.assertRegex(panel, r'<td>person</td>\s*<td>other \(2\)</td>\s*<td class="num">2</td>')
+
+    def test_no_flow_panel_without_usage(self):
+        page = self.page(start="2025-01-01", end="2025-01-31")
+        self.assertNotIn("activity flow", page)
+        self.assertNotIn("flowChart", page)
+        self.assertNotIn("flow-data", page)
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")

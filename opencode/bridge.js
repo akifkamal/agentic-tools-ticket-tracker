@@ -15,7 +15,9 @@ export function findPython() {
   python = null
   for (const candidate of [process.env.TICKET_TRACKER_PYTHON, "python3", "python", "py"]) {
     if (!candidate) continue
-    const probe = spawnSync(candidate, ["-c", "import sys, sqlite3; sys.exit(0 if sys.version_info >= (3, 8) else 1)"])
+    const probe = spawnSync(candidate, ["-c", "import sys, sqlite3; sys.exit(0 if sys.version_info >= (3, 8) else 1)"], {
+      windowsHide: true,
+    })
     if (probe.status === 0) {
       python = candidate
       break
@@ -31,6 +33,7 @@ export function bridge(kind, payload) {
     input: JSON.stringify(payload),
     encoding: "utf-8",
     timeout: 15_000,
+    windowsHide: true, // OpenCode's service has no console: without this, Windows opens one per call
   })
   try {
     return JSON.parse(run.stdout || "{}")

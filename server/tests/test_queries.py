@@ -55,11 +55,11 @@ class DbCase(unittest.TestCase):
             (ticket or self.ticket, when, error, late, answers and Jsonb(answers))).fetchone()["score_id"]
 
     def use(self, uid, when, session="s1", ticket=None, tokens=0, cost=None, model=None, project=None,
-            subagent=False):
+            subagent=False, agent="claude", client=CLIENT):
         self.conn.execute(
             "INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, recorded_at, "
-            "input_tokens, cost_usd, model, is_subagent) VALUES (%s, %s, %s, 'claude', %s, %s, %s, %s, %s, %s, %s)",
-            (CLIENT, uid, session, project or self.project, ticket or self.ticket, when, tokens, cost, model,
+            "input_tokens, cost_usd, model, is_subagent) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (client, uid, session, agent, project or self.project, ticket or self.ticket, when, tokens, cost, model,
              subagent))
 
 
@@ -409,6 +409,60 @@ class TrendsTest(DbCase):
         self.assertEqual(empty, {"tickets": 0, "turns_p50": None, "tokens_p50": None, "sessions_p50": None,
                                  "hours_p50": None})
         self.assertEqual(queries.ticket_trends(self.conn, queries.Filters.parse("2026-09-01", "2026-09-30")), [])
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ActivityTest(DbCase):
+    """The activity flow's buckets (docs/prd/activity-flow.md, D1)."""
+    NOVEMBER = queries.Filters.parse("2026-11-01", "2026-11-30")  # 30 days: 3-hour buckets
+
+    def rows(self, f=None):
+        return queries.activity(self.conn, f or self.NOVEMBER)
+
+    def test_same_bucket_and_combination_sum(self):
+        self.conn.execute("UPDATE clients SET user_name = 'ana', host = 'lap'")
+        self.use("u1", at(2, 9), tokens=10, cost=0.25, model="m")
+        self.use("u2", at(2, 11), tokens=5, model="m")  # same 3-hour bucket; NULL cost adds nothing
+        self.use("u3", at(2, 12), tokens=1, model="m")  # the next bucket
+        rows = self.rows()
+        self.assertEqual([(r["bucket"], r["calls"], r["tokens"], r["cost"]) for r in rows],
+                         [(11, 2, 15, 0.25), (12, 1, 1, 0.0)])
+        self.assertEqual({k: rows[0][k] for k in ("user_name", "host", "agent", "model", "ticket_id", "ticket",
+                                                   "repo")},
+                         {"user_name": "ana", "host": "lap", "agent": "claude", "model": "m",
+                          "ticket_id": self.ticket, "ticket": "12", "repo": "acme/widgets"})
+
+    def test_range_edges(self):
+        self.use("first", datetime(2026, 11, 1, tzinfo=timezone.utc))
+        self.use("last", datetime(2026, 12, 1, tzinfo=timezone.utc) - timedelta(microseconds=1), session="s2")
+        self.use("after", datetime(2026, 12, 1, tzinfo=timezone.utc), session="s3")
+        self.use("before", datetime(2026, 10, 31, 23, 59, tzinfo=timezone.utc), session="s4")
+        self.assertEqual([(r["bucket"], r["calls"]) for r in self.rows()],
+                         [(0, 1), (queries.ACTIVITY_BUCKETS - 1, 1)])
+        day = self.rows(queries.Filters.parse("2026-11-30", "2026-11-30"))  # one day: 6-minute buckets
+        self.assertEqual([r["bucket"] for r in day], [239])
+
+    def test_groups_and_filters(self):
+        gadgets = self.conn.execute(
+            "INSERT INTO projects (provider, repo) VALUES ('github', 'acme/gadgets') RETURNING project_id"
+        ).fetchone()["project_id"]
+        twelve = self.conn.execute("INSERT INTO tickets (project_id, ticket) VALUES (%s, '12') RETURNING ticket_id",
+                                   (gadgets,)).fetchone()["ticket_id"]
+        self.use("u1", at(2), tokens=1)
+        self.use("u2", at(2), tokens=2, project=gadgets, ticket=twelve)  # same ticket name, another project
+        self.use("u3", at(2), tokens=4, agent="codex")
+        self.conn.execute(
+            "INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, recorded_at, input_tokens) "
+            "VALUES (%s, 'u4', 's1', 'claude', %s, %s, 8)", (CLIENT, gadgets, at(2)))
+        rows = self.rows()
+        self.assertEqual(sorted((r["repo"], r["ticket_id"] or 0, r["agent"], r["tokens"]) for r in rows),
+                         [("acme/gadgets", 0, "claude", 8), ("acme/gadgets", twelve, "claude", 2),
+                          ("acme/widgets", self.ticket, "claude", 1), ("acme/widgets", self.ticket, "codex", 4)])
+        self.assertIsNone(next(r for r in rows if r["ticket_id"] is None)["ticket"])
+        f = queries.Filters.parse("2026-11-01", "2026-11-30", project=str(gadgets))
+        self.assertEqual(sorted(r["tokens"] for r in self.rows(f)), [2, 8])
+        f = queries.Filters.parse("2026-11-01", "2026-11-30", agent="codex")
+        self.assertEqual([r["tokens"] for r in self.rows(f)], [4])
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")

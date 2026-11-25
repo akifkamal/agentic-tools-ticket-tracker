@@ -298,6 +298,14 @@ class TrackerTest(TrackerBase):
         self.assertIn("$0.0123", report)  # agent-reported cost, counted once, back-filled to the ticket
         self.assertIn("claude-sonnet-5-5", report)
 
+    def test_opencode_spawns_hide_their_window(self):
+        # OpenCode's service has no console, so a Python spawn without windowsHide opens one on Windows each call.
+        js = (ROOT / "opencode" / "bridge.js").read_text(encoding="utf-8")
+        calls = re.findall(r"spawnSync\((.*?)\n?\s*\}\)", js, re.S)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn("windowsHide: true", call)
+
 
 def repo_of(remote):
     """'https://github.com/acme/widgets.git' -> 'acme/widgets', as the server's provider registry would."""
