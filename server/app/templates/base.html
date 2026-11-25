@@ -68,10 +68,12 @@
   .dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--line-strong); }
   .dots i:nth-child(1) { background: #ff5f57; } .dots i:nth-child(2) { background: #febc2e; }
   .dots i:nth-child(3) { background: #28c840; }
-  .topbar .path { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* margin-right: the nav links, logout and the theme switch sit together on the right */
+  .topbar .path { margin-right: auto; color: var(--muted); white-space: nowrap; overflow: hidden;
+                  text-overflow: ellipsis; }
   .topbar .path b { color: var(--accent); font-weight: 500; }
   .topbar .path a, .topbar .nav { color: var(--muted); }
-  .topbar .path + .nav { margin-left: auto; }  /* the nav links sit together on the right */
+  .topbar form { margin: 0; }
   .topbar button.theme { height: auto; padding: 0; border: 0; color: var(--muted); background: none; }
   .topbar button.theme:hover { color: var(--text); background: none; text-decoration: underline; }
   main { max-width: 1240px; margin: 0 auto; padding: 28px 16px 56px; }
@@ -167,8 +169,13 @@
 <header class="topbar">
   <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
   <nav class="path" aria-label="Breadcrumb"><b>ticket-tracker</b> ~/{% block crumbs %}<a href="/" aria-current="page">dashboard</a>{% endblock %}</nav>
+  {% block nav %}
   <a class="nav" href="/trends">trends</a>
   <a class="nav" href="/settings">settings</a>
+  {% if request.state.auth == "cookie" %}
+  <form class="logout" method="post" action="/logout"><button class="theme" type="submit">logout</button></form>
+  {% endif %}
+  {% endblock %}
   <button class="theme" id="theme" type="button">theme: auto</button>
 </header>
 <main>

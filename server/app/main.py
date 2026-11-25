@@ -23,6 +23,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicC
 from fastapi.templating import Jinja2Templates
 
 from . import estimates, jobs, queries, repos, secrets, trainer, views
+from .auth import (LOGIN_MAX_DELAY_SECONDS, SESSION_COOKIE, client_ip, login_delay, make_session, safe_next,
+                   session_key, valid_session, wait_text)
 from .config import Settings, key_id
 from .db import init_schema, make_pool
 from .models import SyncRequest, SyncResponse
@@ -34,6 +36,7 @@ from .trainer import run_trainer
 from .validator import run_validator
 
 log = logging.getLogger("ticket_tracker")
+auth_log = logging.getLogger("ticket_tracker.auth")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 JOB_JOIN_SECONDS = 30  # how long shutdown waits, in all, for in-process background jobs before closing the pool
 
@@ -101,6 +104,7 @@ FLASH = {
     "admin-budget-cleared": "Admin budget cleared.",
     "admin-budget-none": "No admin budget to clear.",
     "retrain-queued": "Retraining queued; reload this page in a minute to see the outcome.",
+    "logged-out": "Logged out.",
 }
 # The same for redirects reporting a failure, shown as errors.
 FLASH_ERRORS = {
@@ -293,6 +297,13 @@ def parse_budget(data: dict[str, str]) -> tuple[str | None, float | None, float 
     return (model or None, *rates)
 
 
+def same_origin(request: Request) -> None:
+    """403 unless the Origin (or Referer) is the request's own origin: refuses cross-site form posts."""
+    sent = request.headers.get("origin") or request.headers.get("referer")
+    if origin(sent) != origin(str(request.url)):
+        raise HTTPException(403, "cross-origin request refused")
+
+
 def origin(url: str | None) -> str | None:
     """`scheme://host[:port]` of a URL, or None for anything else (including the literal `null` origin)."""
     parts = urlsplit(url or "")
@@ -391,22 +402,131 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
                     return name, key_id(key)
         raise HTTPException(401, "invalid API key", headers={"WWW-Authenticate": "Bearer"})
 
-    def viewer(creds: HTTPBasicCredentials | None = Depends(HTTPBasic(auto_error=False))) -> None:
-        if not settings.dashboard_password:
-            return
-        if creds and hmac.compare_digest(creds.username.encode(), (settings.dashboard_user or "").encode()) \
-                and hmac.compare_digest(creds.password.encode(), settings.dashboard_password.encode()):
-            return
-        raise HTTPException(401, "login required", headers={"WWW-Authenticate": 'Basic realm="ticket-tracker"'})
+    signing_key = session_key(settings)
+    basic = HTTPBasic(auto_error=False)
 
-    def editor(request: Request, _: None = Depends(viewer)) -> None:
-        """Settings writes: need DASHBOARD_PASSWORD and its login, and a same-origin Origin (or Referer), since
-           the browser resends basic auth on cross-site form posts."""
+    async def basic_creds(request: Request) -> HTTPBasicCredentials | None:
+        """Basic credentials, or None when missing or malformed (HTTPBasic raises a 401 challenge on a malformed
+           header even with auto_error=False, which would bring the browser's dialog back over a valid cookie)."""
+        try:
+            return await basic(request)
+        except HTTPException:
+            return None
+
+    def right_login(user: str, password: str) -> bool:
+        """The dashboard account's credentials, compared in constant time; both compares always run, so a wrong
+           user name takes as long as a wrong password."""
+        user_ok = hmac.compare_digest(user.encode(), (settings.dashboard_user or "").encode())
+        password_ok = hmac.compare_digest(password.encode(), (settings.dashboard_password or "").encode())
+        return user_ok and password_ok
+
+    def login_guard(ip: str, user: str, password: str) -> tuple[bool, int | None]:
+        """A credential attempt (form or basic auth) under the per-IP failed-login delay (R1-R4, R8, R9): (right?,
+           None), or (False, seconds to wait) while the IP is throttled, without checking the credentials or
+           counting the attempt. Blocking: async code calls it in a thread. No database, no throttling; a database
+           error refuses the attempt with 503 (fail closed)."""
+        if pool is None:
+            return right_login(user, password), None
+        try:
+            with pool.connection() as conn:  # one transaction: the IP's lock is held until the outcome is stored
+                queries.lock_login_ip(conn, ip)
+                wait = queries.login_wait(conn, ip)
+                if wait:
+                    return False, wait
+                if right_login(user, password):
+                    queries.clear_login_failures(conn, ip)
+                    return True, None
+                failures, delay = queries.record_login_failure(conn, ip)
+        except Exception:
+            auth_log.exception("failed-login check unavailable for %s", ip)
+            raise HTTPException(503, "login check unavailable") from None
+        if delay >= LOGIN_MAX_DELAY_SECONDS > login_delay(failures - 1):
+            auth_log.warning("login throttled at the cap for %s", ip)  # the IP only, never the user or password
+        return False, None
+
+    def authenticated(request: Request, creds: HTTPBasicCredentials | None = Depends(basic_creds)) -> str | None:
+        """"cookie" or "basic" for a logged-in request, else None (always None without DASHBOARD_PASSWORD);
+           recorded on `request.state.auth` for the templates. A valid cookie never touches the failed-login table
+           (R5); basic credentials go through `login_guard`, with 429 while the IP is throttled (R3)."""
+        request.state.auth = None
+        if not settings.dashboard_password:
+            return None
+        if valid_session(signing_key, request.cookies.get(SESSION_COOKIE), time.time()):
+            request.state.auth = "cookie"
+        elif creds:
+            ok, wait = login_guard(client_ip(request.client), creds.username, creds.password)
+            if wait:
+                raise HTTPException(429, "too many failed logins", headers={"Retry-After": str(wait)})
+            if ok:
+                request.state.auth = "basic"
+        return request.state.auth
+
+    def viewer(request: Request, auth: str | None = Depends(authenticated)) -> None:
+        """HTML pages: without a login, a redirect to the login form (no basic-auth challenge, A1)."""
+        if settings.dashboard_password and auth is None:
+            target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            raise HTTPException(303, "login required", headers={"Location": "/login?" + urlencode({"next": target})})
+
+    def api_viewer(auth: str | None = Depends(authenticated)) -> None:
+        """The JSON API: without a login, 401 with a basic-auth challenge (A2)."""
+        if settings.dashboard_password and auth is None:
+            raise HTTPException(401, "login required", headers={"WWW-Authenticate": 'Basic realm="ticket-tracker"'})
+
+    def editor(request: Request, auth: str | None = Depends(authenticated)) -> None:
+        """Settings writes: need DASHBOARD_PASSWORD and its login (cookie or basic), and a same-origin request,
+           since the browser resends both on cross-site form posts."""
         if not settings.dashboard_password:
             raise HTTPException(403, "settings are read-only: DASHBOARD_PASSWORD is not set")
-        sent = request.headers.get("origin") or request.headers.get("referer")
-        if origin(sent) != origin(str(request.url)):
-            raise HTTPException(403, "cross-origin request refused")
+        if auth is None:
+            raise HTTPException(401, "login required")
+        same_origin(request)
+
+    def login_page(request: Request, next_path: str, user: str = "", message: str | None = None,
+                   error: str | None = None, status: int = 200):
+        request.state.auth = None  # the topbar shows no logout here
+        return templates.TemplateResponse(request, "login.html", {
+            "next": next_path, "user": user, "message": message, "error": error}, status_code=status)
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_form(request: Request, next: str = "", msg: str = ""):
+        """The login form (L1); without a password there is nothing to log in to (L6), and a valid cookie skips it
+           (L7)."""
+        if not settings.dashboard_password:
+            return RedirectResponse("/", status_code=303)
+        if valid_session(signing_key, request.cookies.get(SESSION_COOKIE), time.time()):
+            return RedirectResponse(safe_next(next), status_code=303)
+        return login_page(request, next, message=FLASH.get(msg))
+
+    @app.post("/login", response_class=HTMLResponse)
+    async def login(request: Request):
+        """Right credentials set the browser-session cookie and go to `next` (L2, S3); wrong ones re-render the
+           form with one generic error (L3), and a throttled IP gets the form back with 429 (R3). Same-origin only,
+           so another site can't log a browser in (L5)."""
+        if not settings.dashboard_password:
+            return RedirectResponse("/", status_code=303)
+        same_origin(request)
+        data = await form(request)
+        user, next_path = data.get("user", ""), data.get("next", "")
+        ok, wait = await asyncio.to_thread(login_guard, client_ip(request.client), user, data.get("password", ""))
+        if wait:
+            return login_page(request, next_path, user=user, status=429,
+                              error=f"too many failed logins; try again in {wait_text(wait)}")
+        if not ok:
+            return login_page(request, next_path, user=user, error="wrong user or password", status=401)
+        resp = RedirectResponse(safe_next(next_path), status_code=303)
+        # No max_age / expires: the cookie ends with the browser session (the signature also caps it at 7 days).
+        resp.set_cookie(SESSION_COOKIE, make_session(signing_key, time.time()), path="/", httponly=True,
+                        samesite="lax", secure=request.url.scheme == "https")
+        return resp
+
+    @app.post("/logout")
+    def logout(request: Request):
+        """Clears the cookie (O1). POST only, same-origin, so a link on another site can't log anyone out (O3)."""
+        same_origin(request)
+        resp = RedirectResponse("/login?msg=logged-out", status_code=303)
+        resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax",
+                           secure=request.url.scheme == "https")
+        return resp
 
     def filters(start: str = "", end: str = "", project: str = "", agent: str = "") -> queries.Filters:
         try:
@@ -434,12 +554,12 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
             raise HTTPException(422, f"budget event for unknown session {exc}") from None
 
     @app.get("/api/v1/summary")
-    def summary(_: None = Depends(viewer), f: queries.Filters = Depends(filters), conn=Depends(db)):
+    def summary(_: None = Depends(api_viewer), f: queries.Filters = Depends(filters), conn=Depends(db)):
         return {"start": f.start, "end": f.end, "totals": queries.totals(conn, f),
                 "tickets": queries.by_ticket(conn, f)}
 
     @app.get("/api/v1/estimates")
-    def estimates_api(repo: str, ticket: str = "", _: None = Depends(viewer), conn=Depends(db)):
+    def estimates_api(repo: str, ticket: str = "", _: None = Depends(api_viewer), conn=Depends(db)):
         """Estimates for a repo's open issues, or for one ticket (`42` / `#42`, normalized by the provider). The
            repo matches case-insensitively; a name under several providers resolves to the GitHub project."""
         if not repo.strip():

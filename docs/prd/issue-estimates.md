@@ -99,8 +99,8 @@ midpoints) on the same closed edges as the range. The estimate names the percent
 
 - [ ] A GitHub project can be opted in and out from a project settings page. Opting out stops scanning and deletes
       the clone and index; scores are kept. `unknown` / `local/...` projects cannot be opted in.
-- [ ] Settings writes are only possible when `DASHBOARD_PASSWORD` is set, need the basic-auth login, and reject
-      cross-origin requests. Without a password the dashboard stays read-only.
+- [ ] Settings writes are only possible when `DASHBOARD_PASSWORD` is set, need the dashboard login (session cookie
+      or basic auth), and reject cross-origin requests. Without a password the dashboard stays read-only.
 - [ ] An admin can set, replace and remove a per-project GitHub token. It is write-only (the page shows a hint
       like `ghp_...a1b2` and when it was set), checked on save against `GET /repos/{repo}` with the permissions
       it lacks reported, rejected if it cannot read the repo, encrypted at rest with `SECRET_KEY`, and unavailable

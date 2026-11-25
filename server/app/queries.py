@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import estimates
+from . import auth, estimates
 
 TOKENS = "u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens"
 
@@ -422,6 +422,59 @@ def claim_retry(conn: psycopg.Connection, name: str, seconds: int) -> bool:
                            ON CONFLICT (name) DO UPDATE SET retry_at = EXCLUDED.retry_at
                            WHERE job_state.retry_at IS NULL OR job_state.retry_at <= now()
                            RETURNING retry_at""", (name, seconds)).fetchone() is not None
+
+
+LOGIN_FORGET = timedelta(seconds=auth.LOGIN_FORGET_SECONDS)
+# auth.login_delay in SQL, for a failure count `{f}` (the cap is checked before the power, so no overflow).
+LOGIN_DELAY_SQL = """CASE WHEN {f} < %(free)s THEN 0 WHEN {f} - %(free)s >= %(steps)s THEN %(max)s
+                          ELSE LEAST(power(2, {f} - %(free)s)::integer, %(max)s) END"""
+LOGIN_PARAMS = {"free": auth.LOGIN_FREE_FAILURES, "max": auth.LOGIN_MAX_DELAY_SECONDS,
+                "steps": auth.LOGIN_CAP_STEPS, "forget": LOGIN_FORGET}
+
+
+LOGIN_LOCK = 0x7454_4c67  # first key of the per-IP failed-login advisory lock (the second: hashtext(ip))
+
+
+def lock_login_ip(conn: psycopg.Connection, ip: str) -> None:
+    """Serialise `ip`'s credential attempts until the transaction ends, so a parallel burst can't all pass
+       `login_wait` before the first failure is recorded (R7). Take it first in the guard's transaction."""
+    conn.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))", (LOGIN_LOCK, ip))
+
+
+def login_wait(conn: psycopg.Connection, ip: str) -> int | None:
+    """Whole seconds (>= 1, rounded up) until `ip` may try to log in again, or None when it may now. A row older
+       than the forget window counts as none (docs/prd/dashboard-login.md R2-R4)."""
+    row = conn.execute("""SELECT ceil(extract(epoch FROM next_at - now()))::integer AS wait FROM login_failures
+                          WHERE ip = %(ip)s AND next_at > now() AND last_at > now() - %(forget)s""",
+                       {**LOGIN_PARAMS, "ip": ip}).fetchone()
+    return row["wait"] if row else None
+
+
+def record_login_failure(conn: psycopg.Connection, ip: str) -> tuple[int, int]:
+    """Count a failed login from `ip` in one atomic upsert (R7): back to 1 after the forget window, else one more;
+       `next_at` = now() + the delay for the new count. Then drops every forgotten row, in the same transaction.
+       Returns (the new count, the delay in seconds)."""
+    failures = ("CASE WHEN login_failures.last_at <= now() - %(forget)s THEN 1 "
+                "ELSE login_failures.failures + 1 END")
+    with conn.transaction():
+        row = conn.execute(
+            f"""INSERT INTO login_failures AS login_failures (ip, failures, last_at, next_at)
+                VALUES (%(ip)s, 1, now(), now() + make_interval(secs => {LOGIN_DELAY_SQL.format(f="1")}))
+                ON CONFLICT (ip) DO UPDATE SET
+                    failures = {failures}, last_at = now(),
+                    next_at = now() + make_interval(secs => {LOGIN_DELAY_SQL.format(f=f"({failures})")})
+                RETURNING failures, extract(epoch FROM next_at - last_at)::integer AS delay""",
+            {**LOGIN_PARAMS, "ip": ip}).fetchone()
+        # SKIP LOCKED: rows another IP's attempt holds are left for a later sweep (else two sweeps can deadlock).
+        conn.execute("""DELETE FROM login_failures WHERE ip IN (
+                            SELECT ip FROM login_failures WHERE last_at <= now() - %s FOR UPDATE SKIP LOCKED)""",
+                     (LOGIN_FORGET,))
+    return row["failures"], row["delay"]
+
+
+def clear_login_failures(conn: psycopg.Connection, ip: str) -> None:
+    """Forget `ip`'s failed logins (a successful login, R4)."""
+    conn.execute("DELETE FROM login_failures WHERE ip = %s", (ip,))
 
 
 def models_for(conn: psycopg.Connection, project_id: int | None) -> list[dict]:

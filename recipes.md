@@ -161,7 +161,7 @@ The same totals are available over HTTP: `GET /api/v1/summary?start=2026-11-01&e
 ## Check estimates for a repo
 
 The Estimates view is linked next to each project under the dashboard's filters. For scripts, the API returns
-the same figures (dashboard login):
+the same figures (the dashboard login, as basic auth):
 
 ```
 curl -u "$DASHBOARD_USER:$DASHBOARD_PASSWORD" "https://tracker.example.com/api/v1/estimates?repo=acme/widgets"   | python -c "import json,sys; d=json.load(sys.stdin); [print(i['ticket'], i['net_saving_usd'], i['tokens'] and i['tokens']['source'], i['title']) for i in d['issues']]"

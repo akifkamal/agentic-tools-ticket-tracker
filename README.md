@@ -304,7 +304,7 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `WORKER_CONCURRENCY` | Compose only: how many jobs the worker runs at once (default `3`, so a long scoring pass doesn't hold up validation or training) |
 | `API_KEYS` | comma-separated `name:key` pairs that clients authenticate with. A client is bound to the key it first synced with, and other keys can't write as it. Once that key is removed from the list, the client's next key takes it over |
 | `GITHUB_TOKEN` | token used to look tickets up. Required for private repos: a fine-grained token with "Issues: read-only" on them ("Pull requests: read-only" too for PR signals) |
-| `DASHBOARD_USER`, `DASHBOARD_PASSWORD` | optional basic auth for the dashboard and the summary API |
+| `DASHBOARD_USER`, `DASHBOARD_PASSWORD` | optional login for the dashboard and its JSON API. Pages show a `/login` form that sets a browser-session cookie (dropped when the browser closes, and after 7 days at most; `logout` in the topbar clears it). `/api/v1/summary` and `/api/v1/estimates` also take basic auth (`curl -u`). Changing either value, or `SECRET_KEY`, logs everyone out. Without a password everything is open |
 | `VALIDATE_INTERVAL_SECONDS` | how often the background validator runs (default `60`; `0` turns it off) |
 | `GITHUB_API_URL` | GitHub API base URL (default `https://api.github.com`) |
 | `POSTGRES_PASSWORD` | Compose only: the database password, used when the database volume is first created |
@@ -312,7 +312,7 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `FORWARDED_ALLOW_IPS` | addresses whose `X-Forwarded-*` headers uvicorn trusts. Compose defaults it to localhost and the Docker bridge ranges, which covers a reverse proxy on the same host (see [Production deployment](#production-deployment)) |
 | `DECIDER_URL` | the decider's URL, e.g. `http://decider:8080`. Issue scoring is off without it |
 | `DECIDER_MODEL` | optional model id sent to the decider. By default the one its `/health` reports |
-| `SECRET_KEY` | encrypts per-project tokens. Without it they can't be saved. Must be a long random value |
+| `SECRET_KEY` | encrypts per-project tokens. Without it they can't be saved. Must be a long random value. It also signs dashboard logins, so changing it logs everyone out |
 | `SCORE_INTERVAL_SECONDS` | seconds between scoring passes (default `86400`; `0` turns scoring off) |
 | `SCORE_RETRY_SECONDS` | seconds to the next pass while the decider isn't ready (default `300`) |
 | `SCORE_MAX_ISSUES` | issues scored per pass, across all projects (default `100`) |
@@ -382,8 +382,8 @@ page and through an API (below).
 
 - **Opt-in per project.** The project's settings page (the `settings:` links under the dashboard's filters list
   every GitHub project, with or without usage) shows the last pass, issues scored and the last error. Turning estimates off deletes the clone and keeps the scores.
-  Settings can only be changed when `DASHBOARD_PASSWORD` is set, after logging in, and from the dashboard's own
-  origin.
+  Settings can only be changed when `DASHBOARD_PASSWORD` is set, after logging in (the `/login` page, or basic
+  auth), and from the dashboard's own origin.
 - **Per-project token.** Optional; `GITHUB_TOKEN` is the fallback. A fine-grained token with "Contents:
   read-only" (to clone), "Issues: read-only" and "Pull requests: read-only" (for PR signals). It is
   checked when saved, and the page lists any permission it lacks. It's stored encrypted with `SECRET_KEY` and
@@ -496,7 +496,7 @@ page and through an API (below).
   project) of the request's opted-in GitHub projects, so choosing a ticket shows its estimate and suggested
   budget (see [Commands](#commands)). A ticket is matched in the session's repo once its folder has synced before;
   otherwise by name across repos, and only when exactly one repo has it. `12` and `#12` match.
-- **Estimates API.** `GET /api/v1/estimates?repo=owner/name` (dashboard login) returns the same figures for every
+- **Estimates API.** `GET /api/v1/estimates?repo=owner/name` (dashboard login; scripts use basic auth) returns the same figures for every
   open issue as JSON, sorted by net saving; add `&ticket=42` (or `%2342`) for one ticket, open or not, which for a
   finished ticket also includes `actual` (with `unpriced_calls`, the calls without a cost) and `review`
   (`measured.source` is `hand` or `prs`). An unknown repo or ticket is a 404.
@@ -634,12 +634,21 @@ the `worker` and `beat` that run the background jobs (see [Background jobs](#bac
    ```
 
    Generate each secret with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Give each person or
-   machine its own key, so one can be revoked without affecting the others.
+   machine its own key, so one can be revoked without affecting the others. People log in to the dashboard at
+   `/login` with `DASHBOARD_USER` / `DASHBOARD_PASSWORD`; scripts call the JSON API with basic auth. Failed logins
+   (form or basic auth) slow down per client IP: after two free tries each one waits 1 s, 2 s, 4 s … up to 5
+   minutes (429 meanwhile, even with the right password), reset by a successful login or 15 quiet minutes. Logged-in
+   sessions are never slowed, but teammates logging in from the same IP as a guesser (shared NAT) wait too. A script
+   with a stale password throttles its own host; clear an IP by hand with
+   `DELETE FROM login_failures WHERE ip = '…'`. Throttling keys on the address uvicorn sees, so
+   `FORWARDED_ALLOW_IPS` must trust your proxy, or every request looks like the proxy's. It doesn't stop guessing
+   spread over many IPs, so still keep the password long and random.
 
 2. **Start it:** `docker compose -f server/docker-compose.yml up -d --build`. The API listens on
    `127.0.0.1:8000`, and neither Postgres nor Redis is published.
 
-3. **Put TLS in front.** API keys and dashboard passwords travel in headers, so never expose plain HTTP. For
+3. **Put TLS in front.** API keys, dashboard passwords and login cookies travel in headers, so never expose plain
+   HTTP (the login cookie is marked `Secure` once requests arrive over https). For
    example, with Caddy on the same host (which also gets the certificate):
 
    ```

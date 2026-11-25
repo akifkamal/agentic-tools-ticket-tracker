@@ -557,5 +557,127 @@ class ClaimRetryTest(DbCase):
         self.assertAlmostEqual(left["left"].total_seconds(), 300, delta=5)
 
 
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class LoginFailuresTest(DbCase):
+    """docs/prd/dashboard-login.md R2, R4 and R7."""
+    IP = "203.0.113.7"
+
+    def row(self, ip=IP):
+        return self.conn.execute("SELECT failures, next_at - last_at AS delay FROM login_failures WHERE ip = %s",
+                                 (ip,)).fetchone()
+
+    def age(self, minutes, ip=IP):
+        self.conn.execute("""UPDATE login_failures SET last_at = last_at - make_interval(mins => %s),
+                                                       next_at = next_at - make_interval(mins => %s)
+                             WHERE ip = %s""", (minutes, minutes, ip))
+
+    def test_counting_and_delay(self):
+        self.assertIsNone(queries.login_wait(self.conn, self.IP))
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (1, 0))
+        self.assertEqual(self.row()["failures"], 1)
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (2, 0))
+        self.assertIsNone(queries.login_wait(self.conn, self.IP))
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (3, 1))
+        wait = queries.login_wait(self.conn, self.IP)
+        self.assertIsInstance(wait, int)
+        self.assertTrue(1 <= wait <= 2, wait)
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (4, 2))
+        row = self.row()
+        self.assertEqual((row["failures"], row["delay"].total_seconds()), (4, 2))
+        # Past next_at: allowed again
+        self.conn.execute("UPDATE login_failures SET next_at = now() - interval '1 second'")
+        self.assertIsNone(queries.login_wait(self.conn, self.IP))
+
+    def test_delay_caps(self):
+        # A count far past the cap: 2 ** 38 must not be computed into the delay
+        self.conn.execute("""INSERT INTO login_failures (ip, failures, last_at, next_at)
+                             VALUES (%s, 40, now(), now())""", (self.IP,))
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (41, 300))
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (42, 300))
+        self.assertEqual(queries.login_wait(self.conn, self.IP), 300)
+        self.conn.execute("UPDATE login_failures SET failures = 10")   # the 11th: 2 ** 8
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (11, 256))
+
+    def test_forget_window(self):
+        for _ in range(4):
+            queries.record_login_failure(self.conn, self.IP)
+        self.age(16)
+        # Shift next_at forward again: a forgotten row never throttles, whatever next_at says
+        self.conn.execute("UPDATE login_failures SET next_at = now() + interval '1 minute'")
+        self.assertIsNone(queries.login_wait(self.conn, self.IP))
+        self.assertEqual(queries.record_login_failure(self.conn, self.IP), (1, 0))
+        self.assertEqual(self.row()["failures"], 1)
+
+    def test_clear(self):
+        for _ in range(4):
+            queries.record_login_failure(self.conn, self.IP)
+        queries.record_login_failure(self.conn, "198.51.100.1")
+        queries.clear_login_failures(self.conn, self.IP)
+        self.assertIsNone(self.row())
+        self.assertIsNone(queries.login_wait(self.conn, self.IP))
+        self.assertEqual(self.row("198.51.100.1")["failures"], 1)
+
+    def test_cleanup_of_forgotten_rows(self):
+        queries.record_login_failure(self.conn, "198.51.100.1")
+        queries.record_login_failure(self.conn, "198.51.100.2")
+        self.age(16, "198.51.100.1")
+        self.age(10, "198.51.100.2")
+        queries.record_login_failure(self.conn, self.IP)
+        ips = {r["ip"] for r in self.conn.execute("SELECT ip FROM login_failures")}
+        self.assertEqual(ips, {self.IP, "198.51.100.2"})
+
+    def test_parallel_failures_all_count(self):
+        import threading
+        url = make_conninfo(TEST_DB, options=f"-c search_path={self.schema}")
+        barrier = threading.Barrier(10)
+        errors = []
+
+        def fail():
+            try:
+                with psycopg.connect(url, autocommit=True, row_factory=dict_row) as conn:
+                    barrier.wait()
+                    queries.record_login_failure(conn, self.IP)
+            except Exception as exc:  # reported below; a thread's exception would be lost
+                errors.append(exc)
+
+        threads = [threading.Thread(target=fail) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.row()["failures"], 10)
+
+    def test_parallel_attempts_get_one_check(self):
+        # The guard takes the IP's lock first, so a burst at a throttled IP whose wait just ended gets one
+        # credential check, not one per connection (R7).
+        import threading
+        self.conn.execute("""INSERT INTO login_failures (ip, failures, last_at, next_at)
+                             VALUES (%s, 20, now(), now() - interval '1 second')""", (self.IP,))
+        url = make_conninfo(TEST_DB, options=f"-c search_path={self.schema}")
+        barrier = threading.Barrier(10)
+        checked, errors = [], []
+
+        def attempt():
+            try:
+                with psycopg.connect(url, row_factory=dict_row) as conn:  # one transaction, like the guard
+                    barrier.wait()
+                    queries.lock_login_ip(conn, self.IP)
+                    if queries.login_wait(conn, self.IP) is None:
+                        checked.append(1)
+                        queries.record_login_failure(conn, self.IP)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=attempt) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(checked), 1)
+        self.assertEqual(self.row()["failures"], 21)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -218,3 +218,13 @@ CREATE TABLE IF NOT EXISTS job_state (
     name        text PRIMARY KEY,
     retry_at    timestamptz
 );
+
+-- Failed dashboard logins per client IP (docs/prd/dashboard-login.md R): the next attempt is allowed at `next_at`
+-- (auth.login_delay of `failures`). A row whose `last_at` is older than auth.LOGIN_FORGET_SECONDS counts as none
+-- and is deleted by the next failure (queries.record_login_failure); a successful login deletes the IP's row.
+CREATE TABLE IF NOT EXISTS login_failures (
+    ip          text PRIMARY KEY,
+    failures    integer NOT NULL,
+    last_at     timestamptz NOT NULL,
+    next_at     timestamptz NOT NULL
+);

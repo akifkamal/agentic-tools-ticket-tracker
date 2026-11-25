@@ -10,6 +10,9 @@ from jinja2 import Environment, FileSystemLoader
 
 from app.main import TEMPLATE_FILTERS, duration, error_pct, source_label, trend_chart
 from app import queries
+from app.config import Settings
+from app.main import create_app
+from fastapi.testclient import TestClient
 from tests.test_api import (RAW_TOKEN, SAME_ORIGIN, TEST_DB, EstimatesCase, SettingsCase, answers, body, section,
                             session, usage)
 from tests.test_engine_models import ModelCase
@@ -575,7 +578,8 @@ class TrendsPageTest(SettingsCase):
         self.assertEqual(resp.status_code, 200)
 
     def test_needs_login(self):
-        self.assertEqual(self.client.get("/trends").status_code, 401)
+        resp = self.client.get("/trends", follow_redirects=False)
+        self.assertEqual((resp.status_code, resp.headers["location"]), (303, "/login?next=%2Ftrends"))
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
@@ -892,6 +896,87 @@ class ReadOnlyTableCaptionTest(TableCaptionTest):
             self.assertNotIn("<form", resp.text, path)
             self.assertGreaterEqual(resp.text.count("<table"), 2, path)  # the budget table and the models
             self.assertEqual(uncaptioned(resp.text), [], path)
+
+
+LOGOUT_FORM = re.compile(r'<form[^>]*method="post" action="/logout"[^>]*>\s*<button[^>]*class="theme"[^>]*>logout</button>')
+
+
+class LoginPageTest(unittest.TestCase):
+    """The login page (docs/prd/dashboard-login.md L1, L6, O2); no database needed."""
+
+    def setUp(self):
+        self.client = TestClient(create_app(Settings(api_keys={"k1": "alice"}, dashboard_user="u",
+                                                     dashboard_password="p")))
+
+    def test_fields_labels_and_autocomplete(self):
+        page = self.client.get("/login", params={"next": "/settings"}).text
+        self.assertRegex(page, r'<form[^>]*method="post"[^>]*action="/login"')
+        self.assertIn("<label>user", page)
+        self.assertIn("<label>password", page)
+        self.assertRegex(tag(page, "user"), r'autocomplete="username"')
+        self.assertRegex(tag(page, "password"), r'type="password"')
+        self.assertRegex(tag(page, "password"), r'autocomplete="current-password"')
+        self.assertNotIn("aria-invalid", page)
+        self.assertRegex(page, r'<nav[^>]*aria-label="Breadcrumb">.*<a href="/login" aria-current="page">login</a>')
+        self.assertRegex(page, r'<button type="submit">[^<]*log in')
+        self.assertEqual(uncaptioned(page), [])
+        self.assertNotIn("<table", page)
+
+    def test_no_nav_links_or_logout(self):
+        page = self.client.get("/login").text
+        self.assertNotIn('href="/trends"', page)
+        self.assertNotIn('href="/settings"', page)
+        self.assertNotIn('action="/logout"', page)
+        self.assertIn('id="theme"', page)  # the theme switch stays
+
+    def test_error_marks_both_inputs(self):
+        page = self.client.post("/login", data={"user": "u", "password": "x"}, headers=SAME_ORIGIN).text
+        self.assertIn('<p class="notice err" role="alert">error: wrong user or password</p>', page)
+        self.assertRegex(tag(page, "user"), r'aria-invalid="true"')
+        self.assertRegex(tag(page, "password"), r'aria-invalid="true"')
+
+    def test_flash_is_announced(self):
+        page = self.client.get("/login", params={"msg": "logged-out"}).text
+        self.assertIn('<p class="notice ok" role="status">ok: Logged out.</p>', page)
+        self.assertNotIn("notice", self.client.get("/login", params={"msg": "nope"}).text.split("<main>")[1].split("</main>")[0])
+
+    def test_logout_button_style(self):
+        # O2: the logout button sits after the nav links and looks like the theme switch.
+        self.assertRegex(BASE, re.compile(r'href="/settings">settings</a>.*action="/logout".*id="theme"', re.S))
+        self.assertRegex(BASE, LOGOUT_FORM)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class LogoutButtonTest(SettingsCase):
+    """O2: the topbar's logout button is shown only for a cookie login."""
+
+    def test_cookie_login_shows_logout(self):
+        resp = self.client.post("/login", data={"user": "u", "password": "p", "next": "/settings"},
+                                headers=SAME_ORIGIN, follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+        for path in ("/settings", "/", f"/projects/{self.gh}/settings", "/trends"):
+            page = self.client.get(path)
+            self.assertEqual(page.status_code, 200, path)
+            self.assertRegex(page.text, LOGOUT_FORM, path)
+            self.assertIn('href="/trends"', page.text, path)
+        self.client.post("/logout", headers=SAME_ORIGIN)
+        self.assertEqual(self.client.get("/settings", follow_redirects=False).status_code, 303)
+
+    def test_basic_auth_has_no_logout(self):
+        page = self.client.get("/settings", auth=("u", "p"))
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn('action="/logout"', page.text)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ReadOnlyLogoutButtonTest(SettingsCase):
+    password = None
+
+    def test_no_password_has_no_logout(self):
+        page = self.client.get("/settings")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn('action="/logout"', page.text)
+        self.assertNotIn('href="/login"', page.text)
 
 
 if __name__ == "__main__":

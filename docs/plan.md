@@ -1,111 +1,75 @@
-# Plan: background jobs in a Celery worker
+# Plan: slow down failed logins (exponential delay per IP)
 
-Spec: `docs/prd/worker-jobs.md` (criteria W1-W13). Earlier plans: `docs/archive/`.
+Spec: `docs/prd/dashboard-login.md`, section R (R1-R10). The login itself: `docs/archive/plan-dashboard-login.md`.
 
-Tests: server `unittest`. DB tests need a throwaway Postgres:
-`docker run -d --rm --name tt-test-db -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:16`, then
-`cd server && TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres .venv/Scripts/python -m unittest discover -s tests -t .`
-Celery tests run eagerly (`task_always_eager`) or mock `apply_async`/`delay`; no Redis is needed.
+Tests: `cd server && python -m unittest discover -s tests -t .`. DB tests need
+`TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres`. Throttling needs the database, so its route
+tests go in a new DB-gated `LoginThrottleTest` (`tests/test_api.py`, on `DatabaseCase`). Time-based tests shift
+`next_at` / `last_at` in SQL rather than sleeping.
 
-Server only: no client or sync API change. Schema: one added column (`retrain_outcomes.queued_at`).
+Server only. Schema: one new table. No new dependency.
 
-## Task 1: config + dependencies (done)
+## Task 1: delay function, schema, queries (R2, R4, R7) (done)
 
-- `requirements.txt`: `celery[redis]>=5.4`.
-- `config.py`: `broker_url: str | None` (`CELERY_BROKER_URL`), `worker_concurrency: int = 3` (only read by compose,
-  so it's documented and not stored), and a `worker_mode` property (`bool(broker_url)`).
-- Tests (`test_config.py`): parsed from the env, default None.
+- `auth.py` (pure):
+  - constants `LOGIN_FREE_FAILURES = 3`, `LOGIN_MAX_DELAY_SECONDS = 300`, `LOGIN_FORGET_SECONDS = 900`
+  - `login_delay(failures) -> int`
+  - `client_ip(request_client) -> str` (R6)
+  - `wait_text(seconds) -> str` ("N seconds", or minutes when >= 120)
+- `schema.sql`: `login_failures (ip TEXT PRIMARY KEY, failures INT NOT NULL, last_at TIMESTAMPTZ NOT NULL,
+  next_at TIMESTAMPTZ NOT NULL)`.
+- `queries.py`:
+  - `login_wait(conn, ip) -> int | None`: seconds until the IP may try again, or None. A row older than the forget
+    window counts as none.
+  - `record_login_failure(conn, ip) -> tuple[int, int]`: one upsert, which
+    1. restarts at 1 when `last_at` is past the forget window,
+    2. otherwise adds 1,
+    3. sets `last_at = now()` and `next_at = now() + delay`, with the delay computed in SQL from the same constants
+       (passed as parameters),
 
-## Task 2: shared job functions (`app/jobs.py`) (W4, W8) (done)
+    then deletes forgotten rows. Returns (the new count, the delay in seconds).
+  - `clear_login_failures(conn, ip)`.
+- Tests:
+  - `test_auth.py`: the `login_delay` table (0, 0, 1, 2, 4 … 256, 300, 300), `wait_text`, `client_ip(None)`.
+  - `test_queries.py` (DB): counting and `next_at`, the forget window resets the count, clear, cleanup, and 10
+    parallel failures giving a count of 10.
 
-- `job_lock(conn, name) -> Iterator[bool]`: a session `pg_try_advisory_lock(JOB_LOCK, crc32(name))`, released on
-  exit (same shape as `trainer.scope_lock`; consider moving both onto one helper).
-- `validate(pool, registry, settings)`: one `validate_due` + `collect_pr_signals` (bodies taken from
-  `run_validator`'s loop, each in its own try/log), with its own `httpx.AsyncClient` (sync callers use
-  `asyncio.run`).
-- `score(pool, registry, settings) -> dict`: `score_due` with the clients `run_scorer` builds; returns the summary.
-- `train(pool, settings, stop=None)`: `train_pass` + the counts log line from `run_trainer`.
-- `retrain(pool, settings, project_id)`: moved from `main.retrain`; busy → `save_retrain_outcome(..., error=BUSY_TEXT)`.
-- `remove_clone(settings, project_id)`.
-- Each periodic job returns `None` (logged "<job>: skipped, already running") when `job_lock` isn't taken.
-- `run_validator`, `run_scorer`, `run_trainer` loops call these (in-process mode keeps its behavior and tests).
-- Tests (`test_jobs.py`, DB): lock held by a second connection → skipped; retrain stores outcome; busy scope →
-  error outcome. Existing loop tests stay green.
+## Task 2: wiring into auth (R1, R3, R5, R8, R9) (done)
 
-## Task 3: schema + queries (W9, W11) (done)
+- `main.py`: one `login_guard` helper, shared by `authenticated()` (basic auth) and `POST /login`, run on a
+  short-lived pooled connection:
+  - Before checking credentials: if `login_wait` > 0, the form re-renders with 429 and `wait_text`; basic auth gets
+    `HTTPException(429, headers={"Retry-After": str(seconds)})`.
+  - After a wrong attempt: `record_login_failure`, plus a warning the first time the delay reaches the cap (R9).
+  - After a right one: `clear_login_failures`.
+  - No pool: skip all of this. A database error: 503 (R8).
+  - The cookie path runs first and never calls the guard (R5).
+- `authenticated()` is sync, so it runs in the threadpool and blocking DB calls there are fine. `POST /login` is
+  async, so it calls the guard through `asyncio.to_thread`.
+- Tests: `LoginThrottleTest` (DB):
+  - form and basic failures mixed (R1)
+  - the right password refused with 429 while throttled, count unchanged (R3)
+  - `Retry-After` present
+  - allowed again after `next_at` is shifted into the past
+  - success resets the count (R4)
+  - a cookie still works while the IP is throttled (R5)
+  - the cap warning is logged once (R9)
+  - a pool whose `connection()` raises gives 503 (R8)
 
-- `schema.sql`: `ALTER TABLE retrain_outcomes ADD COLUMN IF NOT EXISTS queued_at timestamptz`, and allow
-  `at` to be NULL. A queued row with no outcome yet has `at` NULL; use `DROP NOT NULL`, which is idempotent.
-- `queries.py`: `queue_retrain(conn, project_id)` (upsert `queued_at = now()`), `retrain_outcome` also returns
-  `queued_at` and a `pending` flag (`queued_at IS NOT NULL AND (at IS NULL OR queued_at > at)`).
-- `db.init_schema`: run `SCHEMA` in a transaction after `SELECT pg_advisory_xact_lock(<SCHEMA_LOCK>)`.
-- Tests: `test_schema.py` (idempotent re-run, two concurrent `init_schema` calls both succeed), queries.
+  The no-DB `AuthTest` / `LoginTest` keep passing unchanged (no pool means no throttling).
 
-## Task 4: Celery app (`app/worker.py`) (W2, W3, W5, W11) (done)
+## Task 3: docs (R10) (done)
 
-- `make_celery(settings) -> Celery`: broker and backend = `broker_url`, `task_acks_late=False`,
-  `worker_prefetch_multiplier=1`, `task_ignore_result=True` on the passes, and `beat_schedule=beat_schedule(settings)`.
-- `beat_schedule(settings)`: pure; entries per the PRD table. `train` runs with `START_DELAY_SECONDS` handled by a
-  one-off `apply_async(countdown=...)` at `worker_ready`, or by simply relying on the first interval tick. Pick the
-  latter unless the test shows a gap.
-- Per-process state: a `_state()` that lazily builds `Settings.from_env()`, `make_pool` (opened), and
-  `default_registry`. `worker_process_init` resets it after fork. `worker_init` runs `configure_logging` +
-  `init_schema`.
-- Tasks: `validate`, `score` (on `summary["retry"]`, `score.apply_async(countdown=settings.score_retry)`), `train`,
-  `retrain(project_id)`, `remove_clone(project_id)`. Each is a thin wrapper over `jobs.*`.
-- `celery = make_celery(Settings.from_env())` at module level for `celery -A app.worker`.
-- Tests (`test_worker.py`): schedule entries / off switches; eager tasks call `jobs.*` with mocks; retry enqueues
-  with countdown; module import without `CELERY_BROKER_URL` doesn't fail.
-
-## Task 5: API side (W1, W6, W7, W9, W10) (done)
-
-- `main.lifespan`: start loops only when `not settings.worker_mode`.
-- A small `dispatch` seam in `create_app`: `dispatch(name, *args)` runs `worker.<task>.delay(*args)` in worker mode,
-  otherwise `jobs.<name>` in a daemon thread (pool from the app). Tests patch it.
-- Retrain routes: `queue_retrain` + commit, then dispatch. On a broker error (`kombu.exceptions.OperationalError`),
-  delete or roll back `queued_at` and redirect `msg=retrain-failed`. Otherwise redirect `msg=retrain-queued`.
-  Drop `msg=retrained`/`retrain-running` flashes. `FLASH` gains the two new texts.
-- `_models.html`: the last outcome line with its time, or "retrain queued at …; reload to see the outcome" while
-  pending (pass `retrain_outcome` into both settings views).
-- `set_estimates` disable: worker mode → dispatch `remove_clone`, `done(project_id, "disabled-clone-queued")`. In-process mode
-  keeps the synchronous delete and `disabled-clone-kept`.
-- Tests: update `test_engine_models.py` retrain tests (queued redirect, pending text, outcome shown, failure path,
-  in-process run stores outcome); lifespan with `broker_url` starts no loop; disable enqueues `remove_clone`.
-  `test_ui.py` contrast/caption checks still pass.
-
-## Task 6: deployment + docs (W12, W13) (done)
-
-- `docker-compose.yml`: `x-app-env` anchor for the shared env, the `redis` service with a healthcheck, `worker` and
-  `beat` services (same build, `depends_on` db + redis healthy), the `repos` volume on `worker` only,
-  `CELERY_BROKER_URL` on all three, and `WORKER_CONCURRENCY`. The GPU override is unchanged (the decider is
-  separate). The header comment explains the services.
-- `Dockerfile`: unchanged image; the `CMD` stays uvicorn, and the compose `command` overrides it for worker/beat.
-- `CLAUDE.md`: a "Background jobs" bullet (modes, `app/jobs.py`, `app/worker.py`, the job locks, retrain queued
-  flow). Update the stage 1/3 bullets that say "loop starts when…" / "retrain now … redirects with msg=retrained".
-- `README.md` server section: the new services and env vars. Check `gotchas.md` / `recipes.md` for server-run
-  instructions that change.
-- Mark the PRD shipped.
-
-## Task 7: review fixes (W14-W17) (done)
-
-- `jobs.retrain` stores an unexpected failure itself (both modes); the worker task logs a `_state()` failure.
-- `queries.RETRAIN_STALE` / `retrain_outcome()`'s `stale`; `_models.html` shows it and keeps the last outcome
-  while queued; in-process job threads are joined at shutdown (`JOB_JOIN_SECONDS`).
-- `job_state` + `queries.claim_retry()`: one pending score retry; `visibility_timeout` 12 h.
-- Task argument checks (`jobs.valid_project_id`, `repos.remove`); JSON-only serializers; `first_runs` with
-  `ignore_result=True` and beat logging (`setup_logging`).
-- `_pass_lock_async` via `_settle()` (survives repeated cancels); `set_estimates` without the `db` dependency.
-- Compose: `decider` network (decider + worker only), `x-app-env` / `x-app-secrets` (beat: no secrets).
+- README deployment note, CLAUDE.md "Dashboard login" bullet, PRD status.
 
 ## Risks
 
-- **Long passes vs. Redis visibility timeout**: avoided by acking on receipt. A killed worker loses the pass, and
-  the next tick redoes it. Accepted.
-- **Prefork + psycopg pool**: the pool must be built after fork (`worker_process_init`), never at import.
-- **Async code in sync tasks**: `asyncio.run` per task. `httpx` clients are created inside it, never shared across
-  runs.
-- **Schema race** between API and worker start: handled by the advisory lock in `init_schema`.
-- **Two execution paths** (worker vs. in-process): kept thin by both calling `jobs.*`. Tests cover both dispatch
-  branches.
-- **Windows dev**: Celery's prefork pool doesn't work on Windows. Local runs use in-process mode, or
-  `celery worker --pool solo`. Documented.
+- **Shared IPs.** An attacker behind the same NAT as the team pushes that IP's delay up to 5 minutes between form
+  login attempts. That slows teammates who aren't logged in yet, but never blocks them. Existing cookie sessions
+  are untouched (R5).
+- **A misconfigured `FORWARDED_ALLOW_IPS`** makes every request look like it comes from the proxy, so everyone
+  shares one delay. The compose default trusts the private ranges, and the README will say so.
+- **Distributed guessing** from many IPs isn't stopped by a per-IP limit. A long random password stays the main
+  defence (the strong-password check, option 2, could follow).
+- **Bursts.** Parallel guesses that pass the check at the same moment are all evaluated (R7). Each one counts, so
+  the burst only buys the attacker a few extra guesses once, while pushing the delay to the cap.

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% from "_macros.html" import field, flash %}
+{% block title %}login{% endblock %}
+{% block crumbs %}<a href="/login" aria-current="page">login</a>{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<h1>login</h1>
+<div class="comment">the dashboard account (DASHBOARD_USER / DASHBOARD_PASSWORD)</div>
+
+{{ flash(message, error) }}
+
+<form class="panel stack login" method="post" action="/login">
+  <input type="hidden" name="next" value="{{ next }}">
+  {{ field("user", "user", user, invalid=error is not none, autocomplete="username", autocapitalize="none", spellcheck="false") }}
+  {{ field("password", "password", "", invalid=error is not none, type="password", autocomplete="current-password") }}
+  <div class="row"><button type="submit">log in</button></div>
+</form>
+{% endblock %}

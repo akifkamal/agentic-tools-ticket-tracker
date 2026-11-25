@@ -6,9 +6,11 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 from unittest import mock
 
 import httpx
@@ -18,6 +20,7 @@ from kombu.exceptions import OperationalError
 from psycopg.conninfo import make_conninfo
 
 from app import queries, views
+from app.auth import SESSION_COOKIE, make_session, session_key
 from app.config import Settings
 from app.main import create_app
 from app.providers import Registry
@@ -34,6 +37,7 @@ SETTINGS_ACTIONS = ("estimates", "token", "token/delete", "budget", "retrain")
 TICKET_ACTIONS = ("effort", "budget", "budget/clear")
 WRITE_PATHS = (tuple(f"/projects/1/settings/{a}" for a in SETTINGS_ACTIONS) + ("/settings", "/settings/retrain")
                + tuple(f"/tickets/1/{a}" for a in TICKET_ACTIONS))
+PAGES = ("/", "/trends", "/projects/1/settings", "/projects/1/estimates", "/settings", "/tickets/1")
 
 
 def body(client_id, usage=(), sessions=()):
@@ -56,8 +60,8 @@ def usage(uid, sid, ticket, cost=0.5, model="claude-opus-5-5", tokens=1000):
 
 class AuthTest(unittest.TestCase):
     def setUp(self):
-        app = create_app(Settings(api_keys={"k1": "alice"}, dashboard_user="u", dashboard_password="p"))
-        self.client = TestClient(app)  # no lifespan: these requests must be refused before any database use
+        self.settings = Settings(api_keys={"k1": "alice"}, dashboard_user="u", dashboard_password="p")
+        self.client = TestClient(create_app(self.settings))  # no lifespan: these requests must be refused before any database use
 
     def test_sync_needs_a_valid_key(self):
         payload = body(str(uuid.uuid4()))
@@ -66,19 +70,62 @@ class AuthTest(unittest.TestCase):
                                           headers={"Authorization": "Bearer nope"}).status_code, 401)
 
     def test_dashboard_needs_login(self):
-        self.assertEqual(self.client.get("/").status_code, 401)
-        self.assertEqual(self.client.get("/api/v1/summary", auth=("u", "wrong")).status_code, 401)
-        self.assertEqual(self.client.get("/projects/1/settings").status_code, 401)
-        self.assertEqual(self.client.get("/projects/1/estimates").status_code, 401)
-        self.assertEqual(self.client.get("/api/v1/estimates", params={"repo": "acme/widgets"}).status_code, 401)
-        self.assertEqual(self.client.get("/api/v1/estimates", params={"repo": "acme/widgets"},
-                                         auth=("u", "wrong")).status_code, 401)
+        # A1: pages redirect to the login form, without a basic-auth challenge.
+        for path in PAGES:
+            for auth in (None, ("u", "wrong")):
+                resp = self.client.get(path, auth=auth, follow_redirects=False)
+                self.assertEqual(resp.status_code, 303, path)
+                self.assertEqual(resp.headers["location"], "/login?" + urlencode({"next": path}), path)
+                self.assertNotIn("www-authenticate", resp.headers, path)
+        resp = self.client.get("/trends", params={"project": "1"}, follow_redirects=False)
+        self.assertEqual(resp.headers["location"], "/login?next=%2Ftrends%3Fproject%3D1")
+        # A2: the JSON API keeps its 401 and challenge.
+        for path, params in (("/api/v1/summary", {}), ("/api/v1/estimates", {"repo": "acme/widgets"})):
+            for auth in (None, ("u", "wrong")):
+                resp = self.client.get(path, params=params, auth=auth)
+                self.assertEqual(resp.status_code, 401, path)
+                self.assertEqual(resp.headers["www-authenticate"], 'Basic realm="ticket-tracker"')
+
+    def test_session_cookie_logs_in(self):
+        key = session_key(self.settings)
+        self.client.cookies.set(SESSION_COOKIE, make_session(key, time.time()))
+        # Past viewer and editor; then only the missing database stops the request.
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 503)
+        self.assertEqual(self.client.get("/api/v1/summary").status_code, 503)
+        self.assertEqual(self.client.post("/tickets/1/effort", headers=SAME_ORIGIN).status_code, 503)
+        self.assertEqual(self.client.post("/tickets/1/effort", headers={"Origin": "https://evil.example"}).status_code,
+                         403)
+
+    def test_malformed_basic_header_is_ignored(self):
+        # FastAPI's HTTPBasic 401s on a malformed header even with auto_error=False; that must not bring back the
+        # browser's dialog over a valid cookie (A1).
+        bad = ({"Authorization": "Basic !!!"}, {"Authorization": "Basic dTpww6Q="}, {"Authorization": "Basic dXA="})
+        for headers in bad:
+            resp = self.client.get("/", headers=headers, follow_redirects=False)
+            self.assertEqual(resp.status_code, 303, headers)
+            self.assertEqual(self.client.get("/api/v1/summary", headers=headers).status_code, 401, headers)
+        self.client.cookies.set(SESSION_COOKIE, make_session(session_key(self.settings), time.time()))
+        for headers in bad:
+            self.assertEqual(self.client.get("/", headers=headers, follow_redirects=False).status_code, 503, headers)
+
+    def test_bad_session_cookies_redirect(self):
+        key = session_key(self.settings)
+        good = make_session(key, time.time())
+        for value in (good[:-1] + ("0" if good[-1] != "0" else "1"), make_session(key, time.time() - 8 * 86400),
+                      make_session(session_key(Settings(dashboard_user="u", dashboard_password="other")), time.time()),
+                      "garbage"):
+            self.client.cookies.set(SESSION_COOKIE, value)
+            self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 303, value)
+            self.assertEqual(self.client.get("/api/v1/summary").status_code, 401, value)
+            self.assertEqual(self.client.post("/tickets/1/effort", headers=SAME_ORIGIN).status_code, 401, value)
 
     def test_settings_writes_need_login(self):
-        self.assertEqual(self.client.get("/settings").status_code, 401)
+        self.assertEqual(self.client.get("/settings", follow_redirects=False).status_code, 303)
         for path in WRITE_PATHS:
-            self.assertEqual(self.client.post(path, headers=SAME_ORIGIN).status_code, 401)
-            self.assertEqual(self.client.post(path, headers=SAME_ORIGIN, auth=("u", "wrong")).status_code, 401)
+            for auth in (None, ("u", "wrong")):
+                resp = self.client.post(path, headers=SAME_ORIGIN, auth=auth)
+                self.assertEqual(resp.status_code, 401, path)
+                self.assertNotIn("www-authenticate", resp.headers, path)
 
     def test_settings_writes_reject_other_origins(self):
         path = "/projects/1/settings/estimates"
@@ -97,6 +144,136 @@ class AuthTest(unittest.TestCase):
         client = TestClient(create_app(Settings(api_keys={"k1": "alice"})))
         for path in WRITE_PATHS:
             self.assertEqual(client.post(path, headers=SAME_ORIGIN).status_code, 403)
+
+
+class LoginTest(unittest.TestCase):
+    """The login and logout routes (docs/prd/dashboard-login.md L1-L7, O1-O3, S3); no database needed."""
+
+    def setUp(self):
+        self.settings = Settings(api_keys={"k1": "alice"}, dashboard_user="u", dashboard_password="p")
+        self.client = TestClient(create_app(self.settings))
+
+    def login(self, client=None, headers=None, **data):
+        data = {"user": "u", "password": "p", **data}
+        return (client or self.client).post("/login", data=data, headers=SAME_ORIGIN if headers is None else headers,
+                                            follow_redirects=False)
+
+    def test_login_page(self):
+        # L1
+        resp = self.client.get("/login", params={"next": "/trends"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('name="user"', resp.text)
+        self.assertIn('name="password"', resp.text)
+        self.assertRegex(resp.text, r'<input type="hidden" name="next" value="/trends">')
+        self.assertNotIn("set-cookie", resp.headers)
+
+    def test_successful_login(self):
+        # L2, S3: a browser-session cookie, then the redirect to `next`.
+        resp = self.login(next="/trends?project=1")
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/trends?project=1")
+        cookie = resp.headers["set-cookie"]
+        self.assertTrue(cookie.startswith(f"{SESSION_COOKIE}="), cookie)
+        parts = [p.strip().lower() for p in cookie.split(";")]
+        for flag in ("httponly", "samesite=lax", "path=/"):
+            self.assertIn(flag, parts)
+        for flag in ("max-age", "expires", "secure"):
+            self.assertFalse(any(p.startswith(flag) for p in parts), cookie)
+        value = self.client.cookies.get(SESSION_COOKIE)
+        self.assertTrue(value)
+        # The cookie gets past viewer: only the missing database stops the page.
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 503)
+
+    def test_secure_flag_over_https(self):
+        # S3
+        client = TestClient(create_app(self.settings), base_url="https://testserver")
+        resp = self.login(client, headers={"Origin": "https://testserver"})
+        self.assertEqual(resp.status_code, 303)
+        self.assertIn("secure", [p.strip().lower() for p in resp.headers["set-cookie"].split(";")])
+
+    def test_failed_login(self):
+        # L3: one generic error, the user name kept, the password emptied, no cookie.
+        for user, password in (("u", "wrong"), ("nope", "p"), ("", ""), ("nope", "wrong")):
+            resp = self.login(user=user, password=password, next="/trends")
+            self.assertEqual(resp.status_code, 401, (user, password))
+            self.assertNotIn("set-cookie", resp.headers)
+            self.assertIn("wrong user or password", resp.text)
+            self.assertRegex(resp.text, rf'<input name="user" value="{user}"')
+            self.assertRegex(resp.text, r'<input name="password" value=""')
+            self.assertNotIn('value="wrong"', resp.text)
+            self.assertRegex(resp.text, r'<input type="hidden" name="next" value="/trends">')
+            self.assertNotIn(SESSION_COOKIE, self.client.cookies)
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 303)
+
+    def test_safe_next(self):
+        # L4
+        for raw in ("https://evil.example", "//evil.example", "/\\evil.example", "", "trends"):
+            self.assertEqual(self.login(client=TestClient(create_app(self.settings)), next=raw).headers["location"],
+                             "/", raw)
+        self.assertEqual(self.login(next="/trends?project=1").headers["location"], "/trends?project=1")
+        self.assertEqual(self.client.get("/login", params={"next": "//evil.example"},
+                                         follow_redirects=False).headers["location"], "/")
+
+    def test_login_needs_same_origin(self):
+        # L5
+        for headers in ({}, {"Origin": "https://evil.example"}, {"Origin": "null"},
+                        {"Referer": "https://evil.example/login"}):
+            resp = self.login(headers=headers)
+            self.assertEqual(resp.status_code, 403, headers)
+            self.assertNotIn("set-cookie", resp.headers)
+        self.assertEqual(self.login(headers={"Referer": "http://testserver/login?next=/"}).status_code, 303)
+
+    def test_no_password_configured(self):
+        # L6
+        client = TestClient(create_app(Settings(api_keys={"k1": "alice"})))
+        for resp in (client.get("/login", follow_redirects=False), self.login(client)):
+            self.assertEqual(resp.status_code, 303)
+            self.assertEqual(resp.headers["location"], "/")
+            self.assertNotIn("set-cookie", resp.headers)
+
+    def test_already_logged_in(self):
+        # L7
+        self.client.cookies.set(SESSION_COOKIE, make_session(session_key(self.settings), time.time()))
+        for params, target in (({}, "/"), ({"next": "/trends"}, "/trends"), ({"next": "https://evil.example"}, "/")):
+            resp = self.client.get("/login", params=params, follow_redirects=False)
+            self.assertEqual(resp.status_code, 303)
+            self.assertEqual(resp.headers["location"], target)
+        # Basic auth alone doesn't skip the form: that's not a cookie login.
+        fresh = TestClient(create_app(self.settings))
+        self.assertEqual(fresh.get("/login", auth=("u", "p"), follow_redirects=False).status_code, 200)
+
+    def test_logout(self):
+        # O1, and the whole flow.
+        self.assertEqual(self.login().status_code, 303)
+        self.assertEqual(self.client.get("/login", follow_redirects=False).status_code, 303)
+        resp = self.client.post("/logout", headers=SAME_ORIGIN, follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/login?msg=logged-out")
+        cookie = resp.headers["set-cookie"].lower()
+        self.assertTrue(cookie.startswith(f"{SESSION_COOKIE}="), cookie)
+        self.assertIn("max-age=0", cookie)
+        self.assertIn("path=/", cookie)
+        self.assertNotIn(SESSION_COOKIE, self.client.cookies)
+        resp = self.client.get("/", follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/login?next=%2F")
+        page = self.client.get("/login", params={"msg": "logged-out"})
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Logged out.", page.text)
+        main = self.client.get("/login", params={"msg": "<script>"}).text.split("<main>")[1].split("</main>")[0]
+        self.assertNotIn("script", main)  # only fixed FLASH texts are shown
+
+    def test_logout_needs_same_origin(self):
+        self.login()
+        for headers in ({}, {"Origin": "https://evil.example"}):
+            self.assertEqual(self.client.post("/logout", headers=headers, follow_redirects=False).status_code, 403)
+        self.assertIn(SESSION_COOKIE, self.client.cookies)
+
+    def test_no_get_logout(self):
+        # O3
+        self.login()
+        self.assertEqual(self.client.get("/logout", follow_redirects=False).status_code, 405)
+        self.assertIn(SESSION_COOKIE, self.client.cookies)
 
 
 class DatabaseCase(unittest.TestCase):
@@ -1141,6 +1318,141 @@ class ReadOnlySettingsTest(SettingsCase):
                                     headers=SAME_ORIGIN)
             self.assertEqual(resp.status_code, 403)
         self.assertFalse(self.project(self.gh)["estimates_enabled"])
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class LoginThrottleTest(DatabaseCase):
+    """Failed logins slow down per IP (docs/prd/dashboard-login.md R1, R3-R5, R9); requests come from IP."""
+    IP = "203.0.113.9"
+
+    def setUp(self):
+        super().setUp()
+        self.lifespan_client, self.client = self.client, TestClient(self.app, client=(self.IP, 50000))
+
+    def tearDown(self):
+        self.client = self.lifespan_client
+        super().tearDown()
+
+    def settings(self, url):
+        return Settings(database_url=url, api_keys={"k1": "alice"}, validate_interval=0, train_check_seconds=0,
+                        dashboard_user="u", dashboard_password="p")
+
+    def form(self, password, user="u"):
+        return self.client.post("/login", data={"user": user, "password": password}, headers=SAME_ORIGIN,
+                                follow_redirects=False)
+
+    def basic(self, password, user="u"):
+        return self.client.get("/api/v1/summary", auth=(user, password))
+
+    def sql(self, query, params=()):
+        with self.app.state.pool.connection() as conn:
+            cur = conn.execute(query, params)
+            return cur.fetchall() if query.lstrip().startswith("SELECT") else cur
+
+    def failures(self):
+        rows = self.sql("SELECT failures FROM login_failures WHERE ip = %s", (self.IP,))
+        return rows[0]["failures"] if rows else None
+
+    def allow_now(self):
+        self.sql("UPDATE login_failures SET next_at = now() - interval '1 second'")
+
+    def throttle(self):
+        """Three failures, form and basic mixed (R1): the next attempt waits."""
+        self.assertEqual(self.form("wrong").status_code, 401)
+        self.assertEqual(self.form("wrong", user="nope").status_code, 401)
+        self.assertEqual(self.basic("wrong").status_code, 401)
+        self.assertEqual(self.failures(), 3)
+
+    def test_what_counts(self):
+        # R1: missing credentials, a malformed header and a bad cookie don't count.
+        self.assertEqual(self.client.get("/api/v1/summary").status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/summary", headers={"Authorization": "Basic !!!"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/summary", headers={"Authorization": "Basic"}).status_code, 401)
+        self.client.cookies.set(SESSION_COOKIE, "1.bad")
+        self.assertEqual(self.client.get("/api/v1/summary").status_code, 401)
+        self.client.cookies.clear()
+        self.assertIsNone(self.failures())
+        self.throttle()
+        self.assertEqual(self.form("wrong").status_code, 429)
+        self.assertEqual(self.basic("wrong").status_code, 429)
+        self.assertEqual(self.failures(), 3)  # throttled attempts don't count either
+
+    def test_right_password_refused_while_throttled(self):
+        # R3: refused without checking the credentials, count unchanged.
+        self.throttle()
+        resp = self.form("p")
+        self.assertEqual(resp.status_code, 429)
+        self.assertIn("too many failed logins; try again in", resp.text)
+        self.assertIn('value="u"', resp.text)
+        self.assertNotIn("set-cookie", resp.headers)
+        resp = self.basic("p")
+        self.assertEqual(resp.status_code, 429)
+        self.assertRegex(resp.headers["retry-after"], r"^\d+$")
+        self.assertGreaterEqual(int(resp.headers["retry-after"]), 1)
+        self.assertEqual(self.failures(), 3)
+
+    def test_allowed_after_next_at_and_success_resets(self):
+        # R2, R4
+        self.throttle()
+        self.allow_now()
+        resp = self.form("p")
+        self.assertEqual(resp.status_code, 303)
+        self.assertIsNone(self.failures())
+        self.client.cookies.clear()
+        self.throttle()
+        self.allow_now()
+        self.assertEqual(self.basic("p").status_code, 200)
+        self.assertIsNone(self.failures())
+
+    def test_cookie_works_while_throttled(self):
+        # R5
+        self.throttle()
+        self.client.cookies.set(SESSION_COOKIE, make_session(session_key(self.settings(TEST_DB)), time.time()))
+        self.assertEqual(self.client.get("/api/v1/summary").status_code, 200)
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.failures(), 3)
+
+    def test_cap_warning_logged_once(self):
+        # R9: one warning when the delay first reaches the cap, with the IP only.
+        self.sql("INSERT INTO login_failures (ip, failures, last_at, next_at) VALUES (%s, 10, now(), now())", (self.IP,))
+        with self.assertLogs("ticket_tracker.auth", "WARNING") as logs:
+            for _ in range(3):  # failures 11 (256 s), 12 (300 s: the cap), 13 (300 s)
+                self.assertEqual(self.form("s3cret-guess", user="intruder").status_code, 401)
+                self.allow_now()
+        self.assertEqual(self.failures(), 13)
+        self.assertEqual(len(logs.records), 1, logs.output)
+        self.assertIn(self.IP, logs.output[0])
+        self.assertNotIn("s3cret-guess", logs.output[0])
+        self.assertNotIn("intruder", logs.output[0])
+
+
+class LoginThrottleDatabaseDownTest(unittest.TestCase):
+    """R8: a database error during the check refuses the credential attempt (503); cookies are unaffected."""
+
+    def setUp(self):
+        self.settings = Settings(database_url="postgresql://nowhere/db", api_keys={"k1": "alice"},
+                                 dashboard_user="u", dashboard_password="p")
+        broken = mock.Mock()
+        broken.connection.side_effect = psycopg.OperationalError("database is down")
+        with mock.patch("app.main.make_pool", return_value=broken):
+            self.app = create_app(self.settings)
+        self.addCleanup(drop_app_log_handler)
+        self.client = TestClient(self.app, raise_server_exceptions=False)  # no lifespan
+
+    def test_fails_closed(self):
+        with self.assertLogs("ticket_tracker.auth", "ERROR"):
+            resp = self.client.post("/login", data={"user": "u", "password": "p"}, headers=SAME_ORIGIN,
+                                    follow_redirects=False)
+        self.assertEqual(resp.status_code, 503)
+        self.assertNotIn("set-cookie", resp.headers)
+        with self.assertLogs("ticket_tracker.auth", "ERROR"):
+            self.assertEqual(self.client.get("/api/v1/summary", auth=("u", "p")).status_code, 503)
+        with self.assertLogs("ticket_tracker.auth", "ERROR"):
+            self.assertEqual(self.client.get("/", auth=("u", "wrong"), follow_redirects=False).status_code, 503)
+        # A cookie skips the guard: the request gets past auth (and then fails on the page's own query).
+        self.client.cookies.set(SESSION_COOKIE, make_session(session_key(self.settings), time.time()))
+        resp = self.client.get("/api/v1/summary")
+        self.assertNotIn(resp.status_code, (401, 429, 503))
 
 
 if __name__ == "__main__":
