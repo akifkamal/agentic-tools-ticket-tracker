@@ -697,3 +697,9 @@ the `worker` and `beat` that run the background jobs (see [Background jobs](#bac
   training) log in `worker`, requests in `api`. `docker compose ... exec worker celery -A app.worker inspect active`
   lists the running jobs.
   On a client, look in `~/.ticket-tracker/sync.log` and `errors.log`.
+
+## License
+
+The client (everything outside `server/`) is [MIT](LICENSE). The server (`server/`) is
+[AGPL-3.0](server/LICENSE). See [LICENSING.md](LICENSING.md) for why, and what a self-hosted or modified server must
+do. Contributions need a signed [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
