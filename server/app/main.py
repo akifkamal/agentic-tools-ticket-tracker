@@ -1,4 +1,4 @@
-"""Central Ticket Tracker service: the sync API clients push to, and the usage dashboard.
+"""Central AgentFinOps service: the sync API clients push to, and the usage dashboard.
 
 Run with `uvicorn app.main:app` from the server/ folder (see the README for the environment variables)."""
 from __future__ import annotations
@@ -391,7 +391,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         if running := [t.name for t in app.state.job_threads if t.is_alive()]:
             log.warning("closing the pool with background jobs still running: %s", ", ".join(running))
 
-    app = FastAPI(title="Ticket Tracker", lifespan=lifespan)
+    app = FastAPI(title="AgentFinOps", lifespan=lifespan)
     app.state.pool, app.state.registry, app.state.settings = pool, registry, settings
     app.state.http_transport = None  # tests swap in an httpx.MockTransport for provider calls
     app.state.job_threads = set()     # the in-process jobs running, joined at shutdown

@@ -6,7 +6,9 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
-<title>{% block title %}Ticket Usage{% endblock %}</title>
+<!-- The mark from assets/favicon.svg, inlined so the icon needs no route and no login. -->
+<link rel="icon" type="image/svg+xml" href='data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"%3E%3Crect fill="%234ade80" x="2" y="2" width="28" height="28" rx="6"/%3E%3Cg fill="none" stroke="%230a0a0a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"%3E%3Cpath d="M7 11l4.5 5L7 21"/%3E%3Cpath d="M16 23v-3M20.5 23v-7M25 23V10"/%3E%3C/g%3E%3C/svg%3E'>
+<title>{% block title %}dashboard{% endblock %} · AgentFinOps</title>
 <script>
   // The theme picked with the switch (dark / light), applied before the first paint; none = follow the OS.
   try { var theme = localStorage.getItem("theme"); if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme; } catch (e) {}
@@ -74,6 +76,9 @@
   /* margin-right: the nav links, logout and the theme switch sit together on the right */
   .topbar .path { margin-right: auto; color: var(--muted); white-space: nowrap; overflow: hidden;
                   text-overflow: ellipsis; }
+  /* The mark from assets/logo.svg, drawn in the theme's tokens. */
+  .logo { flex: none; display: block; width: 20px; height: 20px; }
+  .logo .tile { fill: var(--accent); } .logo .cut { stroke: var(--bg); }
   .topbar .path b { color: var(--accent); font-weight: 500; }
   .topbar .path a, .topbar .nav { color: var(--muted); }
   .topbar form { margin: 0; }
@@ -203,7 +208,13 @@
 <body>
 <header class="topbar">
   <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-  <nav class="path" aria-label="Breadcrumb"><b>ticket-tracker</b> ~/{% block crumbs %}<a href="/" aria-current="page">dashboard</a>{% endblock %}</nav>
+  <svg class="logo" viewBox="2 2 28 28" aria-hidden="true" focusable="false">
+    <rect class="tile" x="2" y="2" width="28" height="28" rx="6"/>
+    <g class="cut" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 11l4.5 5L7 21"/><path d="M16 23v-3M20.5 23v-7M25 23V10"/>
+    </g>
+  </svg>
+  <nav class="path" aria-label="Breadcrumb"><b>AgentFinOps</b> ~/{% block crumbs %}<a href="/" aria-current="page">dashboard</a>{% endblock %}</nav>
   {% block nav %}
   <a class="nav" href="/trends">trends</a>
   <a class="nav" href="/settings">settings</a>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 196 40" role="img" aria-label="AgentFinOps">
+  <style>
+    .tile { fill: #14783a; } .cut { stroke: #ffffff; } .word { fill: #1f1f1f; } .fin { fill: #14783a; }
+    @media (prefers-color-scheme: dark) {
+      .tile { fill: #4ade80; } .cut { stroke: #0a0a0a; } .word { fill: #d6d6d6; } .fin { fill: #4ade80; }
+    }
+  </style>
+  <g transform="translate(0 4)">
+    <rect class="tile" x="2" y="2" width="28" height="28" rx="6"/>
+    <g class="cut" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 11l4.5 5L7 21"/>
+      <path d="M16 23v-3M20.5 23v-7M25 23V10"/>
+    </g>
+  </g>
+  <text x="42" y="27" font-family="ui-monospace, 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace"
+        font-size="18" font-weight="600"><tspan class="word">Agent</tspan><tspan class="fin">FinOps</tspan></text>
+</svg>

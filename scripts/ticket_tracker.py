@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ticket Tracker: per-ticket token and budget accounting for coding agents.
+"""AgentFinOps: per-ticket token and budget accounting for coding agents.
 
 One SQLite database, shared by every supported agent:
 

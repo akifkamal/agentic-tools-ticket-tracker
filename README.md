@@ -1,4 +1,6 @@
-# Ticket Tracker
+<p><img src="assets/logo.svg" height="40" alt=""></p>
+
+# AgentFinOps
 
 Tracks token usage and cost per **ticket** across Claude Code, Codex and OpenCode sessions.
 
