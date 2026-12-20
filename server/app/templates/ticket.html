@@ -2,13 +2,12 @@
 {% block title %}{{ ticket.ticket }} usage{% endblock %}
 {% block crumbs %}<a href="/">dashboard</a>/<a href="/?project={{ ticket.project_id }}">{{ ticket.repo }}</a>/<a href="/tickets/{{ ticket.ticket_id }}" aria-current="page">{{ ticket.ticket }}</a>{% endblock %}
 {% block content %}
-{% from "_macros.html" import budget_value, hours, money, suggested, tier, flash, field, danger_form, ext %}
+{% from "_macros.html" import budget_value, hours, money, suggested, tier, flash, field, danger_form, ext, when %}
 {# The forms carry the date range (and project/agent) in hidden fields, so a save or a 400 keeps it. #}
 {% set kept = f | filter_fields %}
 {% macro hidden_filters() %}{% for name, value in kept.items() %}
     <input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}{% endmacro %}
 {% macro tokens_or_dash(e) %}{% if e.tokens is none %}<span class="muted">—</span>{% else %}{{ e.tokens | tokens }}{% endif %}{% endmacro %}
-{% macro when(t) %}{{ t.strftime("%Y-%m-%d %H:%M UTC") }}{% endmacro %}
 {% macro plural(n, word) %}{{ n }} {{ word }}{% if n != 1 %}s{% endif %}{% endmacro %}
 <div class="muted" style="margin-bottom:10px"><a href="/?{{ f | query }}" aria-label="Back to the dashboard">cd ..</a> · {{ ticket.repo }}</div>
 <h1>

@@ -1,12 +1,35 @@
 """Settings tests: environment parsing (no database needed)."""
+import functools
+import hashlib
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from app.config import Settings, parse_token_buckets
+import dotenv
+
+from app.config import Settings, key_hash, key_id, new_api_key, parse_token_buckets
 
 
 class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        # from_env() loads server/.env; the tests set the whole environment themselves.
+        patcher = mock.patch("app.config.load_dotenv")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_dotenv_file(self):
+        """Values from a .env file are read, and the real environment wins over them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text("DECIDER_URL=http://from-file\nLOG_LEVEL=debug\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"LOG_LEVEL": "warning"}, clear=True), \
+                    mock.patch("app.config.load_dotenv", functools.partial(dotenv.load_dotenv, path)):
+                s = Settings.from_env()
+        self.assertEqual(s.decider_url, "http://from-file")
+        self.assertEqual(s.log_level, "WARNING")
+
     def test_scoring_defaults(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             s = Settings.from_env()
@@ -76,6 +99,20 @@ class SettingsTest(unittest.TestCase):
             s = Settings.from_env()
         self.assertEqual(s.broker_url, "redis://redis:6379/0")
         self.assertTrue(s.worker_mode)
+
+
+class ApiKeyTest(unittest.TestCase):
+    def test_key_hash_is_the_full_sha256(self):
+        self.assertEqual(key_hash("tt_abc"), hashlib.sha256(b"tt_abc").hexdigest())
+        self.assertEqual(len(key_hash("tt_abc")), 64)
+        self.assertTrue(key_hash("tt_abc").startswith(key_id("tt_abc")))
+
+    def test_new_api_key(self):
+        a, b = new_api_key(), new_api_key()
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.startswith("tt_"))
+        self.assertGreaterEqual(len(a), 3 + 43)    # 32 random bytes, urlsafe base64
+        self.assertRegex(a, r"^tt_[A-Za-z0-9_-]+$")
 
 
 if __name__ == "__main__":

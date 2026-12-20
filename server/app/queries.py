@@ -8,6 +8,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from . import auth, estimates
+from .config import key_hash, key_id
 from .activity import ACTIVITY_BUCKETS
 
 TOKENS = "u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens"
@@ -732,3 +733,53 @@ def admin_budgets_for_projects(conn: psycopg.Connection, project_ids) -> list[di
         """SELECT t.ticket, p.repo, a.budget_usd, a.budget_tokens, a.set_at, a.set_by
            FROM ticket_admin_budgets a JOIN tickets t USING (ticket_id) JOIN projects p USING (project_id)
            WHERE t.project_id = ANY(%s) ORDER BY p.repo, t.ticket""", (list(project_ids),)).fetchall()
+
+
+# Dashboard API keys (docs/prd/api-credentials.md). The key itself is never stored: key_id binds clients,
+# key_hash finds the key on a sync request.
+API_KEY_COLUMNS = "k.key_id, k.name, k.created_at, k.created_by, k.revoked_at"
+
+
+def create_api_key(conn: psycopg.Connection, name: str, key: str, created_by: str | None) -> dict:
+    """Store a new active key under `name` (its fingerprint and hash only) and return the row. A name already used by
+       an active key, ignoring case, raises psycopg.errors.UniqueViolation."""
+    return conn.execute(
+        """INSERT INTO api_keys (key_id, key_hash, name, created_by) VALUES (%s, %s, %s, %s)
+           RETURNING key_id, key_hash, name, created_at, created_by, revoked_at""",
+        (key_id(key), key_hash(key), name, created_by)).fetchone()
+
+
+def api_key_by_hash(conn: psycopg.Connection, hashed: str) -> tuple[str, str] | None:
+    """(name, key_id) of the active key with this `config.key_hash`, or None (unknown or revoked)."""
+    row = conn.execute("SELECT name, key_id FROM api_keys WHERE key_hash = %s AND revoked_at IS NULL",
+                       (hashed,)).fetchone()
+    return (row["name"], row["key_id"]) if row else None
+
+
+def has_active_api_key(conn: psycopg.Connection) -> bool:
+    """Whether any dashboard key is active (the startup check for a server no client can sync with)."""
+    return conn.execute("SELECT EXISTS (SELECT 1 FROM api_keys WHERE revoked_at IS NULL) AS any").fetchone()["any"]
+
+
+def revoke_api_key(conn: psycopg.Connection, key: str) -> bool:
+    """Revoke the dashboard key with this key_id; False when there is no such active key."""
+    return conn.execute("UPDATE api_keys SET revoked_at = now() WHERE key_id = %s AND revoked_at IS NULL "
+                        "RETURNING key_id", (key,)).fetchone() is not None
+
+
+def api_keys(conn: psycopg.Connection) -> list[dict]:
+    """Every dashboard key (no hash), active ones first, then newest first. Client counts and last use are added by
+       `main.credentials_view`, from `clients()`, for API_KEYS keys and dashboard keys alike."""
+    return conn.execute(f"""SELECT {API_KEY_COLUMNS} FROM api_keys k
+                            ORDER BY k.revoked_at IS NOT NULL, k.created_at DESC, k.name""").fetchall()
+
+
+def active_api_key_names(conn: psycopg.Connection) -> list[str]:
+    """The names of the active dashboard keys (a new key can't reuse one)."""
+    return [r["name"] for r in conn.execute("SELECT name FROM api_keys WHERE revoked_at IS NULL")]
+
+
+def clients(conn: psycopg.Connection) -> list[dict]:
+    """Every client, newest last_seen first."""
+    return conn.execute("""SELECT client_id, user_name, host, api_key_name, api_key_id, first_seen, last_seen
+                           FROM clients ORDER BY last_seen DESC, client_id""").fetchall()

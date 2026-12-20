@@ -1,8 +1,9 @@
 # docker compose -f server/docker-compose.yml up --build
 # Settings come from the environment or from server/.env (next to this file; never commit it).
-# Required: API_KEYS (e.g. "alice:<random>,ci:<random>"). GITHUB_TOKEN is required for private repos: a
-# fine-grained token with "Issues: read-only" on them (without one their tickets stay "unverified", and the
-# API allows only 60 lookups an hour).
+# Sync keys: create them on the dashboard (/settings/credentials, needs DASHBOARD_PASSWORD), or list them in
+# API_KEYS (e.g. "alice:<random>,ci:<random>"); with neither, every sync is rejected. GITHUB_TOKEN is required for
+# private repos: a fine-grained token with "Issues: read-only" on them (without one their tickets stay
+# "unverified", and the API allows only 60 lookups an hour).
 #
 # Services (docs/prd/worker-jobs.md): `api` serves the dashboard and /api/v1/sync and runs no background job.
 # `beat` enqueues the periodic jobs (ticket validation + PR signals, issue scoring, the training check) on `redis`,
@@ -79,7 +80,7 @@ services:
       context: .
     environment:
       <<: [*app-env, *app-secrets]
-      API_KEYS: ${API_KEYS:?set API_KEYS to name:key pairs}
+      API_KEYS: ${API_KEYS:-}
       DASHBOARD_USER: ${DASHBOARD_USER:-}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
       # Addresses whose X-Forwarded-Proto/-For uvicorn trusts. Behind the TLS proxy, the settings page's

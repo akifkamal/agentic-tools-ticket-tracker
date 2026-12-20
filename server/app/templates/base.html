@@ -112,6 +112,14 @@
   .bad { color: var(--bad); } .warn { color: var(--warn); }
   .panel form + form { margin-top: 10px; }
 
+  /* Settings tabs (links) and the one-time key panel */
+  .tabs { display: flex; gap: 18px; margin: 4px 0 16px; border-bottom: 1px solid var(--line); }
+  .tabs a { padding: 6px 0; margin-bottom: -1px; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tabs a:hover { color: var(--text); }
+  .tabs a[aria-current="page"] { color: var(--accent); border-bottom-color: var(--accent); }
+  .panel pre { margin: 0 0 12px; padding: 10px 12px; overflow-x: auto; background: var(--bg);
+               border: 1px solid var(--line); border-radius: 4px; user-select: all; }
+
   /* Filters */
   form.filters { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin: 20px 0;
                  padding: 12px 14px; border: 1px dashed var(--line-strong); border-radius: 6px; }
@@ -125,6 +133,11 @@
   button:hover { background: var(--accent); color: var(--on-fill); }
   button.danger { color: var(--bad); border-color: var(--bad); }
   button.danger:hover { background: var(--bad); color: var(--on-fill); }
+  dialog.confirm { max-width: min(440px, calc(100vw - 32px)); color: var(--text); }
+  /* ::backdrop inherits custom properties only in newer engines, hence the fallback; --bar is nearly opaque. */
+  dialog.confirm::backdrop { background: var(--bar, rgba(0, 0, 0, 0.6)); opacity: 0.7; }
+  dialog.confirm h2 { margin-top: 0; }
+  dialog.confirm .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
   /* Stat tiles */
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
@@ -228,9 +241,54 @@
 {% block content %}{% endblock %}
 </main>
 <footer>// costs are estimates from each agent's pricing · data arrives as clients sync</footer>
+<dialog id="confirm-dialog" class="panel confirm" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+  <h2 id="confirm-title">are you sure?</h2>
+  <p id="confirm-message"></p>
+  <div class="actions">
+    <button type="button" value="cancel" autofocus>cancel</button>
+    <button type="button" value="ok" class="danger" id="confirm-ok">continue</button>
+  </div>
+</dialog>
 <script>
-  // A form marked data-busy disables its submit button and says "working…" while the request runs (unless an
-  // onsubmit confirm() was declined). A page restored from the back/forward cache gets its buttons back.
+  // A form marked data-confirm (_macros.danger_form) asks first in #confirm-dialog, a modal whose action button is
+  // labelled data-confirm-label; Escape or cancel keeps the page. It runs in the capture phase, so the data-busy
+  // handler below sees the first submit as prevented and only the confirmed one disables the button. A browser
+  // without <dialog> (Safari < 15.4) falls back to the native window.confirm rather than not asking at all.
+  (function () {
+    var dialog = document.getElementById("confirm-dialog");
+    if (typeof dialog.showModal !== "function") {
+      document.addEventListener("submit", function (event) {
+        var form = event.target;
+        if (form.hasAttribute("data-confirm") && !window.confirm(form.dataset.confirm)) event.preventDefault();
+      }, true);
+      return;
+    }
+    var message = document.getElementById("confirm-message"), ok = document.getElementById("confirm-ok");
+    var asking = null, confirmed = null;
+    document.addEventListener("submit", function (event) {
+      var form = event.target;
+      if (!form.hasAttribute("data-confirm") || form === confirmed) return;
+      event.preventDefault();
+      asking = { form: form, submitter: event.submitter };
+      message.textContent = form.dataset.confirm;
+      ok.textContent = form.dataset.confirmLabel || "continue";
+      dialog.returnValue = "";
+      dialog.showModal();
+    }, true);
+    dialog.querySelectorAll("button[value]").forEach(function (button) {
+      button.addEventListener("click", function () { dialog.close(button.value); });
+    });
+    dialog.addEventListener("close", function () {
+      var pending = asking;
+      asking = null;
+      if (!pending || dialog.returnValue !== "ok") return;
+      if (!pending.form.requestSubmit) return pending.form.submit();
+      confirmed = pending.form;
+      try { pending.form.requestSubmit(pending.submitter || undefined); } finally { confirmed = null; }
+    });
+  })();
+  // A form marked data-busy disables its submit button and says "working…" while the request runs (unless its
+  // confirmation was declined). A page restored from the back/forward cache gets its buttons back.
   var busy = [];
   document.addEventListener("submit", function (event) {
     var form = event.target, button = form.querySelector("button[type=submit], button:not([type])");

@@ -1,6 +1,7 @@
 {# Estimate figures shared by estimates.html and ticket.html. `money` needs the hourly rate in use: costs that
    depend on it say "set an hourly rate" while it is unset, or just "—" when `quiet` (table cells: the page names
    the missing rate once). #}
+{% macro when(t) %}{% if t %}{{ t.strftime("%Y-%m-%d %H:%M UTC") }}{% else %}<span class="muted">—</span>{% endif %}{% endmacro %}
 {% macro hours(v) %}{% if v is none %}<span class="muted">—</span>{% else %}{{ "%.1f" % v }}{% endif %}{% endmacro %}
 {% macro money(v, hourly, quiet=False) %}{% if hourly is none %}<span class="muted">{{ "—" if quiet else "set an hourly rate" }}</span>{% elif v is none %}<span class="muted">—</span>{% else %}{{ v | usd }}{% endif %}{% endmacro %}
 {% macro tier(name, p) %}{% if name is none %}<span class="muted">—</span>{% else %}{{ name }} ({{ "%.0f" % (p * 100) }}%){% endif %}{% endmacro %}
@@ -23,10 +24,11 @@
 <span class="comment" id="{{ name }}-hint">{{ hint }}</span>
 {%- endif %}
 {%- endmacro %}
-{# A destructive action: red button, and a confirm() naming the consequence (data-confirm, so the text is
-   escaped like any attribute). Without JavaScript it still submits. `hidden`: {name: value} of hidden inputs. #}
+{# A destructive action: red button, and base.html's modal naming the consequence first (data-confirm, so the text
+   is escaped like any attribute; data-confirm-label is the modal's action button). Without JavaScript, or without
+   <dialog> support, it still submits. `hidden`: {name: value} of hidden inputs. #}
 {% macro danger_form(action, label, confirm, hidden=None) -%}
-<form method="post" action="{{ action }}" data-confirm="{{ confirm }}" onsubmit="return confirm(this.dataset.confirm)">
+<form method="post" action="{{ action }}" data-confirm="{{ confirm }}" data-confirm-label="{{ label }}">
   {%- for name, value in (hidden or {}).items() %}
   <input type="hidden" name="{{ name }}" value="{{ value }}">
   {%- endfor %}

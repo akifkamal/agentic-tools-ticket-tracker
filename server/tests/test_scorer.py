@@ -688,8 +688,9 @@ class LifespanTest(unittest.TestCase):
                     state["cancelled"] = True
                     raise
 
-            settings = Settings(database_url=TEST_DB, validate_interval=0, decider_url=decider_url,
-                                score_interval=interval, train_check_seconds=0)
+            # The env key skips the startup api_keys lookup (init_schema is mocked, so there is no table).
+            settings = Settings(database_url=TEST_DB, api_keys={"k1": "alice"}, validate_interval=0,
+                                decider_url=decider_url, score_interval=interval, train_check_seconds=0)
             self.addCleanup(drop_app_log_handler)
             with mock.patch("app.main.run_scorer", fake), mock.patch("app.main.init_schema"):
                 with TestClient(create_app(settings, Registry([]))):

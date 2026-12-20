@@ -304,7 +304,7 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `DATABASE_URL` | Postgres connection string (set by the compose file) |
 | `CELERY_BROKER_URL` | Redis URL of the job queue, e.g. `redis://redis:6379/0` (set by the compose file). With it, the API runs no background job: the `worker` service runs them and `beat` schedules them. Without it, the API runs every job itself (see [Background jobs](#background-jobs)) |
 | `WORKER_CONCURRENCY` | Compose only: how many jobs the worker runs at once (default `3`, so a long scoring pass doesn't hold up validation or training) |
-| `API_KEYS` | comma-separated `name:key` pairs that clients authenticate with. A client is bound to the key it first synced with, and other keys can't write as it. Once that key is removed from the list, the client's next key takes it over |
+| `API_KEYS` | optional: comma-separated `name:key` pairs that clients authenticate with. Keys can also be created and revoked on the dashboard (settings → credentials; creating and revoking need `DASHBOARD_PASSWORD`); with neither, every sync is rejected. A client is bound to the key it first synced with, and other keys can't write as it. Once that key is removed from the list (or revoked on the dashboard), the client's next key takes it over |
 | `GITHUB_TOKEN` | token used to look tickets up. Required for private repos: a fine-grained token with "Issues: read-only" on them ("Pull requests: read-only" too for PR signals) |
 | `DASHBOARD_USER`, `DASHBOARD_PASSWORD` | optional login for the dashboard and its JSON API. Pages show a `/login` form that sets a browser-session cookie (dropped when the browser closes, and after 7 days at most; `logout` in the topbar clears it). `/api/v1/summary` and `/api/v1/estimates` also take basic auth (`curl -u`). Changing either value, or `SECRET_KEY`, logs everyone out. Without a password everything is open |
 | `VALIDATE_INTERVAL_SECONDS` | how often the background validator runs (default `60`; `0` turns it off) |
@@ -636,7 +636,11 @@ the `worker` and `beat` that run the background jobs (see [Background jobs](#bac
    ```
 
    Generate each secret with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Give each person or
-   machine its own key, so one can be revoked without affecting the others. People log in to the dashboard at
+   machine its own key, so one can be revoked without affecting the others. `API_KEYS` is optional: once the stack
+   is up, keys can instead be created at settings → credentials (`/settings/credentials`, needs the dashboard
+   login). The new key is shown once, with a ready-to-paste client setup (the `TICKET_TRACKER_SYNC_URL` /
+   `TICKET_TRACKER_SYNC_KEY` lines and the `config.json` fields), and only its hash is stored. The same tab lists
+   every key (from `API_KEYS` too) and every client with the key it's bound to. People log in to the dashboard at
    `/login` with `DASHBOARD_USER` / `DASHBOARD_PASSWORD`; scripts call the JSON API with basic auth. Failed logins
    (form or basic auth) slow down per client IP: after two free tries each one waits 1 s, 2 s, 4 s … up to 5
    minutes (429 meanwhile, even with the right password), reset by a successful login or 15 quiet minutes. Logged-in
@@ -675,7 +679,8 @@ the `worker` and `beat` that run the background jobs (see [Background jobs](#bac
    {"sync_url": "https://tracker.example.com", "sync_api_key": "<their key>"}
    ```
 
-   The first sync uploads everything already in their local database.
+   Their key is the part after the colon in `API_KEYS`, or the one the credentials tab showed. The first sync
+   uploads everything already in their local database.
 
 **Operating it:**
 

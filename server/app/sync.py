@@ -87,10 +87,11 @@ class _Resolver:
         return out
 
 
-def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], current_key_ids: list[str],
+def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], env_key_ids: list[str],
            registry: Registry, settings: Settings | None = None) -> SyncResponse:
-    """`key` is the (name, fingerprint) of the API key the request was made with. With `settings`, the response
-       also carries the estimates of the covered projects (`_estimates`)."""
+    """`key` is the (name, fingerprint) of the API key the request was made with; `env_key_ids` the fingerprints of
+       the API_KEYS keys (active dashboard keys are read from `api_keys` in the same statement). With `settings`, the
+       response also carries the estimates of the covered projects (`_estimates`)."""
     client_id = req.client.client_id
     with conn.transaction():
         # A client_id belongs to the API key that first registered it, so one key can't overwrite the
@@ -102,9 +103,11 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], cur
                ON CONFLICT (client_id) DO UPDATE SET user_name = EXCLUDED.user_name, host = EXCLUDED.host,
                    api_key_name = EXCLUDED.api_key_name, api_key_id = EXCLUDED.api_key_id, last_seen = now()
                WHERE clients.api_key_id = EXCLUDED.api_key_id
-                  OR NOT COALESCE(clients.api_key_id = ANY(%s), false)
+                  OR NOT (COALESCE(clients.api_key_id = ANY(%s), false)
+                          OR EXISTS (SELECT 1 FROM api_keys a
+                                     WHERE a.key_id = clients.api_key_id AND a.revoked_at IS NULL))
                RETURNING client_id""",
-            (client_id, req.client.user, req.client.host, key[0], key[1], current_key_ids)).fetchone()
+            (client_id, req.client.user, req.client.host, key[0], key[1], env_key_ids)).fetchone()
         if owned is None:
             raise ClientKeyMismatch(str(client_id))
         owner = req.client.host or str(client_id)[:8]

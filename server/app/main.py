@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicCredentials, HTTPBearer
@@ -25,7 +26,7 @@ from fastapi.templating import Jinja2Templates
 from . import activity, estimates, jobs, queries, repos, secrets, trainer, views
 from .auth import (LOGIN_MAX_DELAY_SECONDS, SESSION_COOKIE, client_ip, login_delay, make_session, safe_next,
                    session_key, valid_session, wait_text)
-from .config import Settings, key_id
+from .config import Settings, dashboard_shaped, key_hash, key_id, new_api_key
 from .db import init_schema, make_pool
 from .models import SyncRequest, SyncResponse
 from .providers import Registry, default_registry
@@ -105,11 +106,18 @@ FLASH = {
     "admin-budget-none": "No admin budget to clear.",
     "retrain-queued": "Retraining queued; reload this page in a minute to see the outcome.",
     "logged-out": "Logged out.",
+    "key-revoked": "Key revoked; its clients can now sync with another key.",
+    "key-copied": "Key created; it is no longer shown.",
 }
 # The same for redirects reporting a failure, shown as errors.
 FLASH_ERRORS = {
     "retrain-failed": "Couldn't queue the retrain: the job queue is unreachable.",
+    "key-unknown": "No such active dashboard key (already revoked, or an API_KEYS key, which only the env var removes).",
 }
+# A dashboard API key's name (docs/prd/api-credentials.md K2): shown on the dashboard and stored with each client.
+KEY_NAME = re.compile(r"[A-Za-z0-9._@-]+")  # the length rule is KEY_NAME_MAX
+KEY_NAME_MAX = 64
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")  # where a plain-http sync URL is fine
 BUDGET_FIELDS = ("budget_model", "usd_per_mtok", "hourly_rate")
 BUDGET_MAX = 10_000.0      # upper bound for the rate (USD per 1M tokens) and the hourly rate (USD)
 BUDGET_MODEL_MAX = 200
@@ -118,6 +126,22 @@ HOURS_TEXT = re.compile(r"-?\d+(\.\d+)?", re.ASCII)  # plain decimal; "-0" passe
 ADMIN_USD_MAX = 1e6        # upper bounds for an admin budget
 ADMIN_TOKENS_MAX = 10**10
 TOKENS_TEXT = re.compile(r"(\d+(?:\.\d+)?)([kKmM]?)", re.ASCII)  # 2000000, 2M, 1.5M, 500k
+
+
+def key_name_error(name: str, taken) -> str | None:
+    """Why `name` (already trimmed) can't name a new dashboard key, or None. `taken`: the names in use, casefolded
+       (active dashboard keys and API_KEYS)."""
+    if not name:
+        return "Enter a name for the key."
+    if len(name) > KEY_NAME_MAX:
+        return f"The name must be at most {KEY_NAME_MAX} characters."
+    if not KEY_NAME.fullmatch(name):
+        return "The name may only use letters, digits and . _ @ -"
+    if name.casefold() in taken:
+        return "That name is already used by an active key."
+    return None
+
+
 TOKEN_UNITS = {"": 1, "k": 1_000, "m": 1_000_000}
 ADMIN_BUDGET_FIELDS = ("budget_usd", "budget_tokens")
 
@@ -360,10 +384,16 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     async def lifespan(app: FastAPI):
         if pool is None:
             raise RuntimeError("DATABASE_URL is not set")
-        if not settings.api_keys:
-            log.warning("API_KEYS is empty: every sync request will be rejected")
         await asyncio.to_thread(pool.open, True, 30) # type: ignore
         await asyncio.to_thread(init_schema, pool)  # type: ignore[reportUnknownArgumentType]
+        if not settings.api_keys:
+            try:
+                keyless = not await asyncio.to_thread(with_conn, queries.has_active_api_key)
+            except Exception:  # only a warning depends on it: never a reason not to start
+                log.exception("could not check for active dashboard keys")
+                keyless = False
+            if keyless:
+                log.warning("API_KEYS is empty and there is no active dashboard key: every sync request will be rejected")
         tasks = []
         if not settings.worker_mode:  # in worker mode, the Celery worker and beat run the background jobs
             if settings.validate_interval > 0:
@@ -428,12 +458,29 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         with pool.connection() as conn:
             yield conn
 
+    def with_conn(fn, *args):
+        """`fn(conn, *args)` on a pooled connection held only for the call (committed on success)."""
+        if pool is None:
+            raise HTTPException(503, "database is not configured")
+        with pool.connection() as conn:
+            return fn(conn, *args)
+
     def client_key(creds: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False))):
-        """(name, fingerprint) of the API key the request was made with."""
+        """(name, fingerprint) of the API key the request was made with: an `API_KEYS` key (constant-time compare)
+           or an active dashboard key (looked up by hash on a short pooled connection; sync, so it runs in the
+           threadpool). A database error refuses the request with 503 (fail closed), as `login_guard` does."""
         if creds:
             for key, name in settings.api_keys.items():
                 if hmac.compare_digest(creds.credentials.encode(), key.encode()):
                     return name, key_id(key)
+            if pool is not None and dashboard_shaped(creds.credentials):
+                try:
+                    found = with_conn(queries.api_key_by_hash, key_hash(creds.credentials))
+                except Exception:
+                    auth_log.exception("API key check unavailable")  # never the key itself
+                    raise HTTPException(503, "API key check unavailable") from None
+                if found:
+                    return found
         raise HTTPException(401, "invalid API key", headers={"WWW-Authenticate": "Bearer"})
 
     signing_key = session_key(settings)
@@ -715,13 +762,6 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     def estimable(project: dict) -> bool:
         return isinstance(registry.get(project["provider"]), GitHub)
 
-    def with_conn(fn, *args):
-        """`fn(conn, *args)` on a pooled connection held only for the call (committed on success)."""
-        if pool is None:
-            raise HTTPException(503, "database is not configured")
-        with pool.connection() as conn:
-            return fn(conn, *args)
-
     def settings_project(conn, project_id: int) -> dict:
         project = queries.project_settings(conn, project_id)
         if not project:
@@ -777,7 +817,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return templates.TemplateResponse(request, "settings.html", {
             "budget": budget, "projects": projects or [], "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
             "models": models, "retrain_action": "/settings/retrain", "retrain_outcome": retrain_outcome,
-            "invalid": invalid, "invalid_field": invalid_field}, status_code=status)
+            "invalid": invalid, "invalid_field": invalid_field, "tab": "general"}, status_code=status)
 
     def flash(msg: str) -> tuple[str | None, str | None]:
         """(message, error) for a settings page's `msg`: fixed texts, so a URL can't put arbitrary text on the page."""
@@ -787,6 +827,90 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     def global_settings(request: Request, msg: str = "", _: None = Depends(viewer), conn=Depends(db)):
         message, error = flash(msg)
         return global_page(request, **global_view(conn), message=message, error=error)
+
+    def credentials_view(conn) -> dict:
+        """The credentials tab's tables: `keys` (API_KEYS keys, then dashboard keys; active ones first) with their
+           `source`, client count and last use, and `clients` with `key_status`: active (an API_KEYS key or an active
+           dashboard key), revoked (a revoked dashboard key), removed (neither) or None (never bound)."""
+        clients = queries.clients(conn)
+        counts: dict[str, int] = {}
+        last: dict = {}
+        for c in clients:
+            kid = c["api_key_id"]
+            counts[kid] = counts.get(kid, 0) + 1
+            last[kid] = max(last[kid], c["last_seen"]) if kid in last else c["last_seen"]
+        env = [{"key_id": key_id(key), "name": name, "source": "API_KEYS", "created_at": None, "created_by": None,
+                "revoked_at": None, "clients": counts.get(key_id(key), 0), "last_used": last.get(key_id(key))}
+               for key, name in sorted(settings.api_keys.items(), key=lambda kv: kv[1].casefold())]
+        dashboard = [{**r, "source": "dashboard", "clients": counts.get(r["key_id"], 0), "last_used": last.get(r["key_id"])}
+                     for r in queries.api_keys(conn)]
+        keys = sorted(env + dashboard, key=lambda k: k["revoked_at"] is not None)
+        active = {k["key_id"] for k in keys if k["revoked_at"] is None}
+        known = {k["key_id"] for k in keys}
+
+        def status(kid):
+            if kid is None:
+                return None
+            return "active" if kid in active else "revoked" if kid in known else "removed"
+
+        return {"keys": keys, "clients": [{**c, "key_status": status(c["api_key_id"])} for c in clients]}
+
+    def credentials_page(request: Request, view: dict, message: str | None = None, error: str | None = None,
+                         status: int = 200, new_key: str | None = None, new_name: str | None = None, name: str = "",
+                         invalid: bool = False):
+        """The credentials tab. `new_key`: the key just created, shown this once with its client setup; `name` and
+           `invalid`: the create form's value and whether the 400 is about it."""
+        return templates.TemplateResponse(request, "credentials.html", {
+            **view, "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
+            "new_key": new_key, "new_name": new_name, "name": name, "invalid": invalid, "tab": "credentials",
+            "sync_url": str(request.base_url).rstrip("/"),
+            "sync_url_insecure": request.url.scheme == "http" and request.url.hostname not in LOCAL_HOSTS},
+            status_code=status)
+
+    @app.get("/settings/credentials", response_class=HTMLResponse)
+    def credentials(request: Request, msg: str = "", _: None = Depends(viewer), conn=Depends(db)):
+        message, error = flash(msg)
+        return credentials_page(request, credentials_view(conn), message=message, error=error)
+
+    @app.post("/settings/credentials", response_class=HTMLResponse)
+    async def create_credential(request: Request, _: None = Depends(editor), conn=Depends(db)):
+        """K2/K3: a 200 page showing the new key once (not a redirect, so it is in no URL or history), never cached."""
+        name = (await form(request)).get("name", "").strip()
+
+        def create() -> tuple[str | None, str | None]:
+            taken = {n.casefold() for n in settings.api_keys.values()}
+            taken |= {n.casefold() for n in queries.active_api_key_names(conn)}
+            error = key_name_error(name, taken)
+            if error:
+                return None, error
+            key = new_api_key()
+            try:
+                queries.create_api_key(conn, name, key, settings.dashboard_user)
+                conn.commit()
+            except psycopg.errors.UniqueViolation as exc:  # created meanwhile: the unique index on active names
+                conn.rollback()
+                if exc.diag.constraint_name != "api_keys_active_name":
+                    raise
+                return None, "That name is already used by an active key."
+            return key, None
+
+        key, error = await asyncio.to_thread(create)
+        view = await asyncio.to_thread(credentials_view, conn)
+        if error:
+            return credentials_page(request, view, error=error, status=400, name=name, invalid=True)
+        resp = credentials_page(request, view, message=f"Key {name} created.", new_key=key, new_name=name)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.post("/settings/credentials/{kid}/revoke", response_class=HTMLResponse)
+    async def revoke_credential(kid: str, _: None = Depends(editor), conn=Depends(db)):
+        def revoke() -> bool:
+            done = queries.revoke_api_key(conn, kid)
+            conn.commit()
+            return done
+
+        msg = "key-revoked" if await asyncio.to_thread(revoke) else "key-unknown"
+        return RedirectResponse(f"/settings/credentials?msg={msg}", status_code=303)
 
     def project_links(conn) -> list[dict]:
         return [{**p, "estimable": estimable(p)} for p in queries.projects(conn)]

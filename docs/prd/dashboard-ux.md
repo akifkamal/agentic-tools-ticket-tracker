@@ -18,7 +18,8 @@ The server dashboard (`server/app/templates/`) is consistent and compact, but:
 - Keep the terminal look exactly: monospace, `--from`, `run ↵`, `cd ..`, `*`, window dots, blinking cursor.
   Accessibility is added behind it (accessible names), not by changing what sighted users see.
 - Add a light theme that follows `prefers-color-scheme`.
-- Destructive actions get a danger style and an `onsubmit` `confirm()`; without JavaScript they still submit.
+- Destructive actions get a danger style and a confirmation in the dashboard's own modal dialog (not the browser's
+  `confirm()`); without JavaScript they still submit.
 
 ## Requirements and acceptance criteria
 
@@ -86,8 +87,12 @@ Each criterion is pass/fail and, where it can be, checked by a test on the rende
 ### D. Actions
 
 - **D1 Danger actions.** "remove token", "clear admin budget" and "disable" render with `class="danger"` (red
-  outline, red fill on hover) and an `onsubmit` `confirm()` naming the consequence (the text sits in
-  `data-confirm`, read as `confirm(this.dataset.confirm)`, so it is escaped like any attribute).
+  outline, red fill on hover) and a confirmation naming the consequence (the text sits in `data-confirm`, so it is
+  escaped like any attribute). The confirmation is `base.html`'s `<dialog id="confirm-dialog">`, opened with
+  `showModal()` (labelled by its title, described by the message, "cancel" focused first, Escape cancels) with an
+  action button labelled `data-confirm-label`; confirming re-submits the form with `requestSubmit()`. No template
+  calls the native `alert()`, `confirm()` or `prompt()` itself (tested); only a browser without `<dialog>` support
+  falls back to `window.confirm`. Without JavaScript the form submits.
 - **D2 Busy state.** Any form with `data-busy` disables its submit button and sets its text to "working…" on
   submit; "retrain now" uses it. A page restored from the back/forward cache re-enables those buttons.
 

@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 server/.env
 .venv/
+docs/archive/

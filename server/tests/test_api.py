@@ -21,7 +21,7 @@ from psycopg.conninfo import make_conninfo
 
 from app import queries, views
 from app.auth import SESSION_COOKIE, make_session, session_key
-from app.config import Settings
+from app.config import Settings, key_hash, key_id
 from app.main import create_app
 from app.providers import Registry
 from app.providers.github import GitHub
@@ -35,9 +35,11 @@ SAME_ORIGIN = {"Origin": "http://testserver"}
 RAW_TOKEN = "ghp_" + "S3cretTokenValue0123456789abcdWXYZ"
 SETTINGS_ACTIONS = ("estimates", "token", "token/delete", "budget", "retrain")
 TICKET_ACTIONS = ("effort", "budget", "budget/clear")
+CREDENTIAL_WRITES = ("/settings/credentials", "/settings/credentials/0123456789abcdef/revoke")
 WRITE_PATHS = (tuple(f"/projects/1/settings/{a}" for a in SETTINGS_ACTIONS) + ("/settings", "/settings/retrain")
-               + tuple(f"/tickets/1/{a}" for a in TICKET_ACTIONS))
-PAGES = ("/", "/trends", "/projects/1/settings", "/projects/1/estimates", "/settings", "/tickets/1")
+               + tuple(f"/tickets/1/{a}" for a in TICKET_ACTIONS) + CREDENTIAL_WRITES)
+PAGES = ("/", "/trends", "/projects/1/settings", "/projects/1/estimates", "/settings", "/settings/credentials",
+         "/tickets/1")
 
 
 def body(client_id, usage=(), sessions=()):
@@ -1424,6 +1426,346 @@ class LoginThrottleTest(DatabaseCase):
         self.assertIn(self.IP, logs.output[0])
         self.assertNotIn("s3cret-guess", logs.output[0])
         self.assertNotIn("intruder", logs.output[0])
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class CredentialsTest(DatabaseCase):
+    """Dashboard API keys (docs/prd/api-credentials.md)."""
+
+    def create_key(self, name, key):
+        with self.app.state.pool.connection() as conn:
+            return queries.create_api_key(conn, name, key, "u")
+
+    def revoke(self, key_id):
+        with self.app.state.pool.connection() as conn:
+            self.assertTrue(queries.revoke_api_key(conn, key_id))
+
+    def post_sync(self, cid, key, cost=0.5):
+        return self.client.post("/api/v1/sync", json=body(cid, sessions=[session("s1", "12")],
+                                                          usage=[usage("u1", "s1", "12", cost=cost)]),
+                                headers={"Authorization": f"Bearer {key}"})
+
+    def client_row(self, cid):
+        with self.app.state.pool.connection() as conn:
+            return conn.execute("SELECT api_key_id, api_key_name FROM clients WHERE client_id = %s",
+                                (cid,)).fetchone()
+
+    def test_dashboard_key_syncs_until_revoked(self):  # K5
+        row = self.create_key("laptop", "tt_dash")
+        cid = str(uuid.uuid4())
+        resp = self.post_sync(cid, "tt_dash")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(tuple(self.client_row(cid).values()), (row["key_id"], "laptop"))
+        self.revoke(row["key_id"])
+        resp = self.post_sync(cid, "tt_dash")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.headers["www-authenticate"], "Bearer")
+        self.assertEqual(self.post_sync(str(uuid.uuid4()), "k1").status_code, 200)  # the env key still works
+        self.assertEqual(self.post_sync(str(uuid.uuid4()), "unknown").status_code, 401)
+
+    def test_sync_commits_before_the_estimates(self):  # K6: reading the active keys mustn't defer ingest's commit
+        from app import sync
+        states = []
+
+        def spy(conn, settings, project_ids):
+            states.append(conn.info.transaction_status)
+            return []
+
+        with mock.patch.object(sync, "_estimates", spy):
+            self.assertEqual(self.post_sync(str(uuid.uuid4()), "k1").status_code, 200)
+        self.assertEqual(states, [psycopg.pq.TransactionStatus.IDLE])
+
+    def test_only_dashboard_shaped_keys_reach_the_database(self):
+        with mock.patch.object(queries, "api_key_by_hash", wraps=queries.api_key_by_hash) as lookup:
+            self.assertEqual(self.post_sync(str(uuid.uuid4()), "unknown").status_code, 401)
+            self.assertEqual(self.post_sync(str(uuid.uuid4()), "tt_" + "x" * 200).status_code, 401)
+            lookup.assert_not_called()
+            self.assertEqual(self.post_sync(str(uuid.uuid4()), "tt_unknown").status_code, 401)
+            lookup.assert_called_once()
+
+    def test_revoking_a_dashboard_key_frees_its_clients(self):  # K6
+        a, b = self.create_key("a", "tt_a"), self.create_key("b", "tt_b")
+        cid = str(uuid.uuid4())
+        self.assertEqual(self.post_sync(cid, "tt_a").status_code, 200)
+        self.assertEqual(self.post_sync(cid, "tt_b", cost=0).status_code, 403)
+        self.assertEqual(self.post_sync(cid, "k1", cost=0).status_code, 403)  # an env key can't take it either
+        self.revoke(a["key_id"])
+        resp = self.post_sync(cid, "tt_b", cost=0.25)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(tuple(self.client_row(cid).values()), (b["key_id"], "b"))
+
+    def test_env_bound_client_is_kept_from_dashboard_keys(self):  # K6, the other way round
+        self.create_key("b", "tt_b")
+        cid = str(uuid.uuid4())
+        self.assertEqual(self.post_sync(cid, "k1").status_code, 200)
+        self.assertEqual(self.post_sync(cid, "tt_b").status_code, 403)
+
+
+NEW_KEY = re.compile(r"tt_[A-Za-z0-9_-]{43}")
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class CredentialsPageTest(SettingsCase):
+    """The credentials tab (docs/prd/api-credentials.md K2-K4, T2-T4), logged in as the editor `u`."""
+
+    def create(self, name):
+        return self.client.post("/settings/credentials", data={"name": name}, auth=("u", "p"), headers=SAME_ORIGIN)
+
+    def revoke(self, key_id):
+        return self.client.post(f"/settings/credentials/{key_id}/revoke", auth=("u", "p"), headers=SAME_ORIGIN,
+                                follow_redirects=False)
+
+    def rows(self):
+        with self.app.state.pool.connection() as conn:
+            return conn.execute("SELECT * FROM api_keys ORDER BY created_at").fetchall()
+
+    def name_input(self, page):
+        found = re.search(r'<input[^>]*\bname="name"[^>]*>', page)
+        self.assertIsNotNone(found, "no name input")
+        return found.group(0)
+
+    def test_create_shows_the_key_once(self):  # K1, K2
+        resp = self.create("laptop")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.headers["cache-control"], "no-store")
+        keys = set(NEW_KEY.findall(resp.text))
+        self.assertEqual(len(keys), 1, keys)
+        key = keys.pop()
+        self.assertIn("TICKET_TRACKER_SYNC_URL=http://testserver\n", resp.text)
+        self.assertIn(f"TICKET_TRACKER_SYNC_KEY={key}", resp.text)
+        self.assertIn('"sync_url": "http://testserver"', resp.text)
+        self.assertIn(f'"sync_api_key": "{key}"', resp.text)
+        self.assertIn("won't be shown again", resp.text)
+        [row] = self.rows()
+        self.assertEqual((row["name"], row["created_by"], row["revoked_at"]), ("laptop", "u", None))
+        self.assertEqual(row["key_hash"], key_hash(key))
+        self.assertEqual(row["key_id"], key_id(key))
+        self.assertFalse(any(key in str(v) for v in row.values()), row)  # only its hash and fingerprint
+        # A copy button per block (key, env lines, config.json), each naming a <pre> on the page, plus a live status.
+        targets = re.findall(r'<button type="button" data-copy="([\w-]+)"[^>]*>copy</button>', resp.text)
+        self.assertEqual(targets, ["new-key", "new-key-env", "new-key-json"])
+        for target in targets:
+            self.assertRegex(resp.text, rf'<pre id="{target}">')
+        self.assertIn('id="copy-status" role="status"', resp.text)
+        # The acknowledgement leaves the page by a GET, which never shows the key again.
+        ack = re.search(r'<form method="get" action="/settings/credentials"[^>]*>(.*?)</form>', resp.text, re.S)
+        self.assertIsNotNone(ack, "no acknowledgement form")
+        self.assertIn('name="msg" value="key-copied"', ack.group(1))
+        self.assertIn("I've copied it", ack.group(1))
+        page = self.client.get("/settings/credentials?msg=key-copied", auth=("u", "p"))
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("is no longer shown", page.text)
+        self.assertIn("laptop", page.text)
+        self.assertNotIn(key, page.text)
+        self.assertEqual(NEW_KEY.findall(page.text), [])
+        self.assertNotIn("no-store", page.headers.get("cache-control", ""))
+        sync = self.client.post("/api/v1/sync", json=body(str(uuid.uuid4())),
+                                headers={"Authorization": f"Bearer {key}"})
+        self.assertEqual(sync.status_code, 200, sync.text)
+
+    def test_plain_http_sync_url_is_flagged(self):
+        # testserver over http: clients would send the key unencrypted. Localhost and https are fine.
+        self.assertIn("opened over plain http", self.create("remote").text)
+        for base in ("http://localhost", "https://tracker.example"):
+            resp = self.client.post(f"{base}/settings/credentials", data={"name": base.split("/")[2]},
+                                    auth=("u", "p"), headers={"Origin": base})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertIn(f"TICKET_TRACKER_SYNC_URL={base}\n", resp.text)
+            self.assertNotIn("opened over plain http", resp.text, base)
+
+    def test_create_trims_the_name(self):
+        self.assertEqual(self.create("  ci-runner.01@home  ").status_code, 200)
+        self.assertEqual([r["name"] for r in self.rows()], ["ci-runner.01@home"])
+
+    def test_invalid_names_are_400(self):  # K3
+        self.assertEqual(self.create("Laptop").status_code, 200)
+        for name in ("", "   ", "x" * 65, "bad name", "a/b", "café", "laptop", "LAPTOP", "ALICE", "alice"):
+            resp = self.create(name)
+            self.assertEqual(resp.status_code, 400, name)
+            self.assertIn('role="alert">error: ', resp.text, name)
+            self.assertIn('aria-invalid="true"', self.name_input(resp.text), name)
+            self.assertNotIn("no-store", resp.headers.get("cache-control", ""), name)
+            self.assertEqual(NEW_KEY.findall(resp.text), [], name)
+            self.assertEqual(len(self.rows()), 1, name)
+        self.assertEqual(self.create("x" * 64).status_code, 200)
+        page = self.client.get("/settings/credentials", auth=("u", "p")).text
+        self.assertNotIn("aria-invalid", self.name_input(page))
+
+    def test_duplicate_name_race_is_400(self):  # K3: the unique index catches what the check missed
+        self.assertEqual(self.create("laptop").status_code, 200)
+        with mock.patch("app.main.queries.api_keys", return_value=[]):
+            resp = self.create("laptop")
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertIn('aria-invalid="true"', self.name_input(resp.text))
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.create("desktop").status_code, 200)  # the pooled connection is still usable
+
+    def test_a_revoked_name_can_be_reused(self):
+        self.create("laptop")
+        self.assertEqual(self.revoke(self.rows()[0]["key_id"]).status_code, 303)
+        self.assertEqual(self.create("laptop").status_code, 200)
+
+    def test_revoke(self):  # K4
+        self.create("laptop")
+        kid = self.rows()[0]["key_id"]
+        resp = self.revoke(kid)
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/settings/credentials?msg=key-revoked")
+        self.assertIsNotNone(self.rows()[0]["revoked_at"])
+        page = self.client.get(resp.headers["location"], auth=("u", "p")).text
+        self.assertIn('role="status">ok: Key revoked;', page)
+        self.assertNotIn(f'action="/settings/credentials/{kid}/revoke"', page)
+        for other in (kid, key_id("k1"), "nope"):  # again, the env key, an unknown id
+            resp = self.revoke(other)
+            self.assertEqual(resp.status_code, 303, other)
+            self.assertEqual(resp.headers["location"], "/settings/credentials?msg=key-unknown", other)
+        page = self.client.get("/settings/credentials?msg=key-unknown", auth=("u", "p")).text
+        self.assertIn('role="alert">error: ', page)
+
+    def test_writes_need_the_editor(self):  # T4
+        for path in ("/settings/credentials", "/settings/credentials/x/revoke"):
+            self.assertEqual(self.client.post(path, data={"name": "a"}, headers=SAME_ORIGIN).status_code, 401, path)
+            resp = self.client.post(path, data={"name": "a"}, auth=("u", "p"),
+                                    headers={"Origin": "https://evil.example"})
+            self.assertEqual(resp.status_code, 403, path)
+        self.assertEqual(self.rows(), [])
+
+    def test_viewer_redirects_to_login(self):  # T4
+        resp = self.client.get("/settings/credentials", follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/login?next=%2Fsettings%2Fcredentials")
+
+    def table(self, page, caption):
+        found = re.search(rf"<table[^>]*>\s*<caption[^>]*>{caption}</caption>(.*?)</table>", page, re.S)
+        self.assertIsNotNone(found, caption)
+        return found.group(1)
+
+    def row(self, table, text):
+        found = [r for r in re.findall(r"<tr[^>]*>.*?</tr>", table, re.S) if text in r]
+        self.assertEqual(len(found), 1, (text, table))
+        return found[0]
+
+    def test_keys_table(self):  # T2
+        self.create("old")
+        old = self.rows()[0]["key_id"]
+        self.revoke(old)
+        with self.app.state.pool.connection() as conn:  # a client still bound to the revoked key
+            conn.execute("INSERT INTO clients (client_id, api_key_name, api_key_id, last_seen) "
+                         "VALUES (%s, 'old', %s, '2026-03-04 05:06+00')", (str(uuid.uuid4()), old))
+        self.create("laptop")
+        new = self.rows()[1]["key_id"]
+        keys = self.table(self.client.get("/settings/credentials", auth=("u", "p")).text, "API keys")
+        # Client counts and last use come from one place for both sources.
+        self.assertIn("<td>1</td>", self.row(keys, ">old<"))
+        self.assertIn("2026-03-04 05:06 UTC", self.row(keys, ">old<"))
+        self.assertIn("<td>0</td>", self.row(keys, "laptop"))
+        env = self.row(keys, "alice")
+        self.assertIn("API_KEYS", env)
+        self.assertIn(key_id("k1"), env)
+        self.assertIn("<td>1</td>", env)  # the client synced in setUp
+        self.assertNotIn("<form", env)
+        laptop = self.row(keys, "laptop")
+        self.assertIn("dashboard", laptop)
+        self.assertIn("by u", laptop)
+        self.assertIn(">active<", laptop)
+        self.assertIn(f'action="/settings/credentials/{new}/revoke"', laptop)
+        self.assertIn("data-confirm=", laptop)
+        revoked = self.row(keys, ">old<")
+        self.assertIn('class="muted"', revoked)
+        self.assertIn("revoked 20", revoked)
+        self.assertNotIn("<form", revoked)
+        self.assertLess(keys.index("laptop"), keys.index(">old<"))  # active first
+
+    def test_clients_table(self):  # T3
+        self.create("laptop")
+        dash = self.rows()[0]
+        with self.app.state.pool.connection() as conn:
+            [env_client] = [r["client_id"] for r in conn.execute("SELECT client_id FROM clients")]
+            revoked, removed, unbound = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            conn.execute("""INSERT INTO clients (client_id, user_name, host, api_key_name, api_key_id) VALUES
+                            (%s, 'bob', 'box', 'laptop', %s), (%s, 'carol', 'pc', 'gone', 'deadbeefdeadbeef'),
+                            (%s, 'dan', 'old', NULL, NULL)""", (revoked, dash["key_id"], removed, unbound))
+        self.revoke(dash["key_id"])
+        clients = self.table(self.client.get("/settings/credentials", auth=("u", "p")).text, "Clients")
+        row = self.row(clients, str(env_client)[:8])
+        self.assertIn("dev@laptop", row)
+        self.assertIn("alice", row)
+        self.assertIn(">active<", row)
+        self.assertNotIn(str(env_client), row)  # only the first 8 characters
+        self.assertIn(">revoked<", self.row(clients, "bob@box"))
+        self.assertIn(">removed<", self.row(clients, "carol@pc"))
+        self.assertNotIn("removed", self.row(clients, "dan@old"))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ReadOnlyCredentialsTest(SettingsCase):
+    password = None
+
+    def test_read_only_without_password(self):  # T4
+        with self.app.state.pool.connection() as conn:
+            row = queries.create_api_key(conn, "laptop", "tt_dash", "u")
+        page = self.client.get("/settings/credentials")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("read-only: set DASHBOARD_PASSWORD", page.text)
+        self.assertIn("laptop", page.text)
+        self.assertNotIn("<form", page.text)
+        resp = self.client.post("/settings/credentials", data={"name": "x"}, headers=SAME_ORIGIN)
+        self.assertEqual(resp.status_code, 403)
+        resp = self.client.post(f"/settings/credentials/{row['key_id']}/revoke", headers=SAME_ORIGIN)
+        self.assertEqual(resp.status_code, 403)
+        with self.app.state.pool.connection() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) AS n FROM api_keys WHERE revoked_at IS NULL")
+                             .fetchone()["n"], 1)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ApiKeyWarningTest(DatabaseCase):
+    """K7: the startup warning only when neither API_KEYS nor an active dashboard key exists."""
+    REJECTED = "API_KEYS is empty and there is no active dashboard key: every sync request will be rejected"
+
+    def settings(self, url):
+        return Settings(database_url=url, api_keys={}, validate_interval=0, train_check_seconds=0)
+
+    def warned(self, api_keys=None) -> bool:
+        """Start a fresh app on the same schema; did its startup log the warning?"""
+        self.client.__exit__(None, None, None)
+        settings = self.settings(self.app.state.settings.database_url)
+        settings.api_keys.update(api_keys or {})
+        self.app = create_app(settings, self.registry)
+        self.client = TestClient(self.app)
+        with mock.patch("app.main.log.warning") as warning:
+            self.client.__enter__()
+        return any(c.args[0] == self.REJECTED for c in warning.call_args_list)
+
+    def test_warns_only_without_any_key(self):
+        self.assertTrue(self.warned())
+        with self.app.state.pool.connection() as conn:
+            row = queries.create_api_key(conn, "laptop", "tt_dash", "u")
+        self.assertFalse(self.warned())
+        with self.app.state.pool.connection() as conn:
+            queries.revoke_api_key(conn, row["key_id"])
+        self.assertTrue(self.warned())
+        self.assertFalse(self.warned({"k1": "alice"}))
+
+
+class ApiKeyDatabaseDownTest(unittest.TestCase):
+    """A database error while looking up a dashboard key refuses the request with 503 and no details."""
+
+    def setUp(self):
+        broken = mock.Mock()
+        broken.connection.side_effect = psycopg.OperationalError("database is down at secret-host")
+        with mock.patch("app.main.make_pool", return_value=broken):
+            self.app = create_app(Settings(database_url="postgresql://nowhere/db", api_keys={"k1": "alice"}))
+        self.addCleanup(drop_app_log_handler)
+        self.client = TestClient(self.app, raise_server_exceptions=False)  # no lifespan
+
+    def test_fails_closed(self):
+        with self.assertLogs("ticket_tracker.auth", "ERROR"):
+            resp = self.client.post("/api/v1/sync", json=body(str(uuid.uuid4())),
+                                    headers={"Authorization": "Bearer tt_other"})
+        self.assertEqual(resp.status_code, 503)
+        self.assertNotIn("secret-host", resp.text)
+        self.assertEqual(self.client.post("/api/v1/sync", json=body(str(uuid.uuid4()))).status_code, 401)
 
 
 class LoginThrottleDatabaseDownTest(unittest.TestCase):

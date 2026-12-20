@@ -236,12 +236,28 @@ machine makes both machines sync as one client.
 
 ## API keys
 
-**A client is bound to the first key it syncs with.** If that key is still in `API_KEYS`, a different key
-gets `403 this client_id is registered with a different API key`. To move a client to a new key, remove the
-old one from `API_KEYS` at the same time (see [recipes.md](recipes.md#rotate-or-revoke-an-api-key)).
+**A client is bound to the first key it syncs with.** If that key is still in `API_KEYS` or still an active
+dashboard key, a different key gets `403 this client_id is registered with a different API key`. To move a client
+to a new key, remove the old one from `API_KEYS` at the same time, or revoke it on the credentials tab (see
+[recipes.md](recipes.md#rotate-or-revoke-an-api-key)).
 
-**Once a key is removed, its clients can be claimed by any valid key.** That's what makes rotation work.
-It also means a client's id should be treated like a username: unguessable, but not secret.
+**Once a key is removed or revoked, its clients can be claimed by any valid key.** That's what makes rotation
+work: revoking a dashboard key frees its clients exactly like deleting a key from `API_KEYS`. It also means a
+client's id should be treated like a username: unguessable, but not secret.
+
+**A dashboard key is shown once.** Only its hash is stored, so the page that created it is the only place it
+appears (sent `no-store`). Refreshing that page re-posts the form with the same name, which is now taken, so it
+gets a 400 "already used" and the key isn't shown again. A lost key can't be recovered: create a new one and revoke
+the old.
+
+**A database outage refuses dashboard keys, not env keys.** `API_KEYS` keys are checked first, in memory. Any other
+key is looked up in Postgres, and if that lookup fails the sync gets `503 API key check unavailable` (and waits for
+the next sync) rather than a 401.
+
+**Key names are unique, binding isn't by name.** A new dashboard key's name must differ, ignoring case, from every
+`API_KEYS` name and every active dashboard key (a revoked key's name can be reused). An env key added later under
+a dashboard key's name is accepted, and both keep working: clients are bound to the key's fingerprint
+(`key_id`), not its name, and the credentials tab lists both with their source.
 
 **`sync_api_key` is only the key, not the `name:key` pair.** `API_KEYS` on the server holds `name:key`; the
 client's `sync_api_key` (or `TICKET_TRACKER_SYNC_KEY`) gets the part after the colon. Copying the whole pair gives
@@ -297,5 +313,7 @@ and tables still show only the chosen range, so the two totals differ when the r
 **Projects with no usage in the range aren't in the dashboard table.** Their settings and estimates are linked
 from the list on `/settings`.
 
-**Destructive buttons ask for confirmation in the browser.** "disable", "remove token" and "clear admin budget"
-use a `confirm()` dialog; with JavaScript off they submit straight away.
+**Destructive buttons ask for confirmation in the browser.** "disable", "remove token", "clear admin budget" and
+"revoke" open the page's own modal (`#confirm-dialog` in `base.html`); Escape or "cancel" keeps the page. A
+browser without `<dialog>` (Safari before 15.4) gets the native `window.confirm` instead. With JavaScript off they
+submit straight away.

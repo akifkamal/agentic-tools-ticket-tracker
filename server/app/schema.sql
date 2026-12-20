@@ -228,3 +228,16 @@ CREATE TABLE IF NOT EXISTS login_failures (
     last_at     timestamptz NOT NULL,
     next_at     timestamptz NOT NULL
 );
+
+-- Sync API keys created on the dashboard (docs/prd/api-credentials.md K1), next to the API_KEYS env ones. key_id is
+-- config.key_id(key) (what clients.api_key_id binds to), key_hash its full SHA-256 for the lookup; the key itself is
+-- never stored. revoked_at NULL = active; active names are unique ignoring case.
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id      text PRIMARY KEY,
+    key_hash    text NOT NULL UNIQUE,
+    name        text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    created_by  text,
+    revoked_at  timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS api_keys_active_name ON api_keys (lower(name)) WHERE revoked_at IS NULL;

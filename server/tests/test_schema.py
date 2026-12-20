@@ -158,6 +158,23 @@ class SchemaTest(unittest.TestCase):
             conn.execute("INSERT INTO retrain_outcomes (scope, queued_at) VALUES (1, now())")
             self.assertIsNone(conn.execute("SELECT at FROM retrain_outcomes WHERE scope = 1").fetchone()[0])
 
+    def test_api_keys_table(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            self.assertEqual(self.columns(conn, "api_keys"),
+                             {"key_id", "key_hash", "name", "created_at", "created_by", "revoked_at"})
+            insert = "INSERT INTO api_keys (key_id, key_hash, name) VALUES (%s, %s, %s)"
+            conn.execute(insert, ("a", "ha", "laptop"))
+            conn.execute(SCHEMA)
+            self.assertIsNotNone(conn.execute("SELECT created_at FROM api_keys").fetchone()[0])
+            with self.assertRaises(psycopg.errors.UniqueViolation):    # active names are unique, ignoring case
+                conn.execute(insert, ("b", "hb", "LAPTOP"))
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                conn.execute(insert, ("c", "ha", "other"))
+            conn.execute("UPDATE api_keys SET revoked_at = now()")
+            conn.execute(insert, ("b", "hb", "Laptop"))                # free again once revoked
+
     def init_schema_pool(self):
         from app.db import make_pool
         pool = make_pool(self.url)

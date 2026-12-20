@@ -232,17 +232,17 @@ class StateTest(unittest.TestCase):
         self.assertFalse(app_log.propagate)
 
     def test_import_with_only_the_broker_url(self):
-        # Beat gets no secrets (compose): importing app.worker, and so app.main's create_app(), needs no DATABASE_URL
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("DATABASE_URL", "GITHUB_TOKEN", "SECRET_KEY", "API_KEYS")}
-        env["CELERY_BROKER_URL"] = "redis://127.0.0.1:1/0"
+        # Beat gets no secrets (compose): importing app.worker, and so app.main's create_app(), needs no DATABASE_URL.
+        # Set empty rather than removed: Settings.from_env() loads server/.env, which never overrides a set variable.
+        env = {**os.environ, "DATABASE_URL": "", "GITHUB_TOKEN": "", "SECRET_KEY": "", "API_KEYS": "",
+               "CELERY_BROKER_URL": "redis://127.0.0.1:1/0"}
         out = subprocess.run([sys.executable, "-c", "import app.worker as w; print(w.celery.conf.broker_url)"],
                              cwd=SERVER, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("redis://127.0.0.1:1/0", out.stdout)
 
     def test_import_without_broker_url(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("CELERY_BROKER_URL", "DATABASE_URL")}
+        env = {**os.environ, "CELERY_BROKER_URL": "", "DATABASE_URL": ""}  # empty, so server/.env can't fill them
         out = subprocess.run([sys.executable, "-c", "import app.worker as w; print(sorted(w.celery.tasks))"],
                              cwd=SERVER, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -280,7 +280,9 @@ class ApiLifespanTest(unittest.TestCase):
                     started.add(name)
                 return loop
 
-            settings = Settings(database_url=TEST_DB, broker_url=broker_url, validate_interval=60,
+            # An env key skips the startup key check, which needs the (here uncreated) api_keys table.
+            settings = Settings(database_url=TEST_DB, api_keys={"k1": "alice"}, broker_url=broker_url,
+                                validate_interval=60,
                                 decider_url="http://decider", score_interval=60, train_check_seconds=60)
             self.addCleanup(drop_app_log_handler)
             with mock.patch("app.main.run_validator", fake("validator")), \
@@ -292,7 +294,8 @@ class ApiLifespanTest(unittest.TestCase):
 
     def in_process_app(self):
         self.addCleanup(drop_app_log_handler)
-        return create_app(Settings(database_url=TEST_DB, validate_interval=0, train_check_seconds=0), Registry([]))
+        return create_app(Settings(database_url=TEST_DB, api_keys={"k1": "alice"}, validate_interval=0,
+                                   train_check_seconds=0), Registry([]))  # the key: no api_keys lookup at startup
 
     def test_shutdown_waits_for_in_process_jobs(self):
         # The pool is closed only after a running job finished, so the job doesn't fail half-way

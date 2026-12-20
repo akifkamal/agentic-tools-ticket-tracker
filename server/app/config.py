@@ -3,12 +3,33 @@ from __future__ import annotations
 
 import hashlib
 import os
+import secrets
 from dataclasses import dataclass, field
+
+from dotenv import load_dotenv
 
 
 def key_id(key: str) -> str:
     """Fingerprint of an API key: what a client is bound to, without storing the key itself."""
     return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def key_hash(key: str) -> str:
+    """Full SHA-256 hex of an API key: how a dashboard key is looked up (`api_keys.key_hash`), never the key."""
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+API_KEY_PREFIX = "tt_"
+
+
+def new_api_key() -> str:
+    """A fresh dashboard API key, shown once to whoever created it."""
+    return API_KEY_PREFIX + secrets.token_urlsafe(32)
+
+
+def dashboard_shaped(key: str) -> bool:
+    """Whether `key` could be one made by `new_api_key`, so other bearer tokens never cost a database lookup."""
+    return key.startswith(API_KEY_PREFIX) and len(key) <= 64
 
 
 def parse_api_keys(raw: str) -> dict[str, str]:
@@ -90,6 +111,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        load_dotenv()
         env = os.environ
         return cls(
             database_url=env.get("DATABASE_URL") or None,

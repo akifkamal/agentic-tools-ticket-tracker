@@ -409,12 +409,28 @@ class TrendChartTest(unittest.TestCase):
         self.assertNotIn("aria-describedby", plain)
 
     def test_danger_form_macro(self):
-        # D1: still submits without JavaScript; with it, asks first.
+        # D1: still submits without JavaScript; with it, asks first in the page's modal (base.html), not confirm().
         html = str(macros().danger_form("/x/delete", "remove token", "Remove the token?", {"enabled": 0}))
-        self.assertRegex(html, r'<form method="post" action="/x/delete"[^>]*onsubmit="return confirm\(')
-        self.assertIn('data-confirm="Remove the token?"', html)
+        self.assertRegex(html, r'<form method="post" action="/x/delete" data-confirm="Remove the token\?"'
+                               r' data-confirm-label="remove token">')
+        self.assertNotIn("onsubmit", html)
         self.assertIn('<button type="submit" class="danger">remove token</button>', html)
         self.assertIn('<input type="hidden" name="enabled" value="0">', html)
+
+    def test_confirmation_is_a_modal_dialog(self):
+        # The page's one <dialog>: labelled by its title, described by the message, cancel focused first.
+        base = (TEMPLATES / "base.html").read_text(encoding="utf-8")
+        dialog = re.search(r'<dialog id="confirm-dialog".*?</dialog>', base, re.S)
+        self.assertIsNotNone(dialog)
+        self.assertIn('aria-labelledby="confirm-title"', dialog.group(0))
+        self.assertIn('aria-describedby="confirm-message"', dialog.group(0))
+        self.assertRegex(dialog.group(0), r'<button[^>]*value="cancel"[^>]*autofocus')
+        self.assertIn('class="danger"', dialog.group(0))
+        self.assertIn("showModal()", base)
+        # No native alert/confirm/prompt dialogs in the dashboard (window.confirm is the fallback without <dialog>).
+        for path in TEMPLATES.glob("*"):
+            text = path.read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"(?<![\w.])(alert|confirm|prompt)\(", text), path.name)
 
     def test_ext_macro(self):
         # C6
@@ -526,12 +542,34 @@ class SettingsPagesTest(SettingsCase):
         for action in ("estimates", "token/delete"):
             form = re.search(rf'<form[^>]*action="/projects/{self.gh}/settings/{action}".*?</form>', page, re.S)
             self.assertIsNotNone(form, action)
-            self.assertIn("return confirm(", form.group(0), action)
+            self.assertIn("data-confirm=", form.group(0), action)
             self.assertIn('class="danger"', form.group(0), action)
         self.post(self.gh, "estimates", {"enabled": "0"})
         page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
         form = re.search(rf'<form[^>]*action="/projects/{self.gh}/settings/estimates".*?</form>', page, re.S)
-        self.assertNotIn("confirm(", form.group(0))  # enabling isn't destructive
+        self.assertNotIn("data-confirm", form.group(0))  # enabling isn't destructive
+
+    def test_settings_tabs(self):
+        # T1: one tab bar of links on both settings pages, the current tab marked.
+        for path, current in (("/settings", "/settings"), ("/settings/credentials", "/settings/credentials")):
+            page = self.client.get(path, auth=("u", "p")).text
+            nav = re.findall(r'<nav class="tabs" aria-label="settings sections">(.*?)</nav>', page, re.S)
+            self.assertEqual(len(nav), 1, path)
+            links = dict(re.findall(r'<a href="([^"]+)"([^>]*)>', nav[0]))
+            self.assertEqual(set(links), {"/settings", "/settings/credentials"}, path)
+            for href, attrs in links.items():
+                self.assertEqual('aria-current="page"' in attrs, href == current, (path, href))
+        page = self.client.get("/settings/credentials", auth=("u", "p")).text
+        self.assertRegex(page, r'<a href="/">dashboard</a>/<a href="/settings">settings</a>/'
+                               r'<a href="/settings/credentials" aria-current="page">credentials</a>')
+        self.assertIn('aria-label="Back to settings"', back_link(page))
+        self.assertRegex(page, r'<form[^>]*method="post" action="/settings/credentials"')
+        self.assertIn('maxlength="64"', tag(page, "name"))
+
+    def test_tabs_css_uses_tokens(self):
+        rules = re.findall(r"\.tabs[^{]*\{([^}]*)\}", BASE)
+        self.assertTrue(rules)
+        self.assertNotRegex(" ".join(rules), r"#[0-9a-fA-F]{3}")
 
     def test_retrain_form_is_busy(self):
         # D2
@@ -1004,7 +1042,6 @@ class TicketPageUxTest(EstimatesCase):
         admin = section(page, "admin-budget")
         form = re.search(rf'<form[^>]*action="/tickets/{self.ticket}/budget/clear".*?</form>', admin, re.S).group(0)
         self.assertIn('class="danger"', form)
-        self.assertIn("return confirm(", form)
         self.assertRegex(form, r'data-confirm="[^"]*next sync[^"]*"')
         self.assertIn('<input type="hidden" name="start"', form)
         self.assertRegex(page, r'<h1>\s*<a href="https://github.com/acme/widgets/issues/12">#12</a>'
@@ -1107,8 +1144,8 @@ class TableCaptionTest(ModelCase):
 
     def pages(self):
         return {path: self.client.get(path, auth=("u", "p")) for path in (
-            f"/tickets/{self.done}", f"/projects/{self.gh}/settings", "/settings", f"/projects/{self.gh}/estimates",
-            "/?start=2026-11-01&end=2026-11-30", "/trends")}
+            f"/tickets/{self.done}", f"/projects/{self.gh}/settings", "/settings", "/settings/credentials",
+            f"/projects/{self.gh}/estimates", "/?start=2026-11-01&end=2026-11-30", "/trends")}
 
     def test_every_table_has_a_caption(self):
         pages = self.pages()
@@ -1119,6 +1156,8 @@ class TableCaptionTest(ModelCase):
         captions = re.findall(r'<caption class="sr-only">([^<]+)</caption>', pages[f"/tickets/{self.done}"].text)
         for name in ("by model", "by user", "by day", "Pull requests", "Budget history"):
             self.assertTrue(any(name in c for c in captions), (name, captions))
+        captions = re.findall(r'<caption class="sr-only">([^<]+)</caption>', pages["/settings/credentials"].text)
+        self.assertEqual(captions, ["API keys", "Clients"])
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
@@ -1126,7 +1165,7 @@ class ReadOnlyTableCaptionTest(TableCaptionTest):
     password = None
 
     def test_every_table_has_a_caption(self):
-        for path in (f"/projects/{self.gh}/settings", "/settings"):
+        for path in (f"/projects/{self.gh}/settings", "/settings", "/settings/credentials"):
             resp = self.client.get(path)
             self.assertEqual(resp.status_code, 200, path)
             self.assertNotIn("<form", resp.text, path)

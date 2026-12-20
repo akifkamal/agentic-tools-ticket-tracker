@@ -112,8 +112,15 @@ psql-tt -c "UPDATE tickets SET validation_status = 'pending' WHERE validation_st
 
 ## Rotate or revoke an API key
 
-A client is bound to the first key it synced with, until that key leaves `API_KEYS`. So replace the old key in
-the same edit as adding the new one:
+A client is bound to the first key it synced with, until that key is revoked on the dashboard or leaves
+`API_KEYS`. On the dashboard (settings → credentials, needs the dashboard login):
+
+1. Create a new key, e.g. `alice-2` (names are unique among active keys, ignoring case). Copy it: it's shown once.
+2. Alice puts it in `sync_api_key` in her `~/.ticket-tracker/config.json` (the page shows the snippet).
+3. Revoke the old key. Its clients are freed, and Alice's next sync rebinds her client to the new key.
+
+Between steps 2 and 3, Alice's syncs fail with 403 (her client is still bound to the old key) and her rows wait.
+Nothing is lost. For a key in `API_KEYS`, replace the old key in the same edit as adding the new one:
 
 1. In `server/.env`, change `alice:<old>` to `alice:<new>`.
 2. Apply it with `dc up -d`. Compose recreates the API container with the new environment.
@@ -121,8 +128,9 @@ the same edit as adding the new one:
 
 Between steps 2 and 3, Alice's syncs fail with 401 and her rows wait. Nothing is lost.
 
-To **revoke** a key, delete it from `API_KEYS` and run `dc up -d`. The data already synced stays. To see which
-clients used a key:
+To **revoke** a key, press revoke on the credentials tab (a dashboard key), or delete it from `API_KEYS` and run
+`dc up -d` (an env key; the tab has no revoke button for those). Syncs with it get 401 right away, and the data
+already synced stays. The credentials tab lists the clients bound to each key; in SQL:
 
 ```
 psql-tt -c "SELECT client_id, user_name, host, last_seen FROM clients WHERE api_key_name = 'alice'"
@@ -130,10 +138,11 @@ psql-tt -c "SELECT client_id, user_name, host, last_seen FROM clients WHERE api_
 
 ## Add a developer
 
-1. Generate a key: `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
-2. Add `name:key` to `API_KEYS` in `server/.env`, then run `dc up -d`.
-3. Send them the URL and key for their `~/.ticket-tracker/config.json`:
-   `{"sync_url": "https://tracker.example.com", "sync_api_key": "<key>"}`.
+1. Create a key named after them at settings → credentials. The page shows it once, with the URL and the
+   `config.json` snippet; send them that.
+2. Or, with the env var: generate a key (`python -c "import secrets; print(secrets.token_urlsafe(32))"`), add
+   `name:key` to `API_KEYS` in `server/.env`, run `dc up -d`, and send them the URL and key for their
+   `~/.ticket-tracker/config.json`: `{"sync_url": "https://tracker.example.com", "sync_api_key": "<key>"}`.
 
 Their first sync uploads their existing local history.
 

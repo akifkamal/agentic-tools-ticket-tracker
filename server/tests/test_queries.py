@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app import queries
+from app.config import key_hash, key_id
 from app.db import SCHEMA
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -731,6 +732,57 @@ class LoginFailuresTest(DbCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(checked), 1)
         self.assertEqual(self.row()["failures"], 21)
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ApiKeysTest(DbCase):
+    def client(self, key_id, last_seen, user="ann"):
+        self.conn.execute("INSERT INTO clients (client_id, user_name, host, api_key_name, api_key_id, last_seen) "
+                          "VALUES (%s, %s, 'box', 'k', %s, %s)", (str(uuid.uuid4()), user, key_id, last_seen))
+
+    def test_create_lookup_revoke(self):
+        row = queries.create_api_key(self.conn, "laptop", "tt_secret", "admin")
+        self.assertEqual((row["key_id"], row["key_hash"], row["name"], row["created_by"], row["revoked_at"]),
+                         (key_id("tt_secret"), key_hash("tt_secret"), "laptop", "admin", None))
+        self.assertIsNotNone(row["created_at"])
+        self.assertEqual(queries.api_key_by_hash(self.conn, key_hash("tt_secret")), ("laptop", key_id("tt_secret")))
+        self.assertIsNone(queries.api_key_by_hash(self.conn, key_hash("tt_other")))
+        self.assertTrue(queries.has_active_api_key(self.conn))
+        self.assertTrue(queries.revoke_api_key(self.conn, key_id("tt_secret")))
+        self.assertIsNone(queries.api_key_by_hash(self.conn, key_hash("tt_secret")))
+        self.assertFalse(queries.has_active_api_key(self.conn))
+        self.assertFalse(queries.revoke_api_key(self.conn, key_id("tt_secret")))    # already revoked
+        self.assertFalse(queries.revoke_api_key(self.conn, "nope"))
+
+    def test_the_key_is_stored_nowhere(self):
+        queries.create_api_key(self.conn, "laptop", "tt_secret", "admin")
+        row = self.conn.execute("SELECT * FROM api_keys").fetchone()
+        self.assertNotIn("tt_secret", [str(v) for v in row.values()])
+
+    def test_active_names_are_unique_ignoring_case(self):
+        queries.create_api_key(self.conn, "laptop", "tt_a", None)
+        with self.assertRaises(psycopg.errors.UniqueViolation):
+            queries.create_api_key(self.conn, "LAPTOP", "tt_b", None)
+        queries.revoke_api_key(self.conn, key_id("tt_a"))
+        queries.create_api_key(self.conn, "Laptop", "tt_b", None)
+        self.assertEqual(queries.active_api_key_names(self.conn), ["Laptop"])
+
+    def test_listing_and_active_names(self):
+        queries.create_api_key(self.conn, "old", "tt_old", None)
+        queries.revoke_api_key(self.conn, key_id("tt_old"))
+        queries.create_api_key(self.conn, "busy", "tt_busy", "admin")
+        queries.create_api_key(self.conn, "idle", "tt_idle", None)
+        rows = queries.api_keys(self.conn)
+        self.assertEqual([r["name"] for r in rows][2], "old")                       # revoked keys last
+        self.assertIsNotNone(rows[2]["revoked_at"])
+        self.assertNotIn("key_hash", rows[0])
+        self.assertEqual(sorted(queries.active_api_key_names(self.conn)), ["busy", "idle"])
+
+    def test_clients_newest_first(self):
+        self.client("x", at(2), user="early")
+        self.client("x", at(9), user="late")
+        names = [r["user_name"] for r in queries.clients(self.conn)]
+        self.assertEqual(names, [None, "late", "early"])                            # setUp's client: seen now
 
 
 if __name__ == "__main__":
