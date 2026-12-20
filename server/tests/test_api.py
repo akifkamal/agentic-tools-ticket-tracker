@@ -1463,6 +1463,17 @@ class CredentialsTest(DatabaseCase):
         self.assertEqual(self.post_sync(str(uuid.uuid4()), "k1").status_code, 200)  # the env key still works
         self.assertEqual(self.post_sync(str(uuid.uuid4()), "unknown").status_code, 401)
 
+    def test_key_revoked_after_the_check_writes_nothing(self):  # K5: the key is re-checked in ingest's transaction
+        row = self.create_key("laptop", "tt_dash")
+        self.revoke(row["key_id"])
+        cid = str(uuid.uuid4())
+        with mock.patch.object(queries, "api_key_by_hash", return_value=("laptop", row["key_id"])):  # checked before
+            resp = self.post_sync(cid, "tt_dash")
+        self.assertEqual(resp.status_code, 401, resp.text)
+        self.assertIsNone(self.client_row(cid))
+        with self.app.state.pool.connection() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM usage WHERE usage_id = 'u1'").fetchone())
+
     def test_sync_commits_before_the_estimates(self):  # K6: reading the active keys mustn't defer ingest's commit
         from app import sync
         states = []
@@ -1593,8 +1604,9 @@ class CredentialsPageTest(SettingsCase):
 
     def test_duplicate_name_race_is_400(self):  # K3: the unique index catches what the check missed
         self.assertEqual(self.create("laptop").status_code, 200)
-        with mock.patch("app.main.queries.api_keys", return_value=[]):
+        with mock.patch("app.main.queries.active_api_key_names", return_value=[]),                 mock.patch("app.main.queries.create_api_key", wraps=queries.create_api_key) as insert:
             resp = self.create("laptop")
+        insert.assert_called_once()  # past the name check: the index is what refused it
         self.assertEqual(resp.status_code, 400, resp.text)
         self.assertIn('aria-invalid="true"', self.name_input(resp.text))
         self.assertEqual(len(self.rows()), 1)
@@ -1661,7 +1673,7 @@ class CredentialsPageTest(SettingsCase):
         self.assertIn("<td>0</td>", self.row(keys, "laptop"))
         env = self.row(keys, "alice")
         self.assertIn("API_KEYS", env)
-        self.assertIn(key_id("k1"), env)
+        self.assertNotIn(key_id("k1"), keys)  # an env key's fingerprint is an unsalted hash of a hand-picked key
         self.assertIn("<td>1</td>", env)  # the client synced in setUp
         self.assertNotIn("<form", env)
         laptop = self.row(keys, "laptop")

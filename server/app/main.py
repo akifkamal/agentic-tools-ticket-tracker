@@ -31,7 +31,7 @@ from .db import init_schema, make_pool
 from .models import SyncRequest, SyncResponse
 from .providers import Registry, default_registry
 from .providers.github import GitHub
-from .sync import ClientKeyMismatch, UnknownSession, ingest
+from .sync import ClientKeyMismatch, KeyRevoked, UnknownSession, ingest
 from .scorer import run_scorer
 from .trainer import run_trainer
 from .validator import run_validator
@@ -633,6 +633,8 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
             raise HTTPException(403, "this client_id is registered with a different API key") from None
         except UnknownSession as exc:
             raise HTTPException(422, f"budget event for unknown session {exc}") from None
+        except KeyRevoked:
+            raise HTTPException(401, "invalid API key", headers={"WWW-Authenticate": "Bearer"}) from None
 
     @app.get("/api/v1/summary")
     def summary(_: None = Depends(api_viewer), f: queries.Filters = Depends(filters), conn=Depends(db)):

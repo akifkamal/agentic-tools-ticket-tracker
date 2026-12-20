@@ -20,6 +20,10 @@ class ClientKeyMismatch(Exception):
     """The client_id is bound to a different API key that is still configured."""
 
 
+class KeyRevoked(Exception):
+    """The request's dashboard key was revoked after `main.client_key` accepted it."""
+
+
 class UnknownSession(Exception):
     """A budget event names a session that is neither in the request nor stored for this client."""
 
@@ -94,6 +98,11 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], env
        response also carries the estimates of the covered projects (`_estimates`)."""
     client_id = req.client.client_id
     with conn.transaction():
+        # The key was checked on another connection; re-checked here, FOR SHARE, so a revoke either lands first
+        # (and this request writes nothing) or waits for this commit.
+        if key[1] not in env_key_ids and conn.execute(
+                "SELECT 1 FROM api_keys WHERE key_id = %s AND revoked_at IS NULL FOR SHARE", (key[1],)).fetchone() is None:
+            raise KeyRevoked(key[0])
         # A client_id belongs to the API key that first registered it, so one key can't overwrite the
         # usage of clients that sync with another. Once that key is removed from API_KEYS (rotated or
         # revoked), the client's next key takes it over.

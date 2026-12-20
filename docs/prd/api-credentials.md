@@ -48,8 +48,10 @@ editing `server/.env` and restarting the stack. Nothing on the dashboard shows w
 - **K5 Authentication.** `client_key()` accepts an `API_KEYS` key (constant-time compare, as today) or an active
   dashboard key (lookup by `key_hash`, only when no env key matches). It returns `(name, key_id)` either way. A
   revoked or unknown key gives 401. A database error during the lookup gives 503 with no details (fail closed, as
-  the login check does). *Test:* a new key syncs (200); after revoke → 401; an env key still works; a failing
-  database → 503.
+  the login check does). `ingest()` re-checks a dashboard key at the start of its transaction (`FOR SHARE`), so a
+  key revoked after the lookup writes nothing and gets 401, and a revoke can't land in the middle of a sync. *Test:* a
+  new key syncs (200); after revoke → 401; an env key still works; a failing database → 503; a key revoked after the
+  lookup → 401 with no rows written.
 - **K6 Binding.** A client's key is current while it is an `API_KEYS` key (ids passed to `ingest()`) or an active
   dashboard key (checked by the binding upsert itself, in the same statement). *Test:* a client bound to
   dashboard key A gets 403 with key B while A is active; after A is revoked, B takes it over (200).
@@ -62,7 +64,8 @@ editing `server/.env` and restarting the stack. Nothing on the dashboard shows w
   `<nav aria-label="settings sections">` of links. The current tab has `aria-current="page"`. Breadcrumbs:
   `dashboard / settings / credentials`.
 - **T2 Keys table.** It has a `<caption>` and one row per key: name, source (`dashboard` / `API_KEYS`), fingerprint
-  (`key_id`), created (and by whom, for dashboard keys), last used (max `clients.last_seen` of its clients, `—` if
+  (`key_id`, dashboard keys only: an `API_KEYS` key may be hand-picked, and its fingerprint is an unsalted hash of
+  it, so it is never shown), created (and by whom, for dashboard keys), last used (max `clients.last_seen` of its clients, `—` if
   none), number of clients, status (`active` / `revoked <time>`), and a revoke action for active dashboard keys when
   `can_edit`. Revoked keys are listed after the active ones, muted.
 - **T3 Clients table.** It has a `<caption>` and one row per `clients` row: user@host, client id (first 8
