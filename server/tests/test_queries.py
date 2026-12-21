@@ -295,6 +295,23 @@ class SessionSumsTest(DbCase):
         self.assertEqual((life["turns"], life["sessions"], life["tokens"]), (7, 2, 40))
         self.assertEqual(life["session_seconds"], 65 * 60)
 
+    def test_wasted_sums(self):
+        # R2: SUMS carries the wasted tokens and cost (0 when nothing is wasted), in every breakdown.
+        self.conn.execute("UPDATE usage SET cost_usd = 0.5 WHERE usage_id IN ('u1', 'u4')")
+        self.conn.execute("UPDATE usage SET wasted = true WHERE usage_id IN ('u1', 'u4')")  # one slice, its subagent
+        rows = {r["ticket_id"]: r for r in queries.by_ticket(self.conn, self.NOVEMBER)}
+        self.assertEqual((rows[self.ticket]["tokens"], rows[self.ticket]["wasted_tokens"]), (40, 20))
+        self.assertEqual(rows[self.ticket]["wasted_cost"], 1.0)
+        self.assertEqual((rows[self.other]["wasted_tokens"], rows[self.other]["wasted_cost"]), (0, 0.0))
+        totals = queries.totals(self.conn, self.NOVEMBER)
+        self.assertEqual((totals["wasted_tokens"], totals["wasted_cost"]), (20, 1.0))
+        life = queries.ticket_lifetime(self.conn, self.ticket)
+        self.assertEqual((life["wasted_tokens"], life["wasted_cost"]), (20, 1.0))
+        self.assertEqual(queries.ticket_breakdown(self.conn, self.ticket, self.NOVEMBER)["totals"]["wasted_tokens"],
+                         20)
+        empty = queries.ticket_lifetime(self.conn, self.new_ticket("14"))
+        self.assertEqual((empty["wasted_tokens"], empty["wasted_cost"]), (0, 0.0))
+
     def test_ticket_without_usage(self):
         third = self.new_ticket("14")
         life = queries.ticket_lifetime(self.conn, third)
@@ -783,6 +800,194 @@ class ApiKeysTest(DbCase):
         self.client("x", at(9), user="late")
         names = [r["user_name"] for r in queries.clients(self.conn)]
         self.assertEqual(names, [None, "late", "early"])                            # setUp's client: seen now
+
+
+REMOTE = "git@github.com:acme/widgets.git"
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class SliceCorrectionsTest(DbCase):
+    """Reassigning and wasting slices (docs/prd/session-corrections.md C1-C6)."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute("UPDATE clients SET user_name = 'ann', host = 'box'")
+        self.third = self.new_ticket("14")
+        # s1 worked on #12 with a subagent (sub) that has one of its own (subsub), then switched to #14.
+        self.session("s1")
+        self.session("sub", parent="s1")
+        self.session("subsub", parent="sub")
+        self.row("u1", "s1", self.ticket, 100, at(1))
+        self.row("u2", "sub", self.ticket, 20, at(2), subagent=True)
+        self.row("u3", "subsub", self.ticket, 3, at(3), subagent=True)
+        self.row("u4", "s1", self.third, 1000, at(4))
+
+    def session(self, sid, parent=None, remote=REMOTE):
+        self.conn.execute(
+            "INSERT INTO sessions (client_id, session_id, agent, project_id, parent_id, repo_remote, started_at, "
+            "last_seen_at) VALUES (%s, %s, 'claude', %s, %s, %s, %s, %s)",
+            (CLIENT, sid, self.project, parent, remote, at(1), at(1)))
+
+    def row(self, uid, session, ticket, tokens, when, subagent=False):
+        """A usage row as ingest stores it: effective = reported ticket until corrections are applied."""
+        self.use(uid, when, session=session, ticket=ticket, tokens=tokens, cost=tokens / 1000, subagent=subagent)
+        self.conn.execute("UPDATE usage SET reported_ticket_id = ticket_id WHERE usage_id = %s", (uid,))
+
+    def tickets(self):
+        return {r["usage_id"]: (r["ticket_id"], r["reported_ticket_id"], r["wasted"]) for r in self.conn.execute(
+            "SELECT usage_id, ticket_id, reported_ticket_id, wasted FROM usage")}
+
+    def correct(self, session="s1", from_ticket=None, **kw):
+        return queries.correct_slice(self.conn, CLIENT, session, from_ticket or self.ticket, set_by="admin", **kw)
+
+    def corrections(self):
+        return self.conn.execute("SELECT session_id, from_ticket_id, to_ticket_id, wasted, set_by "
+                                 "FROM slice_corrections ORDER BY session_id, from_ticket_id").fetchall()
+
+    def events(self):
+        return [(e["session_id"], e["from_ticket_id"], e["old_ticket_id"], e["new_ticket_id"], e["wasted"],
+                 e["set_by"]) for e in self.conn.execute(
+            "SELECT * FROM slice_correction_events ORDER BY event_id")]
+
+    def test_reassign_moves_subagents_at_any_depth_and_only_that_slice(self):
+        self.assertEqual(self.correct(to_ticket_id=self.other), "ok")
+        t, o, th = self.ticket, self.other, self.third
+        self.assertEqual(self.tickets(), {"u1": (o, t, False), "u2": (o, t, False), "u3": (o, t, False),
+                                          "u4": (th, th, False)})   # the session's #14 slice stays put
+        self.assertEqual(self.corrections(), [{"session_id": "s1", "from_ticket_id": t, "to_ticket_id": o,
+                                               "wasted": False, "set_by": "admin"}])
+        self.assertEqual(self.events(), [("s1", t, t, o, False, "admin")])
+
+    def test_undo_deletes_the_correction(self):
+        self.correct(to_ticket_id=self.other)
+        self.assertEqual(self.correct(to_ticket_id=self.ticket), "ok")
+        self.assertEqual({k: v[0] for k, v in self.tickets().items()},
+                         {"u1": self.ticket, "u2": self.ticket, "u3": self.ticket, "u4": self.third})
+        self.assertEqual(self.corrections(), [])
+        self.assertEqual(self.events()[-1], ("s1", self.ticket, self.other, self.ticket, False, "admin"))
+
+    def test_wasted_on_and_off_keeps_the_reassignment(self):
+        self.assertEqual(self.correct(wasted=True), "ok")
+        self.assertEqual({k: v[2] for k, v in self.tickets().items()},
+                         {"u1": True, "u2": True, "u3": True, "u4": False})
+        self.assertEqual(self.corrections()[0]["to_ticket_id"], None)    # wasted only: kept, not reassigned
+        self.correct(to_ticket_id=self.other)                            # the flag survives a reassignment
+        self.assertEqual(self.tickets()["u2"], (self.other, self.ticket, True))
+        self.correct(wasted=False)                                       # and a reassignment survives clearing it
+        self.assertEqual(self.tickets()["u2"], (self.other, self.ticket, False))
+        self.assertEqual(len(self.corrections()), 1)
+        self.correct(to_ticket_id=self.ticket)                           # neither: the row goes
+        self.assertEqual(self.corrections(), [])
+        self.assertEqual(self.events(), [
+            ("s1", self.ticket, self.ticket, self.ticket, True, "admin"),
+            ("s1", self.ticket, self.ticket, self.other, True, "admin"),
+            ("s1", self.ticket, self.other, self.other, False, "admin"),
+            ("s1", self.ticket, self.other, self.ticket, False, "admin")])
+
+    def test_no_change_writes_no_event(self):
+        self.assertEqual(self.correct(wasted=False), "ok")
+        self.assertEqual(self.correct(to_ticket_id=self.ticket), "ok")
+        self.assertEqual((self.corrections(), self.events()), ([], []))
+
+    def assert_nothing_written(self):
+        self.assertEqual((self.corrections(), self.events()), ([], []))
+        self.assertTrue(all(v[0] == v[1] and not v[2] for v in self.tickets().values()))
+
+    def test_no_remote(self):
+        self.session("bare", remote="")
+        self.row("b1", "bare", self.ticket, 5, at(5))
+        self.session("nulled", remote=None)
+        self.row("n1", "nulled", self.ticket, 5, at(5))
+        self.row("o1", "orphan", self.ticket, 5, at(5))      # its session row hasn't synced: its own root
+        for sid in ("bare", "nulled", "orphan"):
+            self.assertEqual(self.correct(session=sid, to_ticket_id=self.other), "no-remote")
+            self.assertEqual(self.correct(session=sid, wasted=True), "no-remote")
+        self.assert_nothing_written()
+
+    def test_unknown(self):
+        self.assertEqual(self.correct(from_ticket=self.other, wasted=True), "unknown")   # no usage reported there
+        self.assertEqual(self.correct(session="sub", wasted=True), "unknown")            # not a root session
+        self.assertEqual(self.correct(session="nope", wasted=True), "unknown")
+        self.assertEqual(self.correct(wasted=True, current_ticket_id=self.other), "unknown")  # moved meanwhile
+        self.assert_nothing_written()
+        self.assertEqual(self.correct(wasted=True, current_ticket_id=self.ticket), "ok")
+
+    def test_target_in_another_project(self):
+        elsewhere = self.conn.execute("INSERT INTO projects (provider, repo) VALUES ('github', 'acme/other') "
+                                      "RETURNING project_id").fetchone()["project_id"]
+        foreign = self.conn.execute("INSERT INTO tickets (project_id, ticket) VALUES (%s, '#1') RETURNING ticket_id",
+                                    (elsewhere,)).fetchone()["ticket_id"]
+        self.assertEqual(self.correct(to_ticket_id=foreign), "other-project")
+        self.assert_nothing_written()
+
+    def test_apply_corrections_to_late_rows(self):
+        self.correct(to_ticket_id=self.other, wasted=True)
+        # A new row of the subagent, as ingest writes it (reported = effective), and the resend of an old one.
+        self.row("u5", "subsub", self.ticket, 7, at(6), subagent=True)
+        self.conn.execute("UPDATE usage SET ticket_id = reported_ticket_id, wasted = false WHERE usage_id = 'u1'")
+        # A row whose session row arrives later: until then it is its own root, uncorrected.
+        self.row("u6", "late", self.ticket, 9, at(6), subagent=True)
+        self.row("x1", "nameless", self.ticket, 9, at(6))
+        self.conn.execute("UPDATE usage SET reported_ticket_id = NULL WHERE usage_id = 'x1'")
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["subsub", "s1", "late", "nameless"]), 2)
+        rows = self.tickets()
+        self.assertEqual((rows["u1"], rows["u5"]), ((self.other, self.ticket, True),) * 2)
+        self.assertEqual(rows["u6"], (self.ticket, self.ticket, False))
+        self.assertEqual(rows["x1"], (self.ticket, None, False))      # no reported ticket: left alone
+        self.session("late", parent="sub")
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["late"]), 1)
+        self.assertEqual(self.tickets()["u6"], (self.other, self.ticket, True))
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["late"]), 0)   # nothing left to change
+        # Another client's sessions of the same id are not touched.
+        stranger = str(uuid.uuid4())
+        self.conn.execute("INSERT INTO clients (client_id) VALUES (%s)", (stranger,))
+        self.use("z1", at(6), session="s1", ticket=self.ticket, client=stranger)
+        self.conn.execute("UPDATE usage SET reported_ticket_id = ticket_id WHERE usage_id = 'z1'")
+        self.assertEqual(queries.apply_corrections(self.conn, stranger, ["s1"]), 0)
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, []), 0)
+
+    def test_apply_corrections_for_one_reported_ticket(self):
+        self.conn.execute("INSERT INTO slice_corrections (client_id, session_id, from_ticket_id, to_ticket_id) "
+                          "VALUES (%s, 's1', %s, %s), (%s, 's1', %s, %s)",
+                          (CLIENT, self.ticket, self.other, CLIENT, self.third, self.other))
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["s1"], from_ticket_id=self.third), 1)
+        self.assertEqual(self.tickets()["u4"][0], self.other)
+        self.assertEqual(self.tickets()["u1"][0], self.ticket)
+
+    def test_parent_cycles_end(self):
+        self.session("a", parent="b")
+        self.session("b", parent="a")
+        self.row("c1", "a", self.ticket, 1, at(6))
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["a", "b"]), 0)
+        self.assertIn(self.correct(session="a", wasted=True), ("unknown", "no-remote"))
+        self.assertEqual(len(queries.slices(self.conn, self.ticket)), 2)
+
+    def test_slices_and_moved_away(self):
+        self.session("s2")
+        self.row("v1", "s2", self.ticket, 50, at(9))
+        self.session("bare", remote="")
+        self.row("b1", "bare", self.ticket, 5, at(8))
+        self.correct(to_ticket_id=self.other, wasted=True)
+        self.correct(session="s1", from_ticket=self.third, to_ticket_id=self.other)
+        here = queries.slices(self.conn, self.ticket)
+        self.assertEqual([(s["session_id"], s["tokens"], s["correctable"], s["moved"]) for s in here],
+                         [("s2", 50, True, False), ("bare", 5, False, False)])    # newest first
+        s2 = here[0]
+        self.assertEqual((s2["client_id"], s2["reported_ticket_id"], s2["reported_ticket"], s2["user_name"],
+                          s2["host"], s2["agent"], s2["started"], s2["calls"], s2["wasted"]),
+                         (uuid.UUID(CLIENT), self.ticket, "12", "ann", "box", "claude", at(9), 1, False))
+        there = {s["reported_ticket_id"]: s for s in queries.slices(self.conn, self.other)}
+        self.assertEqual(set(there), {self.ticket, self.third})
+        moved = there[self.ticket]
+        self.assertEqual((moved["session_id"], moved["tokens"], moved["calls"], moved["moved"], moved["wasted"],
+                          moved["reported_ticket"], moved["started"]),
+                         ("s1", 123, 3, True, True, "12", at(1)))
+        self.assertAlmostEqual(moved["cost"], 0.123)
+        self.assertEqual(there[self.third]["wasted"], False)
+        away = queries.moved_away(self.conn, self.ticket)
+        self.assertEqual([(s["session_id"], s["reported_ticket_id"], s["ticket_id"], s["ticket"], s["tokens"])
+                          for s in away], [("s1", self.ticket, self.other, "13", 123)])
+        self.assertEqual(queries.moved_away(self.conn, self.other), [])
 
 
 if __name__ == "__main__":

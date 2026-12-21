@@ -2,7 +2,7 @@
 {% block title %}{{ ticket.ticket }} usage{% endblock %}
 {% block crumbs %}<a href="/">dashboard</a>/<a href="/?project={{ ticket.project_id }}">{{ ticket.repo }}</a>/<a href="/tickets/{{ ticket.ticket_id }}" aria-current="page">{{ ticket.ticket }}</a>{% endblock %}
 {% block content %}
-{% from "_macros.html" import budget_value, hours, money, suggested, tier, flash, field, danger_form, ext, when %}
+{% from "_macros.html" import budget_value, hours, money, suggested, tier, flash, field, danger_form, ext, when, wasted_tile %}
 {# The forms carry the date range (and project/agent) in hidden fields, so a save or a 400 keeps it. #}
 {% set kept = f | filter_fields %}
 {% macro hidden_filters() %}{% for name, value in kept.items() %}
@@ -30,6 +30,7 @@
 <div class="tiles">
   <div class="panel tile primary"><div class="label">Spent</div><div class="value">{{ lifetime.cost | usd }}</div>
     <div class="muted">{{ lifetime.tokens | tokens }} tokens · {{ plural(lifetime.calls, "call") }} · all time{% if lifetime.unpriced %} · {{ plural(lifetime.unpriced, "unpriced call") }}{% endif %}</div></div>
+  {% if lifetime.wasted_tokens %}{{ wasted_tile(lifetime, " · all time") }}{% endif %}
   <div class="panel tile"><div class="label">Turns</div><div class="value">{{ lifetime.turns }}</div>
     <div class="muted">{{ plural(lifetime.sessions, "session") }} (subagents not counted) · {{ lifetime.session_seconds | duration }} session time · all time</div></div>
   <div class="panel tile"><div class="label">Budget</div>
@@ -85,6 +86,76 @@
 <h2>by day</h2>
 {{ usage_table(days, ("day", "Day"), none, "Usage in this period by day") }}
 </section>
+
+{# Sessions on this ticket, all time, one row per slice (a session's usage under one reported ticket, its subagents
+   included), with the admin's corrections: move it to another ticket of this project, or mark it wasted. Both are
+   reversible, so plain forms. A slice whose session has no git remote yet can't be corrected. #}
+{% set bad_slice = invalid_field if invalid == "slice" else none %}
+{% macro slice_key(s) %}{{ s.client_id }}/{{ s.session_id }}/{{ s.reported_ticket_id }}{% endmacro %}
+{% macro slice_fields(s) %}{{ hidden_filters() }}
+    <input type="hidden" name="client_id" value="{{ s.client_id }}">
+    <input type="hidden" name="session_id" value="{{ s.session_id }}">
+    <input type="hidden" name="from_ticket_id" value="{{ s.reported_ticket_id }}">
+    <input type="hidden" name="current_ticket_id" value="{{ s.ticket_id }}">{% endmacro %}
+{% macro slice_cells(s) %}<td>{{ s.user_name }}@{{ s.host }}</td><td>{{ s.agent }}</td><td>{{ when(s.started) }}</td>
+    <td class="num">{{ s.tokens | tokens }}</td><td class="num">{{ s.cost | usd }}</td>{% endmacro %}
+{% macro waiting() %}<span class="muted">waiting for git remote</span>{% endmacro %}
+<section id="sessions">
+<h2>sessions</h2>
+<div class="panel table-wrap">
+<table>
+  <caption class="sr-only">Sessions on {{ ticket.ticket }}, all time</caption>
+  <thead><tr><th>User</th><th>Agent</th><th>Started</th><th class="num">Tokens</th><th class="num">Est. cost</th>
+    <th>Notes</th>{% if can_edit %}<th>Actions</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for s in slices %}
+  {% set key = slice_key(s) %}
+    <tr data-slice="{{ key }}">{{ slice_cells(s) }}
+      <td>{% if s.wasted %}<span class="badge none">wasted</span>{% endif %}{% if s.moved %} moved from <a href="/tickets/{{ s.reported_ticket_id }}?{{ f | query }}">{{ s.reported_ticket }}</a>{% endif %}</td>
+      {% if can_edit %}<td>{% if s.correctable %}
+        {% set bad = bad_slice == key %}
+        <form method="post" action="/tickets/{{ ticket.ticket_id }}/slices/reassign" class="slice">{{ slice_fields(s) }}
+          <input name="ticket" value="{{ (slice_form or {}).ticket if bad else '' }}" aria-label="Ticket to move this session to"{% if bad %} aria-invalid="true"{% endif %} autocomplete="off">
+          <button type="submit">move</button>
+        </form>
+        <form method="post" action="/tickets/{{ ticket.ticket_id }}/slices/wasted" class="slice">{{ slice_fields(s) }}
+          <input type="hidden" name="wasted" value="{{ 0 if s.wasted else 1 }}">
+          <button type="submit">{{ "not wasted" if s.wasted else "mark wasted" }}</button>
+        </form>
+      {% else %}{{ waiting() }}{% endif %}</td>{% endif %}</tr>
+  {% else %}
+    <tr><td colspan="{{ 7 if can_edit else 6 }}" class="comment">no usage on this ticket</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="comment">a session's subagents count with it; wasted tokens still count everywhere except model training</p>
+</section>
+
+{% if moved_away %}
+<section id="moved-away">
+<h2>moved to other tickets</h2>
+<div class="panel table-wrap">
+<table>
+  <caption class="sr-only">Sessions reported under {{ ticket.ticket }} and moved to other tickets</caption>
+  <thead><tr><th>User</th><th>Agent</th><th>Started</th><th class="num">Tokens</th><th class="num">Est. cost</th>
+    <th>Now on</th>{% if can_edit %}<th>Actions</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for s in moved_away %}
+    <tr data-slice="{{ slice_key(s) }}">{{ slice_cells(s) }}
+      <td>moved to <a href="/tickets/{{ s.ticket_id }}?{{ f | query }}">{{ s.ticket }}</a>{% if s.wasted %} <span class="badge none">wasted</span>{% endif %}</td>
+      {% if can_edit %}<td>{% if s.correctable %}
+        <form method="post" action="/tickets/{{ ticket.ticket_id }}/slices/reassign" class="slice">{{ slice_fields(s) }}
+          <input type="hidden" name="undo" value="1">
+          <button type="submit">undo</button>
+        </form>
+      {% else %}{{ waiting() }}{% endif %}</td>{% endif %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+</section>
+{% endif %}
 
 <section id="estimate">
 <h2>estimate</h2>

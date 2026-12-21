@@ -708,6 +708,39 @@ class DashboardPageTest(SettingsCase):
         self.assertRegex(page, r'<div class="label">Model calls</div><div class="value">5</div></div>\s*'
                                r'<div class="panel tile"><div class="label">Turns</div><div class="value">11</div>')
 
+    def waste_a_slice(self):
+        """#12 gets a second session (2.0K tokens, $0.50) marked wasted: 4.0K tokens, 2.0K useful; 6.0K in all."""
+        self.sync(body(str(uuid.uuid4()), sessions=[session("s3", "12")], usage=[usage("u3", "s3", "12")]))
+        with self.app.state.pool.connection() as conn:
+            conn.execute("UPDATE usage SET wasted = true WHERE usage_id = 'u3'")
+
+    def test_useful_tokens_column(self):
+        # R1: Useful tokens right after Total tokens, in the ticket rows and the group rows; colspans line up.
+        self.waste_a_slice()
+        page = self.page()
+        self.assertRegex(page, r'<th class="num">Total tokens</th><th class="num">Useful tokens</th>'
+                               r'<th class="num">Est. cost</th>')
+        head = re.search(r"<thead>.*?</thead>", page[page.index("tickets by project"):], re.S).group(0)
+        columns = len(re.findall(r"<th[ >]", head))
+        row = re.search(r'<tr>\s*<td><a href="/tickets/\d+\?[^"]*">#12</a>.*?</tr>', page, re.S).group(0)
+        self.assertEqual(re.findall(r'<td class="num">([^<]*)', row)[3:5], ["4.0K", "2.0K"])
+        self.assertEqual(len(re.findall(r"<td[ >]", row)), columns)
+        for repo, nums in (("acme/widgets", ["4.0K", "2.0K", "$1.00"]), ("gitlab.com/team/app", ["2.0K", "2.0K", "$0.50"])):
+            group = self.group(page, repo)
+            self.assertEqual(re.findall(r'<td class="num">([^<]*)', group), nums, repo)
+            span = int(re.search(r'colspan="(\d+)"', group).group(1))
+            self.assertEqual(span + len(re.findall(r"<td[ >]", group)), columns, repo)
+
+    def test_wasted_tile(self):
+        # R1: shown only when something in the range is wasted, with its cost and share of the tokens.
+        self.assertNotIn('<div class="label">Wasted</div>', self.page())
+        self.waste_a_slice()
+        page = self.page()
+        self.assertRegex(page, r'<div class="panel tile"><div class="label">Wasted</div><div class="value">2.0K</div>\s*'
+                               r'<div class="muted">\$0.50 · 33 % of tokens · 4.0K useful</div></div>')
+        self.assertLess(page.index('<div class="label">Tokens</div>'), page.index('<div class="label">Wasted</div>'))
+        self.assertNotIn('<div class="label">Wasted</div>', self.page(start="2026-10-01", end="2026-10-31"))
+
     def test_chart_and_tiles(self):
         # A7, E2
         page = self.page()
@@ -931,6 +964,16 @@ class TicketPageUxTest(EstimatesCase):
         self.assertIn("no usage in this period", section(page, "usage"))
         self.assertNotIn("<meter", summary)
 
+    def test_summary_wasted_only_when_some_is(self):
+        # U3: useful and wasted tokens and cost next to the totals, all time, only once something is wasted.
+        self.assertNotIn("Wasted", section(self.page(), "summary"))
+        self.sync(body(str(uuid.uuid4()), sessions=[session("s3", "12")],
+                       usage=[usage("u3", "s3", "12", tokens=500, cost=0.25)]))
+        self.sql("UPDATE usage SET wasted = true WHERE usage_id = 'u3'")
+        summary = section(self.page(**self.OCTOBER), "summary")
+        self.assertRegex(summary, r'<div class="panel tile"><div class="label">Wasted</div><div class="value">1.0K</div>\s*'
+                                  r'<div class="muted">\$0.25 · 33 % of tokens · 2.0K useful · all time</div></div>')
+
     def test_summary_turns_sessions_and_time(self):
         # T3: lifetime turns, top-level sessions and session time; the usage tiles show the range's turns.
         self.sql("UPDATE sessions SET last_seen_at = started_at + interval '65 minutes' WHERE session_id = 's1'")
@@ -982,8 +1025,8 @@ class TicketPageUxTest(EstimatesCase):
         ticket_id = self.finished(500_000)
         self.pr(ticket_id, 5, 6, 2, 3, 100, 20)
         ids = re.findall(r'<section id="([\w-]+)"', self.page(ticket_id))
-        self.assertEqual(ids, ["summary", "usage", "estimate", "actual", "prs", "budget", "admin", "admin-budget",
-                               "effort"])
+        self.assertEqual(ids, ["summary", "usage", "sessions", "estimate", "actual", "prs", "budget", "admin",
+                               "admin-budget", "effort"])
 
     def test_cd_and_forms_keep_the_filters(self):
         # B3
@@ -1039,8 +1082,11 @@ class TicketPageUxTest(EstimatesCase):
             self.assertIn('aria-invalid="true"', tag(resp.text, name))
 
     def test_saves_redirect_with_the_range(self):
+        key = {"client_id": str(self.client_id), "session_id": "s1", "from_ticket_id": str(self.ticket),
+               "current_ticket_id": str(self.ticket)}
         for action, data in (("effort", {"review_hours": "1"}), ("budget", {"budget_usd": "5"}),
-                             ("budget/clear", {})):
+                             ("budget/clear", {}), ("slices/wasted", {**key, "wasted": "1"}),
+                             ("slices/reassign", {**key, "ticket": "40"})):
             resp = self.client.post(f"/tickets/{self.ticket}/{action}", auth=("u", "p"), headers=SAME_ORIGIN,
                                     data={**data, **self.OCTOBER, "agent": "claude"}, follow_redirects=False)
             self.assertEqual(resp.status_code, 303, action)
@@ -1175,7 +1221,7 @@ class TableCaptionTest(ModelCase):
             self.assertIn("<table", resp.text, path)
             self.assertEqual(uncaptioned(resp.text), [], path)
         captions = re.findall(r'<caption class="sr-only">([^<]+)</caption>', pages[f"/tickets/{self.done}"].text)
-        for name in ("by model", "by user", "by day", "Pull requests", "Budget history"):
+        for name in ("by model", "by user", "by day", "Sessions", "Pull requests", "Budget history"):
             self.assertTrue(any(name in c for c in captions), (name, captions))
         captions = re.findall(r'<caption class="sr-only">([^<]+)</caption>', pages["/settings/credentials"].text)
         self.assertEqual(captions, ["API keys", "Clients"])

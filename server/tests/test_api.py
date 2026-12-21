@@ -34,7 +34,7 @@ KEY = {"Authorization": "Bearer k1"}
 SAME_ORIGIN = {"Origin": "http://testserver"}
 RAW_TOKEN = "ghp_" + "S3cretTokenValue0123456789abcdWXYZ"
 SETTINGS_ACTIONS = ("estimates", "token", "token/delete", "budget", "retrain")
-TICKET_ACTIONS = ("effort", "budget", "budget/clear")
+TICKET_ACTIONS = ("effort", "budget", "budget/clear", "slices/reassign", "slices/wasted")
 CREDENTIAL_WRITES = ("/settings/credentials", "/settings/credentials/0123456789abcdef/revoke")
 WRITE_PATHS = (tuple(f"/projects/1/settings/{a}" for a in SETTINGS_ACTIONS) + ("/settings", "/settings/retrain")
                + tuple(f"/tickets/1/{a}" for a in TICKET_ACTIONS) + CREDENTIAL_WRITES)
@@ -377,6 +377,17 @@ class DatabaseTest(DatabaseCase):
         self.assertEqual(self.client.get("/tickets/999999").status_code, 404)
         self.assertEqual(self.client.get("/?project=abc").status_code, 422)
 
+    def test_summary_reports_wasted_tokens(self):
+        # R3: every row (and the totals) gains wasted_tokens; the existing keys stay.
+        self.sync(body(str(uuid.uuid4()), sessions=[session("s1", "12"), session("s2", "12")],
+                       usage=[usage("u1", "s1", "12"), usage("u2", "s2", "12", tokens=250)]))
+        with self.app.state.pool.connection() as conn:
+            conn.execute("UPDATE usage SET wasted = true WHERE usage_id = 'u2'")
+        summary = self.client.get("/api/v1/summary", params={"start": "2026-11-01", "end": "2026-11-30"}).json()
+        [row] = summary["tickets"]
+        self.assertEqual((row["tokens"], row["wasted_tokens"], row["calls"]), (2500, 500, 2))
+        self.assertEqual(summary["totals"]["wasted_tokens"], 500)
+
     def test_client_id_is_bound_to_its_key(self):
         self.app.state.settings.api_keys["k2"] = "ci"
         cid = str(uuid.uuid4())
@@ -442,6 +453,69 @@ class DatabaseTest(DatabaseCase):
             self.assertEqual(self.validate(secret_key="other-key"), 1)
         self.assertEqual(seen, ["Bearer tok"])
         self.assertNotIn("project-tok", "\n".join(logs.output))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class SyncCorrectionsTest(DatabaseCase):
+    """Corrections stick across syncs (docs/prd/session-corrections.md C5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cid = str(uuid.uuid4())
+        self.sync(body(self.cid, sessions=[session("s1", "12")], usage=[usage("u1", "s1", "12")]))
+        self.a, self.b = self.ticket("#12"), self.ticket("#20")
+
+    def ticket(self, name):
+        """The id of ticket `name` in the request's project (acme/widgets), created if needed."""
+        with self.app.state.pool.connection() as conn:
+            return conn.execute(
+                "INSERT INTO tickets (project_id, ticket) SELECT project_id, %s FROM projects WHERE repo = "
+                "'acme/widgets' ON CONFLICT (project_id, ticket) DO UPDATE SET ticket = EXCLUDED.ticket "
+                "RETURNING ticket_id", (name,)).fetchone()["ticket_id"]
+
+    def correct(self, **kw):
+        with self.app.state.pool.connection() as conn:
+            return queries.correct_slice(conn, self.cid, "s1", self.a, set_by="admin", **kw)
+
+    def rows(self):
+        """(ticket_id, reported_ticket_id, wasted) by usage id, without the GitLab project's u2."""
+        with self.app.state.pool.connection() as conn:
+            return {r["usage_id"]: (r["ticket_id"], r["reported_ticket_id"], r["wasted"]) for r in conn.execute(
+                "SELECT usage_id, ticket_id, reported_ticket_id, wasted FROM usage")}
+
+    def test_resend_and_new_rows_keep_the_reassignment(self):
+        self.assertEqual(self.correct(to_ticket_id=self.b), "ok")
+        self.sync(body(self.cid, sessions=[session("s1", "12")],
+                       usage=[usage("u1", "s1", "12", cost=0.75), usage("u2", "s1", "12")]))
+        self.assertEqual(self.rows(), {"u1": (self.b, self.a, False), "u2": (self.b, self.a, False)})
+        self.sync(body(self.cid, usage=[usage("u1", "s1", "12")]))      # usage only: its session is known
+        self.assertEqual(self.rows()["u1"], (self.b, self.a, False))
+
+    def test_subagent_rows_follow_once_their_session_links_to_the_parent(self):
+        self.correct(to_ticket_id=self.b)
+        sub = {**session("sub", "12"), "parent_id": None}
+        self.sync(body(self.cid, sessions=[sub], usage=[{**usage("u2", "sub", "12"), "is_subagent": 1}]))
+        self.assertEqual(self.rows()["u2"], (self.a, self.a, False))   # no parent known yet: not in the slice
+        self.sync(body(self.cid, sessions=[{**sub, "parent_id": "s1"}]))
+        self.assertEqual(self.rows()["u2"], (self.b, self.a, False))
+        # A new subagent whose session row and usage arrive after the correction.
+        self.sync(body(self.cid, sessions=[{**session("sub2", "12"), "parent_id": "s1"}],
+                       usage=[{**usage("u3", "sub2", "12"), "is_subagent": 1}]))
+        self.assertEqual(self.rows()["u3"], (self.b, self.a, False))
+
+    def test_new_row_of_a_wasted_slice_is_wasted(self):
+        self.assertEqual(self.correct(wasted=True), "ok")
+        self.sync(body(self.cid, usage=[usage("u1", "s1", "12"), usage("u2", "s1", "12")]))
+        self.assertEqual(self.rows(), {"u1": (self.a, self.a, True), "u2": (self.a, self.a, True)})
+
+    def test_client_without_corrections(self):
+        other = str(uuid.uuid4())
+        self.correct(to_ticket_id=self.b)                               # another client's correction
+        self.sync(body(other, sessions=[session("s1", "12")],
+                       usage=[usage("u9", "s1", "12"), usage("u8", "s1", None)]))
+        rows = self.rows()
+        self.assertEqual(rows["u9"], (self.a, self.a, False))
+        self.assertEqual(rows["u8"], (None, None, False))
 
 
 class SettingsCase(DatabaseCase):
@@ -1282,6 +1356,210 @@ class ReadOnlyTicketTest(EstimatesCase):
         self.assertEqual(page.status_code, 200)
         self.assertNotIn("<form", page.text)
         self.assertIn("read-only", section(page.text, "effort"))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class SliceCorrectionPageTest(EstimatesCase):
+    """The ticket page's session actions (docs/prd/session-corrections.md C1-C4, U1, U2). acme/widgets #12 has one
+       slice: client `client_id`, session s1 (with a git remote), one call."""
+    RANGE = {"start": "2026-10-01", "end": "2026-11-30", "agent": "claude"}
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.sql("SELECT ticket_id FROM tickets WHERE ticket = '#12'")["ticket_id"]
+
+    def key(self, session_id="s1", from_ticket_id=None, current=None, client_id=None):
+        return {"client_id": str(client_id or self.client_id), "session_id": session_id,
+                "from_ticket_id": str(from_ticket_id or self.a), "current_ticket_id": str(current or self.a)}
+
+    def post(self, action, data, page=None, auth=("u", "p"), headers=SAME_ORIGIN):
+        return self.client.post(f"/tickets/{page or self.a}/slices/{action}", data=data, auth=auth, headers=headers,
+                                follow_redirects=False)
+
+    def page(self, ticket_id):
+        resp = self.client.get(f"/tickets/{ticket_id}", auth=("u", "p"))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.text
+
+    def rows(self):
+        """(ticket_id, reported_ticket_id, wasted) by usage id, without the GitLab project's u2."""
+        with self.app.state.pool.connection() as conn:
+            return {r["usage_id"]: (r["ticket_id"], r["reported_ticket_id"], r["wasted"]) for r in conn.execute(
+                "SELECT usage_id, ticket_id, reported_ticket_id, wasted FROM usage WHERE usage_id <> 'u2'")}
+
+    def ticket_id(self, name):
+        found = self.sql("SELECT ticket_id FROM tickets WHERE project_id = %s AND ticket = %s", self.gh, name)
+        return found and found["ticket_id"]
+
+    def assert_done(self, resp, flash, ticket_id=None):
+        """The 303 back to the ticket page with `flash` and the filters; the page it leads to."""
+        self.assertEqual(resp.status_code, 303, resp.text)
+        location = resp.headers["location"]
+        self.assertTrue(location.startswith(f"/tickets/{ticket_id or self.a}?msg={flash}&"), location)
+        for part in ("start=2026-10-01", "end=2026-11-30", "agent=claude"):
+            self.assertIn(part, location)
+        return self.client.get(location, auth=("u", "p")).text
+
+    def slice_row(self, page, name="sessions"):
+        found = re.search(r'<tr data-slice=.*?</tr>', section(page, name) or "", re.S)
+        return found and found.group(0)
+
+    def test_sessions_table(self):
+        page = self.page(self.a)
+        sessions = section(page, "sessions")
+        self.assertIsNotNone(sessions)
+        self.assertRegex(sessions, r'<caption class="sr-only">[^<]*Sessions[^<]*</caption>')
+        row = self.slice_row(page)
+        for text in ("dev@laptop", "claude", "2026-11-18 10:01 UTC", "2.0K", "$0.50"):
+            self.assertIn(text, row)
+        for action in ("reassign", "wasted"):
+            form = re.search(rf'<form[^>]*action="/tickets/{self.a}/slices/{action}".*?</form>', row, re.S).group(0)
+            self.assertNotIn("data-confirm", form)
+            for name, value in self.key().items():
+                self.assertIn(f'<input type="hidden" name="{name}" value="{value}">', form)
+        self.assertRegex(row, r'<input[^>]*name="ticket"[^>]*aria-label="[^"]+"')
+        self.assertIn(">mark wasted</button>", row)
+        self.assertNotIn("moved from", row)
+        self.assertIsNone(section(page, "moved-away"))
+
+    def test_forms_keep_the_filters(self):
+        resp = self.client.get(f"/tickets/{self.a}", params=self.RANGE, auth=("u", "p"))
+        forms = re.findall(r'<form.*?</form>', section(resp.text, "sessions"), re.S)
+        self.assertEqual(len(forms), 2)
+        for form in forms:
+            for name, value in self.RANGE.items():
+                self.assertIn(f'<input type="hidden" name="{name}" value="{value}">', form)
+
+    def test_reassign_and_undo(self):
+        # C1 (subagents follow), C2 (normalized, created if missing), C3 (undo), C6 (audit), U1, U2.
+        self.sync(body(str(self.client_id), sessions=[{**session("sub", "12"), "parent_id": "s1"}],
+                       usage=[{**usage("u5", "sub", "12"), "is_subagent": 1}]))
+        self.assertIsNone(self.ticket_id("#40"))
+        page = self.assert_done(self.post("reassign", {**self.key(), "ticket": " 40 ", **self.RANGE}), "slice-moved")
+        b = self.ticket_id("#40")
+        self.assertIsNotNone(b)
+        self.assertEqual(self.sql("SELECT validation_status FROM tickets WHERE ticket_id = %s", b)["validation_status"],
+                         "pending")
+        self.assertEqual(self.rows(), {"u1": (b, self.a, False), "u5": (b, self.a, False)})
+        self.assertIn("ok: Session moved", page)
+        self.assertIsNone(self.slice_row(page))
+        moved = section(page, "moved-away")
+        self.assertIsNotNone(moved)
+        self.assertRegex(moved, r'<caption class="sr-only">[^<]+</caption>')
+        self.assertRegex(moved, rf'moved to <a href="/tickets/{b}[^"]*">#40</a>')
+        undo = re.search(rf'<form[^>]*action="/tickets/{self.a}/slices/reassign".*?</form>', moved, re.S).group(0)
+        self.assertIn(">undo</button>", undo)
+        self.assertIn(f'<input type="hidden" name="current_ticket_id" value="{b}">', undo)
+        target = self.page(b)
+        self.assertRegex(self.slice_row(target), rf'moved from <a href="/tickets/{self.a}[^"]*">#12</a>')
+        self.assertIn("4.0K", self.slice_row(target))     # the subagent's tokens are in the slice
+        event = self.sql("SELECT old_ticket_id, new_ticket_id, wasted, set_by FROM slice_correction_events")
+        self.assertEqual(event, {"old_ticket_id": self.a, "new_ticket_id": b, "wasted": False, "set_by": "u"})
+        # Undo from the reported ticket's page, with the form's own fields.
+        fields = dict(re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', undo))
+        page = self.assert_done(self.post("reassign", fields), "slice-unmoved")
+        self.assertEqual(self.rows(), {"u1": (self.a, self.a, False), "u5": (self.a, self.a, False)})
+        self.assertIsNone(section(page, "moved-away"))
+        self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM slice_corrections")["n"], 0)
+        # Typing the reported ticket's own name (from the target's page) is an undo too.
+        self.post("reassign", {**self.key(), "ticket": "40"})
+        self.assert_done(self.post("reassign", {**self.key(current=b), "ticket": "#12", **self.RANGE}, page=b),
+                         "slice-unmoved", b)
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+
+    def test_untracked_is_a_valid_target(self):
+        self.assert_done(self.post("reassign", {**self.key(), "ticket": "UNTRACKED", **self.RANGE}), "slice-moved")
+        untracked = self.sql("SELECT ticket_id, validation_status FROM tickets WHERE project_id = %s AND "
+                             "ticket = 'UNTRACKED'", self.gh)
+        self.assertEqual(untracked["validation_status"], "none")
+        self.assertEqual(self.rows()["u1"][0], untracked["ticket_id"])
+
+    def test_stale_or_unknown_slice(self):
+        for fields in (self.key(session_id="nope"), self.key(current=self.issue("other")),
+                       self.key(client_id=uuid.uuid4()), self.key(from_ticket_id=999999)):
+            self.assert_done(self.post("reassign", {**fields, "ticket": "40", **self.RANGE}), "slice-unknown")
+            self.assert_done(self.post("wasted", {**fields, "wasted": "1", **self.RANGE}), "slice-unknown")
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+        self.assertIsNone(self.ticket_id("#40"))             # nothing written, not even the target ticket
+
+    def test_target_is_in_the_reported_tickets_project(self):
+        # C2: a name another project uses still resolves in this one.
+        self.assert_done(self.post("reassign", {**self.key(), "ticket": "PROJ-7", **self.RANGE}), "slice-moved")
+        moved_to = self.rows()["u1"][0]
+        self.assertEqual(self.sql("SELECT project_id FROM tickets WHERE ticket_id = %s", moved_to)["project_id"],
+                         self.gh)
+
+    def test_wasted_toggle(self):
+        # C4
+        page = self.assert_done(self.post("wasted", {**self.key(), "wasted": "1", **self.RANGE}), "slice-wasted")
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, True))
+        row = self.slice_row(page)
+        self.assertIn(">not wasted</button>", row)
+        self.assertIn('<input type="hidden" name="wasted" value="0">', row)
+        self.assertIn('<span class="badge', row)
+        self.assert_done(self.post("wasted", {**self.key(), "wasted": "0", **self.RANGE}), "slice-unwasted")
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+        self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM slice_correction_events")["n"], 2)
+
+    def test_blank_or_long_name_is_a_400(self):
+        for name in ("", "   ", "x" * 257):
+            resp = self.post("reassign", {**self.key(), "ticket": name, **self.RANGE})
+            self.assertEqual(resp.status_code, 400, name)
+            self.assertIn('role="alert">error: ', resp.text)
+            row = self.slice_row(resp.text)
+            self.assertRegex(row, r'<input[^>]*name="ticket"[^>]*aria-invalid="true"')
+            self.assertIn('<input type="hidden" name="start" value="2026-10-01">', row)
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+        self.assertNotIn("aria-invalid", self.page(self.a))
+
+    def test_malformed_key_is_a_400(self):
+        good = {**self.key(), "ticket": "40"}
+        for bad in ({"client_id": "not-a-uuid"}, {"from_ticket_id": "x"}, {"current_ticket_id": "1.5"},
+                    {"session_id": ""}, {"from_ticket_id": "99999999999"}, {"client_id": ""}):
+            self.assertEqual(self.post("reassign", {**good, **bad}).status_code, 400, bad)
+            self.assertEqual(self.post("wasted", {**good, **bad, "wasted": "1"}).status_code, 400, bad)
+        for wasted in ("", "yes", "2"):
+            self.assertEqual(self.post("wasted", {**good, "wasted": wasted}).status_code, 400, wasted)
+        self.assertEqual(self.post("wasted", {**good, "wasted": "1"}, page=999999).status_code, 404)
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+
+    def test_slice_without_a_remote(self):
+        # C2b: "waiting for git remote", and both routes refuse without writing.
+        cid = str(uuid.uuid4())
+        self.sync(body(cid, sessions=[session("s7", "12", remote=None)], usage=[usage("u7", "s7", "12")]))
+        local = self.sql("SELECT ticket_id FROM usage WHERE usage_id = 'u7'")["ticket_id"]
+        row = self.slice_row(self.page(local))
+        self.assertIn("waiting for git remote", row)
+        self.assertNotIn("<form", row)
+        key = self.key(session_id="s7", from_ticket_id=local, current=local, client_id=cid)
+        shown = self.assert_done(self.post("reassign", {**key, "ticket": "40", **self.RANGE}, page=local),
+                                 "slice-no-remote", local)
+        self.assertIn("has no git remote yet", shown)  # the refusal is shown, as an error
+        self.assert_done(self.post("wasted", {**key, "wasted": "1", **self.RANGE}, page=local), "slice-no-remote",
+                         local)
+        self.assertEqual(self.rows()["u7"], (local, local, False))
+        self.assertIsNone(self.sql("SELECT ticket_id FROM tickets WHERE ticket = '40'"))
+
+    def test_editor_required(self):
+        data = {**self.key(), "ticket": "40", "wasted": "1"}
+        for action in ("reassign", "wasted"):
+            self.assertEqual(self.post(action, data, auth=None).status_code, 401)
+            for headers in ({}, {"Origin": "https://evil.example"}):
+                self.assertEqual(self.post(action, data, headers=headers).status_code, 403, headers)
+        self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+
+
+@unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
+class ReadOnlySliceTest(EstimatesCase):
+    password = None
+
+    def test_no_actions_without_password(self):
+        ticket_id = self.sql("SELECT ticket_id FROM tickets WHERE ticket = '#12'")["ticket_id"]
+        resp = self.client.post(f"/tickets/{ticket_id}/slices/wasted", headers=SAME_ORIGIN, data={"wasted": "1"})
+        self.assertEqual(resp.status_code, 403)
+        sessions = section(self.client.get(f"/tickets/{ticket_id}").text, "sessions")
+        self.assertIn("dev@laptop", sessions)
+        self.assertNotIn("<form", sessions)
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")

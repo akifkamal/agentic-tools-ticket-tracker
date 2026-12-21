@@ -300,3 +300,43 @@ CREATE TABLE IF NOT EXISTS api_keys (
     revoked_at  timestamptz
 );
 CREATE UNIQUE INDEX IF NOT EXISTS api_keys_active_name ON api_keys (lower(name)) WHERE revoked_at IS NULL;
+
+-- Session corrections (docs/prd/session-corrections.md). A slice is the usage of one root session (sessions.parent_id
+-- followed up; a session whose row hasn't synced is its own root) under one reported ticket. reported_ticket_id is
+-- the ticket the client sent; ticket_id, which every query reads, is the effective one: the reported ticket unless
+-- a slice_corrections row reassigns the slice. queries.apply_corrections re-derives ticket_id and wasted from them.
+ALTER TABLE usage ADD COLUMN IF NOT EXISTS reported_ticket_id integer REFERENCES tickets;
+ALTER TABLE usage ADD COLUMN IF NOT EXISTS wasted boolean NOT NULL DEFAULT false;
+-- Rows from before corrections were reported as they are (only NULL ones are touched, so this runs once).
+UPDATE usage SET reported_ticket_id = ticket_id WHERE reported_ticket_id IS NULL AND ticket_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS usage_session ON usage (client_id, session_id);
+CREATE INDEX IF NOT EXISTS usage_reported_ticket ON usage (reported_ticket_id);
+CREATE INDEX IF NOT EXISTS sessions_parent ON sessions (client_id, parent_id) WHERE parent_id IS NOT NULL;
+
+-- One row per corrected slice (session_id = the root session): to_ticket_id NULL = not reassigned. A row that is
+-- neither reassigned nor wasted is deleted (queries.correct_slice). slice_correction_events is the audit trail:
+-- one row per change, with the slice's effective ticket before and after, and the wasted flag after.
+CREATE TABLE IF NOT EXISTS slice_corrections (
+    client_id       uuid NOT NULL REFERENCES clients,
+    session_id      text NOT NULL,
+    from_ticket_id  integer NOT NULL REFERENCES tickets,
+    to_ticket_id    integer REFERENCES tickets,
+    wasted          boolean NOT NULL DEFAULT false,
+    set_by          text,
+    set_at          timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, session_id, from_ticket_id)
+);
+
+CREATE TABLE IF NOT EXISTS slice_correction_events (
+    event_id        bigserial PRIMARY KEY,
+    client_id       uuid NOT NULL REFERENCES clients,
+    session_id      text NOT NULL,
+    from_ticket_id  integer NOT NULL REFERENCES tickets,
+    old_ticket_id   integer REFERENCES tickets,
+    new_ticket_id   integer REFERENCES tickets,
+    wasted          boolean NOT NULL,
+    set_by          text,
+    set_at          timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS slice_correction_events_slice
+    ON slice_correction_events (client_id, session_id, from_ticket_id, set_at);

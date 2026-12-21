@@ -379,6 +379,15 @@ class ShadowRowsTest(ShadowCase):
         self.assertEqual((row["classifier"], row["baseline"], row["actual"]), (2.0, 6.0, 3.0))
         self.assertEqual(self.shadow(), [])
 
+    def test_actual_is_useful_tokens(self):
+        model = self.model_row()
+        partly = self.finished(100_000, 200_000, 150_000, model_id=model)
+        fully = self.finished(100_000, 200_000, 150_000, model_id=model)
+        self.conn.execute("UPDATE usage SET wasted = true WHERE usage_id = %s", (f"f{self.n - 1}-0",))
+        self.conn.execute("UPDATE usage SET wasted = true WHERE ticket_id = %s", (fully,))
+        [row] = self.shadow()
+        self.assertEqual((row["ticket_id"], row["actual"], row["baseline"]), (partly, 75_000, 200_000))
+
     def test_unfinished_tickets_do_not_count(self):
         model = self.model_row()
         self.finished(100_000, 200_000, 150_000, model_id=model, finished_ago_days=2)

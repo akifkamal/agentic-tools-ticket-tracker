@@ -95,6 +95,29 @@ class TrainingRowsTest(TrainerCase):
         self.assertIsNotNone(row["finished_at"])
         self.assertIn("ticket_id", row)
 
+    def wasted_usage(self, tokens):
+        """Another usage row of the latest `done` ticket (its own session), marked wasted."""
+        ticket = self.conn.execute("SELECT ticket_id, recorded_at FROM usage WHERE usage_id = %s",
+                                   (f"u{self.n}",)).fetchone()
+        self.conn.execute(
+            "INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, recorded_at, "
+            "input_tokens, model, wasted) VALUES (%s, %s, 'w', 'claude', %s, %s, %s, %s, %s, true)",
+            (CLIENT, f"w{self.n}", self.project, ticket["ticket_id"], ticket["recorded_at"], tokens, OPUS))
+        return ticket["ticket_id"]
+
+    def test_labels_are_useful_tokens(self):
+        self.done(1, tokens=5_000)
+        partly = self.wasted_usage(25_000)                  # 30K tokens, 25K of them wasted
+        self.done(1, tokens=12_000)
+        fully = self.conn.execute("UPDATE usage SET wasted = true WHERE usage_id = %s RETURNING ticket_id",
+                                  (f"u{self.n}",)).fetchone()["ticket_id"]     # every token wasted
+        rows = queries.training_rows(self.conn, self.project, "tokens", VERSION)
+        self.assertEqual([(r["ticket_id"], r["tokens"]) for r in rows], [(partly, 5_000)])
+        # The finished definition and history stay on all tokens.
+        finished = {r["ticket_id"]: r["tokens"] for r in queries.finished_tickets(self.conn, self.project)}
+        self.assertEqual(finished, {partly: 30_000, fully: 12_000})
+        self.assertEqual(queries.model_scopes_with_finished(self.conn, self.project), [(self.project, OPUS)])
+
     def test_old_scorer_version_rows_are_excluded(self):
         self.done(4, version="old")
         self.done(2)
@@ -340,6 +363,22 @@ class BaselineEstimateTest(TrainerCase):
         est = engine.baseline_estimate(row)
         self.assertTrue(est.tokens_source.startswith("history"), est.tokens_source)
         self.assertEqual(est.review_source, "decider")
+
+    def test_a_partly_wasted_training_row_is_still_left_out_of_history(self):
+        self.done(6)
+        self.conn.execute("UPDATE usage SET wasted = true WHERE usage_id = 'u1'")
+        self.conn.execute(      # u1 keeps 5K useful tokens next to its wasted ones
+            "INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, recorded_at, "
+            "input_tokens, model) SELECT client_id, 'u1-useful', 'w', agent, project_id, ticket_id, recorded_at, "
+            "5000, model FROM usage WHERE usage_id = 'u1'")
+        ticket = self.conn.execute("SELECT ticket_id FROM usage WHERE usage_id = 'u1'").fetchone()["ticket_id"]
+        [row] = [r for r in queries.training_rows(self.conn, self.project, "tokens", VERSION)
+                 if r["ticket_id"] == ticket]
+        self.assertEqual(row["tokens"], 5_000)
+        finished = queries.finished_tickets(self.conn, self.project)
+        others = [r["tokens"] for r in finished if r["ticket_id"] != ticket]
+        engine = Engine(self.conn, settings(), self.project)
+        self.assertAlmostEqual(engine.baseline_estimate(row).tokens, statistics.median(others))
 
 
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")

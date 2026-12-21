@@ -264,6 +264,48 @@ class SchemaTest(unittest.TestCase):
             conn.execute("UPDATE api_keys SET revoked_at = now()")
             conn.execute(insert, ("b", "hb", "Laptop"))                # free again once revoked
 
+    def test_session_corrections(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(SCHEMA)
+            # A database from before corrections: usage rows with and without a ticket.
+            conn.execute("ALTER TABLE usage DROP COLUMN reported_ticket_id, DROP COLUMN wasted")
+            conn.execute("INSERT INTO projects (provider, repo) VALUES ('github', 'acme/widgets')")
+            conn.execute("INSERT INTO tickets (project_id, ticket) SELECT project_id, '#1' FROM projects")
+            conn.execute("INSERT INTO clients (client_id) VALUES ('00000000-0000-0000-0000-000000000001')")
+            use = ("INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, recorded_at) "
+                   "SELECT '00000000-0000-0000-0000-000000000001', %s, 's', 'claude', project_id, %s, now() "
+                   "FROM projects")
+            ticket = conn.execute("SELECT ticket_id FROM tickets").fetchone()[0]
+            conn.execute(use, ("u1", ticket))
+            conn.execute(use, ("u2", None))
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            self.assertLessEqual({"reported_ticket_id", "wasted"}, self.columns(conn, "usage"))
+            self.assertEqual(dict(conn.execute("SELECT usage_id, reported_ticket_id FROM usage").fetchall()),
+                             {"u1": ticket, "u2": None})
+            self.assertEqual(conn.execute("SELECT bool_or(wasted) FROM usage").fetchone()[0], False)
+            # The back-fill leaves reported tickets alone once set (a corrected row keeps what the client sent).
+            other = conn.execute("INSERT INTO tickets (project_id, ticket) SELECT project_id, '#2' FROM projects "
+                                 "RETURNING ticket_id").fetchone()[0]
+            conn.execute("UPDATE usage SET ticket_id = %s WHERE usage_id = 'u1'", (other,))
+            conn.execute(SCHEMA)
+            self.assertEqual(conn.execute("SELECT reported_ticket_id FROM usage WHERE usage_id = 'u1'").fetchone()[0],
+                             ticket)
+            self.assertEqual(self.columns(conn, "slice_corrections"),
+                             {"client_id", "session_id", "from_ticket_id", "to_ticket_id", "wasted", "set_by",
+                              "set_at"})
+            self.assertEqual(self.columns(conn, "slice_correction_events"),
+                             {"event_id", "client_id", "session_id", "from_ticket_id", "old_ticket_id",
+                              "new_ticket_id", "wasted", "set_by", "set_at"})
+            indexes = {r[0] for r in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                                                  (self.schema,))}
+            self.assertLessEqual({"usage_session", "usage_reported_ticket", "sessions_parent"}, indexes)
+            correction = ("INSERT INTO slice_corrections (client_id, session_id, from_ticket_id, to_ticket_id) "
+                          "VALUES ('00000000-0000-0000-0000-000000000001', 's', %s, %s)")
+            conn.execute(correction, (ticket, other))
+            with self.assertRaises(psycopg.errors.UniqueViolation):    # one correction per slice
+                conn.execute(correction, (ticket, None))
+
     def init_schema_pool(self):
         from app.db import make_pool
         pool = make_pool(self.url)

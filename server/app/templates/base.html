@@ -111,6 +111,9 @@
   .notice.ok { color: var(--ok); } .notice.err { color: var(--bad); }
   .bad { color: var(--bad); } .warn { color: var(--warn); }
   .panel form + form { margin-top: 10px; }
+  /* The ticket page's per-session actions: small forms side by side in a table cell. */
+  td form.slice, td form.slice + form.slice { display: inline-flex; gap: 6px; align-items: center; margin: 2px 8px 2px 0; }
+  td form.slice input[name="ticket"] { width: 9em; }
 
   /* Settings tabs (links) and the one-time key panel */
   .tabs { display: flex; gap: 18px; margin: 4px 0 16px; border-bottom: 1px solid var(--line); }

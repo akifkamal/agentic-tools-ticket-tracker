@@ -12,7 +12,7 @@ from .providers import Project, Registry
 
 log = logging.getLogger("ticket_tracker.sync")
 
-NO_TICKET = "UNTRACKED"  # the client's "work without a ticket" marker
+NO_TICKET = queries.NO_TICKET  # the client's "work without a ticket" marker
 SYNC_ESTIMATES_MAX = 2000  # estimates per project in one sync response
 
 
@@ -61,13 +61,7 @@ class _Resolver:
             return None
         key = (project_id, raw)
         if key not in self.tickets:
-            name = self.ticket_name(project_id, raw)
-            status = "none" if raw == NO_TICKET else "pending"
-            self.tickets[key] = self.conn.execute(
-                """INSERT INTO tickets (project_id, ticket, validation_status) VALUES (%s, %s, %s)
-                   ON CONFLICT (project_id, ticket) DO UPDATE SET ticket = EXCLUDED.ticket
-                   RETURNING ticket_id, title, validation_status""",
-                (project_id, name, status)).fetchone()
+            self.tickets[key] = queries.ensure_ticket(self.conn, project_id, self.ticket_name(project_id, raw))
         return self.tickets[key]["ticket_id"]
 
     def repo(self, project_id: int) -> str:
@@ -119,6 +113,9 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], env
             (client_id, req.client.user, req.client.host, key[0], key[1], env_key_ids)).fetchone()
         if owned is None:
             raise ClientKeyMismatch(str(client_id))
+        # Before any usage row is written: admin corrections of this client wait for this commit, or this sync
+        # waits for theirs, so the re-applied corrections below are never missing one.
+        queries.lock_client_corrections(conn, client_id)
         owner = req.client.host or str(client_id)[:8]
         resolve = _Resolver(conn, registry, owner)
         sessions = sorted(req.sessions, key=lambda s: s.session_id)
@@ -175,20 +172,23 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], env
         usage_rows = []
         for u in usages:
             project_id = session_project[u.session_id]
-            usage_rows.append((client_id, u.usage_id, u.session_id, u.agent, project_id,
-                               resolve.ticket(project_id, u.ticket), u.model, u.input_tokens, u.output_tokens,
+            ticket_id = resolve.ticket(project_id, u.ticket)
+            usage_rows.append((client_id, u.usage_id, u.session_id, u.agent, project_id, ticket_id, ticket_id,
+                               u.model, u.input_tokens, u.output_tokens,
                                u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.cost_usd, u.cost_source,
                                u.is_subagent, u.recorded_at))
         with conn.cursor() as cur:
-            # The client is the source of truth: its latest version of a row replaces ours.
+            # The client is the source of truth: its latest version of a row replaces ours. Its ticket is the
+            # reported one; the effective ticket_id starts out the same and is corrected below.
             cur.executemany(
-                """INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, model,
-                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                       cost_usd, cost_source, is_subagent, recorded_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id,
+                       reported_ticket_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                       reasoning_tokens, cost_usd, cost_source, is_subagent, recorded_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                    ON CONFLICT (client_id, usage_id) DO UPDATE SET
                        session_id = EXCLUDED.session_id, agent = EXCLUDED.agent, project_id = EXCLUDED.project_id,
-                       ticket_id = EXCLUDED.ticket_id, model = EXCLUDED.model,
+                       ticket_id = EXCLUDED.ticket_id, reported_ticket_id = EXCLUDED.reported_ticket_id,
+                       model = EXCLUDED.model,
                        input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens,
                        cache_read_tokens = EXCLUDED.cache_read_tokens,
                        cache_write_tokens = EXCLUDED.cache_write_tokens,
@@ -196,6 +196,14 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], env
                        cost_source = EXCLUDED.cost_source, is_subagent = EXCLUDED.is_subagent,
                        recorded_at = EXCLUDED.recorded_at""",
                 usage_rows)
+        # Admin corrections of this client's slices (queries.apply_corrections) are re-applied to the trees of
+        # the request's sessions, so resent and new rows (and subagents whose parent link just arrived) follow
+        # them. It only updates this client's usage rows, so it adds no shared lock to the key order above.
+        # Statements run under READ COMMITTED, so this sees a correction committed while we waited for the lock.
+        if conn.execute("SELECT EXISTS (SELECT 1 FROM slice_corrections WHERE client_id = %s) AS any",
+                        (client_id,)).fetchone()["any"]:
+            queries.apply_corrections(conn, client_id, sorted({s.session_id for s in sessions}
+                                                              | {u.session_id for u in usages}))
 
         set_by = "@".join(part for part in (req.client.user, req.client.host) if part) or str(client_id)[:8]
         budget_rows = []

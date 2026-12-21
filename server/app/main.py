@@ -11,6 +11,7 @@ import math
 import re
 import threading
 import time
+import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -152,11 +153,17 @@ FLASH = {
     "logged-out": "Logged out.",
     "key-revoked": "Key revoked; its clients can now sync with another key.",
     "key-copied": "Key created; it is no longer shown.",
+    "slice-moved": "Session moved; its usage now counts on the new ticket.",
+    "slice-unmoved": "Session moved back to the ticket it was reported under.",
+    "slice-wasted": "Session marked wasted; its tokens are left out of model training.",
+    "slice-unwasted": "Session no longer marked wasted.",
 }
 # The same for redirects reporting a failure, shown as errors.
 FLASH_ERRORS = {
     "retrain-failed": "Couldn't queue the retrain: the job queue is unreachable.",
     "key-unknown": "No such active dashboard key (already revoked, or an API_KEYS key, which only the env var removes).",
+    "slice-unknown": "That session is no longer on that ticket (someone may have moved it); nothing was changed.",
+    "slice-no-remote": "That session has no git remote yet, so it can't be corrected; nothing was changed.",
 }
 # A dashboard API key's name (docs/prd/api-credentials.md K2): shown on the dashboard and stored with each client.
 KEY_NAME = re.compile(r"[A-Za-z0-9._@-]+")  # the length rule is KEY_NAME_MAX
@@ -351,6 +358,30 @@ def parse_hours(raw: str | None, label: str, field: str) -> float | None:
     if not 0 <= value <= HOURS_MAX:  # also false for NaN
         raise FieldError(f"{label} must be a number from 0 to {HOURS_MAX:,.0f}.", field)
     return value + 0.0  # -0.0 + 0.0 == 0.0
+
+
+SLICE_ID_MAX = 512  # a session id, as the sync API caps it
+
+
+def parse_slice_key(data: dict[str, str]) -> tuple[str, str, int, int]:
+    """(client_id, root session_id, reported from_ticket_id, current_ticket_id) from a ticket page's session form.
+       Raises ValueError on a malformed field: the forms are the page's own, so it isn't a user error to show."""
+    client_id = str(uuid.UUID(data.get("client_id") or ""))
+    session_id = data.get("session_id") or ""
+    if not 1 <= len(session_id) <= SLICE_ID_MAX:
+        raise ValueError("bad session_id")
+    ids = []
+    for key in ("from_ticket_id", "current_ticket_id"):
+        raw = data.get(key) or ""
+        if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= queries.PG_INT_MAX:
+            raise ValueError(f"bad {key}")
+        ids.append(int(raw))
+    return client_id, session_id, ids[0], ids[1]
+
+
+def slice_key(client_id, session_id: str, from_ticket_id: int) -> str:
+    """A slice's key as one string: the ticket page marks the row a 400 is about with it."""
+    return f"{client_id}/{session_id}/{from_ticket_id}"
 
 
 def parse_admin_budget(data: dict[str, str]) -> tuple[float | None, int | None]:
@@ -745,11 +776,13 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return {"f": f, "ticket": ticket, "est": views.ticket_estimate(conn, settings, ticket_id),
                 "budget": budget, "lifetime": lifetime, "meters": budget_meters(budget["in_force"], lifetime),
                 "budget_history": queries.budget_history(conn, ticket_id),
+                "slices": queries.slices(conn, ticket_id), "moved_away": queries.moved_away(conn, ticket_id),
                 **queries.ticket_breakdown(conn, ticket_id, f)}
 
     def ticket_view(request: Request, context: dict, message: str | None = None, error: str | None = None,
                     status: int = 200, invalid: str | None = None, invalid_field: str | None = None):
-        """`invalid`: the form a 400 is about ("budget" or "effort"), `invalid_field` as in `global_page`."""
+        """`invalid`: the form a 400 is about ("budget", "effort" or "slice"), `invalid_field` as in
+           `global_page` (for "slice", the row's `slice_key`)."""
         return templates.TemplateResponse(request, "ticket.html", {
             **context, "message": message, "error": error, "can_edit": bool(settings.dashboard_password),
             "invalid": invalid, "invalid_field": invalid_field}, status_code=status)
@@ -761,7 +794,9 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
     @app.get("/tickets/{ticket_id}", response_class=HTMLResponse)
     def ticket_page(request: Request, ticket_id: int, msg: str = "", _: None = Depends(viewer),
                     f: queries.Filters = Depends(filters), conn=Depends(db)):
-        return ticket_view(request, ticket_context(conn, known_ticket(conn, ticket_id), f), message=FLASH.get(msg))
+        message, error = flash(msg)
+        return ticket_view(request, ticket_context(conn, known_ticket(conn, ticket_id), f), message=message,
+                           error=error)
 
     @app.post("/tickets/{ticket_id}/effort", response_class=HTMLResponse)
     async def set_effort(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
@@ -804,6 +839,67 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         cleared = await asyncio.to_thread(queries.clear_admin_budget, conn, ticket_id, settings.dashboard_user)
         await asyncio.to_thread(conn.commit)
         return ticket_done(ticket_id, "admin-budget-cleared" if cleared else "admin-budget-none", f)
+
+    # Session corrections (docs/prd/session-corrections.md): reassign a slice, or mark it wasted. Both are
+    # reversible, so plain forms; a refusal writes nothing (not even the target ticket) and says why in a flash.
+    def slice_form(data: dict[str, str]) -> tuple[str, str, int, int]:
+        try:
+            return parse_slice_key(data)
+        except ValueError:
+            raise HTTPException(400, "malformed session key") from None
+
+    def correct(conn, ticket_id: int, f: queries.Filters, key: tuple[str, str, int, int], done: str,
+                to_ticket: str | None = None, **change) -> RedirectResponse:
+        """Applies one correction (`to_ticket`: the typed target name, resolved in the reported ticket's project
+           with its provider's normalization, and created if missing; `change`: correct_slice's fields) and
+           redirects to the ticket page with `done` on success, or with the reason nothing changed."""
+        client_id, session_id, from_ticket_id, current = key
+        reported = queries.ticket(conn, from_ticket_id)
+        status = "unknown"
+        if reported:
+            if to_ticket is not None:
+                name = (to_ticket if to_ticket == queries.NO_TICKET
+                        else registry.get(reported["provider"]).normalize(to_ticket))
+                change["to_ticket_id"] = queries.ensure_ticket(conn, reported["project_id"], name)["ticket_id"]
+            status = queries.correct_slice(conn, client_id, session_id, from_ticket_id, **change,
+                                           set_by=settings.dashboard_user, current_ticket_id=current)
+        if status != "ok":
+            conn.rollback()
+            return ticket_done(ticket_id, "slice-no-remote" if status == "no-remote" else "slice-unknown", f)
+        conn.commit()
+        if change.get("to_ticket_id") == from_ticket_id:
+            done = "slice-unmoved"
+        return ticket_done(ticket_id, done, f)
+
+    @app.post("/tickets/{ticket_id}/slices/reassign", response_class=HTMLResponse)
+    async def reassign_slice(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
+        ticket = await asyncio.to_thread(known_ticket, conn, ticket_id)
+        data = await form(request)
+        f = form_filters(data)
+        key = slice_form(data)
+        if data.get("undo") == "1":
+            return await asyncio.to_thread(correct, conn, ticket_id, f, key, "slice-unmoved", to_ticket_id=key[2])
+        raw = (data.get("ticket") or "").strip()
+        if not raw or len(raw) > queries.TICKET_MAX:
+            context = await asyncio.to_thread(ticket_context, conn, ticket, f)
+            context["slice_form"] = {"ticket": data.get("ticket", "")}
+            error = (f"Enter the ticket to move the session to (up to {queries.TICKET_MAX} characters)." if raw
+                     else "Enter the ticket to move the session to.")
+            return ticket_view(request, context, error=error, status=400, invalid="slice",
+                               invalid_field=slice_key(*key[:3]))
+        return await asyncio.to_thread(correct, conn, ticket_id, f, key, "slice-moved", raw)
+
+    @app.post("/tickets/{ticket_id}/slices/wasted", response_class=HTMLResponse)
+    async def waste_slice(request: Request, ticket_id: int, _: None = Depends(editor), conn=Depends(db)):
+        await asyncio.to_thread(known_ticket, conn, ticket_id)
+        data = await form(request)
+        f = form_filters(data)
+        key = slice_form(data)
+        if data.get("wasted") not in ("0", "1"):
+            raise HTTPException(400, "wasted must be 1 or 0")
+        wasted = data["wasted"] == "1"
+        return await asyncio.to_thread(correct, conn, ticket_id, f, key,
+                                       "slice-wasted" if wasted else "slice-unwasted", wasted=wasted)
 
     def estimable(project: dict) -> bool:
         return isinstance(registry.get(project["provider"]), GitHub)
@@ -873,7 +969,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
             "invalid": invalid, "invalid_field": invalid_field, "tab": "general"}, status_code=status)
 
     def flash(msg: str) -> tuple[str | None, str | None]:
-        """(message, error) for a settings page's `msg`: fixed texts, so a URL can't put arbitrary text on the page."""
+        """(message, error) for a settings or ticket page's `msg`: fixed texts, so a URL can't put arbitrary text on the page."""
         return FLASH.get(msg), FLASH_ERRORS.get(msg)
 
     @app.get("/settings", response_class=HTMLResponse)

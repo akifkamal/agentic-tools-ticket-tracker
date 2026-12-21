@@ -181,8 +181,9 @@ class Engine:
     def _left_out(self, row: Mapping, models: bool) -> estimates.Estimate:
         answers = row["answers"] or {}
         tier, _ = estimates.most_probable(answers.get("agent_tier"), estimates.options_for("agent_tier"))
-        return self._run(row, False, _without(self.history_project, tier, row["tokens"]),
-                         _without(self.history_global, tier, row["tokens"]), models)
+        tokens = row.get("total_tokens", row["tokens"])     # history holds all tokens; a training row's are useful
+        return self._run(row, False, _without(self.history_project, tier, tokens),
+                         _without(self.history_global, tier, tokens), models)
 
     def model_label(self, kind: str) -> str | None:
         """The label of the classifier shown (live) for current-version scores of `kind`; None without one."""
