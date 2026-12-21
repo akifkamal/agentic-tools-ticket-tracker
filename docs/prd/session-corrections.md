@@ -39,6 +39,15 @@ My own calls (flag any you disagree with):
   session to its real project. A remote that changes *after* a correction (the user edited `origin`) still leaves
   that correction unmatched. That case is rare and accepted.
 - Every correction is audited (`who`, `when`, from → to, wasted on/off).
+- The correction routes take the client's corrections lock (`lock_client_corrections`) before resolving or
+  creating the target ticket, in the same order as `ingest()` (lock, then ticket upserts), so the two can't deadlock.
+- Usage rows from before this feature keep a NULL `reported_ticket_id`, read as "same as `ticket_id`" (they were
+  never corrected); there is no table-wide back-fill. `apply_corrections` stores the reported ticket on every row it
+  changes, so a moved row never loses its original.
+- `ingest()` re-applies corrections only to the request's session trees whose root has a correction; rows of other
+  trees already equal their reported ticket after the upsert.
+- **Known limitation:** if a corrected root session later gets a `parent_id` from a sync, its root changes and the
+  correction stops matching. Current clients send `parent_id` when the session is created, so this doesn't happen.
 - The one exception to "never dropped": a ticket with **0 useful tokens** (all of it wasted) is left out of training
   and of the shadow check. A label of 0 has no token bucket, and the log error the checks use is undefined at 0.
   The shadow check already skips `actual <= 0` rows.
@@ -84,7 +93,8 @@ My own calls (flag any you disagree with):
 
 - **U1 Sessions table.** A "Sessions" table (with a `<caption>`) lists the slices whose effective ticket is this
   ticket, over all time: user@host, agent, started, tokens, cost, wasted marker, and "moved from <ticket link>" when
-  reassigned. Each row (with editing on, and a resolved remote; otherwise "waiting for git remote") has a reassign form (ticket name field + button) and a "mark wasted" /
+  reassigned, newest first, capped at the newest 200 slices (`SLICES_SHOWN`; "newest 200 of N sessions" below the
+  table when capped). Each row (with editing on, and a resolved remote; otherwise "waiting for git remote") has a reassign form (ticket name field + button) and a "mark wasted" /
   "not wasted" button. The forms carry the page filters (`form_filters()`).
 - **U2 Moved away.** Below it, slices reported under this ticket but moved elsewhere: "moved to <ticket link>" with
   an "undo" button (= C3; the form sends `undo=1` rather than the reported ticket's name).

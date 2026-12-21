@@ -305,10 +305,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS api_keys_active_name ON api_keys (lower(name))
 -- followed up; a session whose row hasn't synced is its own root) under one reported ticket. reported_ticket_id is
 -- the ticket the client sent; ticket_id, which every query reads, is the effective one: the reported ticket unless
 -- a slice_corrections row reassigns the slice. queries.apply_corrections re-derives ticket_id and wasted from them.
+-- Rows from before corrections keep a NULL reported_ticket_id, read as "same as ticket_id" (they were never
+-- corrected; apply_corrections stores it when it moves one). No back-fill: it would rewrite all of usage here.
 ALTER TABLE usage ADD COLUMN IF NOT EXISTS reported_ticket_id integer REFERENCES tickets;
 ALTER TABLE usage ADD COLUMN IF NOT EXISTS wasted boolean NOT NULL DEFAULT false;
--- Rows from before corrections were reported as they are (only NULL ones are touched, so this runs once).
-UPDATE usage SET reported_ticket_id = ticket_id WHERE reported_ticket_id IS NULL AND ticket_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS usage_session ON usage (client_id, session_id);
 CREATE INDEX IF NOT EXISTS usage_reported_ticket ON usage (reported_ticket_id);
 CREATE INDEX IF NOT EXISTS sessions_parent ON sessions (client_id, parent_id) WHERE parent_id IS NOT NULL;

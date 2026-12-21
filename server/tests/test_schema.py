@@ -281,16 +281,12 @@ class SchemaTest(unittest.TestCase):
             conn.execute(SCHEMA)
             conn.execute(SCHEMA)
             self.assertLessEqual({"reported_ticket_id", "wasted"}, self.columns(conn, "usage"))
+            # No back-fill (it would rewrite all of usage under the schema lock): NULL reads as "same as ticket_id".
             self.assertEqual(dict(conn.execute("SELECT usage_id, reported_ticket_id FROM usage").fetchall()),
-                             {"u1": ticket, "u2": None})
+                             {"u1": None, "u2": None})
             self.assertEqual(conn.execute("SELECT bool_or(wasted) FROM usage").fetchone()[0], False)
-            # The back-fill leaves reported tickets alone once set (a corrected row keeps what the client sent).
             other = conn.execute("INSERT INTO tickets (project_id, ticket) SELECT project_id, '#2' FROM projects "
                                  "RETURNING ticket_id").fetchone()[0]
-            conn.execute("UPDATE usage SET ticket_id = %s WHERE usage_id = 'u1'", (other,))
-            conn.execute(SCHEMA)
-            self.assertEqual(conn.execute("SELECT reported_ticket_id FROM usage WHERE usage_id = 'u1'").fetchone()[0],
-                             ticket)
             self.assertEqual(self.columns(conn, "slice_corrections"),
                              {"client_id", "session_id", "from_ticket_id", "to_ticket_id", "wasted", "set_by",
                               "set_at"})

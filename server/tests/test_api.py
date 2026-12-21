@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -507,6 +508,16 @@ class SyncCorrectionsTest(DatabaseCase):
         self.assertEqual(self.correct(wasted=True), "ok")
         self.sync(body(self.cid, usage=[usage("u1", "s1", "12"), usage("u2", "s1", "12")]))
         self.assertEqual(self.rows(), {"u1": (self.a, self.a, True), "u2": (self.a, self.a, True)})
+
+    def test_uncorrected_session_of_a_client_with_corrections(self):
+        self.correct(to_ticket_id=self.b)
+        with mock.patch.object(queries, "apply_corrections", wraps=queries.apply_corrections) as apply:
+            self.sync(body(self.cid, sessions=[session("s5", "12")],
+                           usage=[usage("u5", "s5", "12"), usage("u6", "s5", "20")]))
+        self.assertEqual({k: v for k, v in self.rows().items() if k in ("u5", "u6")},
+                         {"u5": (self.a, self.a, False), "u6": (self.b, self.b, False)})
+        self.assertEqual(self.rows()["u1"], (self.b, self.a, False))
+        self.assertTrue(apply.call_args.kwargs.get("corrected_only"))   # only corrected trees are walked
 
     def test_client_without_corrections(self):
         other = str(uuid.uuid4())
@@ -1422,6 +1433,14 @@ class SliceCorrectionPageTest(EstimatesCase):
         self.assertNotIn("moved from", row)
         self.assertIsNone(section(page, "moved-away"))
 
+    def test_sessions_table_is_capped(self):
+        self.sync(body(str(self.client_id), sessions=[session("s7", "12")], usage=[usage("u7", "s7", "12")]))
+        with mock.patch.object(queries, "SLICES_SHOWN", 1):
+            sessions = section(self.page(self.a), "sessions")
+        self.assertEqual(len(re.findall(r'<tr data-slice=', sessions)), 1)
+        self.assertIn("newest 1 of 2 sessions", sessions)
+        self.assertNotIn("newest", section(self.page(self.a), "sessions"))
+
     def test_forms_keep_the_filters(self):
         resp = self.client.get(f"/tickets/{self.a}", params=self.RANGE, auth=("u", "p"))
         forms = re.findall(r'<form.*?</form>', section(resp.text, "sessions"), re.S)
@@ -1522,6 +1541,34 @@ class SliceCorrectionPageTest(EstimatesCase):
             self.assertEqual(self.post("wasted", {**good, "wasted": wasted}).status_code, 400, wasted)
         self.assertEqual(self.post("wasted", {**good, "wasted": "1"}, page=999999).status_code, 404)
         self.assertEqual(self.rows()["u1"], (self.a, self.a, False))
+
+    def test_reassign_takes_the_client_lock_before_the_target_ticket(self):
+        # C5b: a sync takes the client's corrections lock, then upserts tickets; the route must take them in the
+        # same order, or the two deadlock. While the lock is held elsewhere the route waits holding no tickets lock.
+        with self.app.state.pool.connection() as holder:
+            queries.lock_client_corrections(holder, self.client_id)
+            result = {}
+            worker = threading.Thread(target=lambda: result.update(
+                resp=self.post("reassign", {**self.key(), "ticket": "41", **self.RANGE})))
+            worker.start()
+            with self.app.state.pool.connection() as probe:
+                for _ in range(100):
+                    waiting = probe.execute(
+                        """SELECT pid FROM pg_stat_activity
+                           WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' AND pid <> pg_backend_pid()""").fetchone()
+                    if waiting:
+                        break
+                    probe.commit()  # pg_stat_activity is a snapshot per transaction
+                    time.sleep(0.05)
+                self.assertIsNotNone(waiting, "the route never waited for the client's lock")
+                held = probe.execute("""SELECT 1 FROM pg_locks WHERE pid = %s AND relation = 'tickets'::regclass
+                                          AND mode = 'RowExclusiveLock'""",
+                                     (waiting["pid"],)).fetchone()
+                self.assertIsNone(held, "the route locked tickets before the client's lock")
+            holder.commit()
+            worker.join(10)
+        self.assert_done(result["resp"], "slice-moved")
+        self.assertEqual(self.rows()["u1"], (self.ticket_id("#41"), self.a, False))
 
     def test_slice_without_a_remote(self):
         # C2b: "waiting for git remote", and both routes refuse without writing.

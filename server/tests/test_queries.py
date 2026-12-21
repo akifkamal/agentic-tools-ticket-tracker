@@ -2,6 +2,7 @@
 import os
 import unittest
 import uuid
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -927,13 +928,12 @@ class SliceCorrectionsTest(DbCase):
         self.conn.execute("UPDATE usage SET ticket_id = reported_ticket_id, wasted = false WHERE usage_id = 'u1'")
         # A row whose session row arrives later: until then it is its own root, uncorrected.
         self.row("u6", "late", self.ticket, 9, at(6), subagent=True)
-        self.row("x1", "nameless", self.ticket, 9, at(6))
-        self.conn.execute("UPDATE usage SET reported_ticket_id = NULL WHERE usage_id = 'x1'")
+        self.use("x1", at(6), session="nameless", ticket=self.ticket)   # pre-upgrade: no reported ticket stored
         self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["subsub", "s1", "late", "nameless"]), 2)
         rows = self.tickets()
         self.assertEqual((rows["u1"], rows["u5"]), ((self.other, self.ticket, True),) * 2)
         self.assertEqual(rows["u6"], (self.ticket, self.ticket, False))
-        self.assertEqual(rows["x1"], (self.ticket, None, False))      # no reported ticket: left alone
+        self.assertEqual(rows["x1"], (self.ticket, None, False))      # uncorrected: left alone
         self.session("late", parent="sub")
         self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["late"]), 1)
         self.assertEqual(self.tickets()["u6"], (self.other, self.ticket, True))
@@ -960,7 +960,7 @@ class SliceCorrectionsTest(DbCase):
         self.row("c1", "a", self.ticket, 1, at(6))
         self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["a", "b"]), 0)
         self.assertIn(self.correct(session="a", wasted=True), ("unknown", "no-remote"))
-        self.assertEqual(len(queries.slices(self.conn, self.ticket)), 2)
+        self.assertEqual(len(queries.slices(self.conn, self.ticket)[0]), 2)
 
     def test_slices_and_moved_away(self):
         self.session("s2")
@@ -969,14 +969,15 @@ class SliceCorrectionsTest(DbCase):
         self.row("b1", "bare", self.ticket, 5, at(8))
         self.correct(to_ticket_id=self.other, wasted=True)
         self.correct(session="s1", from_ticket=self.third, to_ticket_id=self.other)
-        here = queries.slices(self.conn, self.ticket)
+        here, total = queries.slices(self.conn, self.ticket)
+        self.assertEqual(total, 2)
         self.assertEqual([(s["session_id"], s["tokens"], s["correctable"], s["moved"]) for s in here],
                          [("s2", 50, True, False), ("bare", 5, False, False)])    # newest first
         s2 = here[0]
         self.assertEqual((s2["client_id"], s2["reported_ticket_id"], s2["reported_ticket"], s2["user_name"],
                           s2["host"], s2["agent"], s2["started"], s2["calls"], s2["wasted"]),
                          (uuid.UUID(CLIENT), self.ticket, "12", "ann", "box", "claude", at(9), 1, False))
-        there = {s["reported_ticket_id"]: s for s in queries.slices(self.conn, self.other)}
+        there = {s["reported_ticket_id"]: s for s in queries.slices(self.conn, self.other)[0]}
         self.assertEqual(set(there), {self.ticket, self.third})
         moved = there[self.ticket]
         self.assertEqual((moved["session_id"], moved["tokens"], moved["calls"], moved["moved"], moved["wasted"],
@@ -988,6 +989,45 @@ class SliceCorrectionsTest(DbCase):
         self.assertEqual([(s["session_id"], s["reported_ticket_id"], s["ticket_id"], s["ticket"], s["tokens"])
                           for s in away], [("s1", self.ticket, self.other, "13", 123)])
         self.assertEqual(queries.moved_away(self.conn, self.other), [])
+
+    def test_slices_are_capped(self):
+        for n in range(3):
+            self.session(f"n{n}")
+            self.row(f"n{n}", f"n{n}", self.ticket, 1, at(10 + n))
+        with mock.patch.object(queries, "SLICES_SHOWN", 2):
+            rows, total = queries.slices(self.conn, self.ticket)
+        self.assertEqual(([s["session_id"] for s in rows], total), (["n2", "n1"], 4))   # newest first; s1 is 4th
+        self.assertEqual(len(queries.slices(self.conn, self.ticket)[0]), 4)
+
+    def test_rows_from_before_corrections(self):
+        # A pre-upgrade row has no reported ticket: it counts as reported under its ticket_id (never corrected).
+        self.session("old")
+        self.use("o1", at(6), session="old", ticket=self.ticket, tokens=5)
+        self.session("old2")
+        self.use("o2", at(7), session="old2", ticket=self.ticket, tokens=5)
+        listed = {s["session_id"]: s for s in queries.slices(self.conn, self.ticket)[0]}
+        self.assertEqual((listed["old"]["reported_ticket_id"], listed["old"]["correctable"], listed["old"]["moved"]),
+                         (self.ticket, True, False))
+        self.assertEqual(self.correct(session="old", to_ticket_id=self.other), "ok")
+        self.assertEqual(self.tickets()["o1"], (self.other, self.ticket, False))   # the original is kept
+        self.assertEqual([s["session_id"] for s in queries.moved_away(self.conn, self.ticket)], ["old"])
+        self.assertEqual(self.correct(session="old", to_ticket_id=self.ticket), "ok")
+        self.assertEqual(self.tickets()["o1"], (self.ticket, self.ticket, False))
+        self.assertEqual(self.correct(session="old2", wasted=True), "ok")
+        self.assertEqual(self.tickets()["o2"], (self.ticket, self.ticket, True))
+        self.assertEqual(self.correct(session="old2", current_ticket_id=self.other, wasted=False), "unknown")
+
+    def test_apply_corrections_to_corrected_trees_only(self):
+        self.session("s2")
+        self.row("v1", "s2", self.ticket, 50, at(9))
+        self.correct(to_ticket_id=self.other)
+        # Rows that drifted from their slice's correction: only the corrected tree's is put back.
+        self.conn.execute("UPDATE usage SET ticket_id = %s WHERE usage_id IN ('u2', 'v1')", (self.third,))
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["sub", "s2"], corrected_only=True), 1)
+        rows = self.tickets()
+        self.assertEqual((rows["u2"][0], rows["v1"][0]), (self.other, self.third))
+        self.assertEqual(queries.apply_corrections(self.conn, CLIENT, ["s2"]), 1)   # unrestricted: reset
+        self.assertEqual(self.tickets()["v1"][0], self.ticket)
 
 
 if __name__ == "__main__":

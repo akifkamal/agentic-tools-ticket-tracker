@@ -953,6 +953,10 @@ def admin_budgets_for_projects(conn: psycopg.Connection, project_ids) -> list[di
 # sets usage.ticket_id (the effective ticket every other query reads) and usage.wasted.
 SESSION_DEPTH_MAX = 32       # parent_id hops followed; a cycle (which no client should send) ends there
 SLICE_LOCK = 0x7454_536c     # first key of the per-client corrections lock (the second: hashtext of the client_id)
+SLICES_SHOWN = 200           # slices(): the newest ones listed on the ticket page
+# The reported ticket of usage row u. Rows from before corrections have none stored: they were never corrected, so
+# it is their ticket_id (apply_corrections stores it once it moves one).
+REPORTED = "COALESCE(u.reported_ticket_id, u.ticket_id)"
 
 # The root of each distinct (client_id, session_id) of the CTE `{starts}`: parent_id followed up while the session
 # row exists, so a session whose row hasn't synced (or whose parent's hasn't) ends the walk. Gives `roots`
@@ -984,30 +988,40 @@ class _Keep:
 KEEP = _Keep()  # correct_slice: leave this field as it is
 
 
-def apply_corrections(conn: psycopg.Connection, client_id, session_ids, from_ticket_id: int | None = None) -> int:
-    """Re-derive the effective ticket (`COALESCE(to_ticket_id, reported_ticket_id)`) and `wasted` of the usage rows
+def apply_corrections(conn: psycopg.Connection, client_id, session_ids, from_ticket_id: int | None = None,
+                      corrected_only: bool = False) -> int:
+    """Re-derive the effective ticket (`COALESCE(to_ticket_id, reported ticket)`) and `wasted` of the usage rows
        in the whole trees (root and descendants) of a client's `session_ids`, from their slices' corrections; with
-       `from_ticket_id`, only the rows reported under that ticket. Rows without a reported ticket are left alone, and
-       only rows that change are written. Returns how many were."""
+       `from_ticket_id`, only the rows reported under that ticket; with `corrected_only`, only the trees whose root
+       has a correction (ingest: the other trees' rows are as reported after the upsert). Rows without a ticket are
+       left alone, and only rows that change are written, with their reported ticket (`REPORTED`) stored, so a
+       pre-upgrade row keeps its original. Returns how many were."""
     return conn.execute(
         f"""WITH RECURSIVE starts AS (SELECT %(client)s::uuid AS client_id, unnest(%(sessions)s::text[]) AS session_id),
                  {ROOTS.format(starts="starts")},
-                 {TREE.format(roots="roots")},
+                 walked AS (SELECT * FROM roots r
+                            WHERE NOT %(corrected)s OR EXISTS (SELECT 1 FROM slice_corrections c
+                                                               WHERE c.client_id = r.client_id
+                                                                 AND c.session_id = r.root)),
+                 {TREE.format(roots="walked")},
                  target AS (
                    SELECT DISTINCT ON (u.client_id, u.usage_id) u.client_id, u.usage_id,
-                          COALESCE(c.to_ticket_id, u.reported_ticket_id) AS ticket_id,
+                          {REPORTED} AS reported_ticket_id,
+                          COALESCE(c.to_ticket_id, {REPORTED}) AS ticket_id,
                           COALESCE(c.wasted, false) AS wasted
                    FROM tree t
                    JOIN usage u ON u.client_id = t.client_id AND u.session_id = t.session_id
                    LEFT JOIN slice_corrections c ON c.client_id = t.client_id AND c.session_id = t.root
-                                                AND c.from_ticket_id = u.reported_ticket_id
-                   WHERE u.reported_ticket_id IS NOT NULL
-                     AND (%(from)s::integer IS NULL OR u.reported_ticket_id = %(from)s)
+                                                AND c.from_ticket_id = {REPORTED}
+                   WHERE {REPORTED} IS NOT NULL
+                     AND (%(from)s::integer IS NULL OR {REPORTED} = %(from)s)
                    ORDER BY u.client_id, u.usage_id, t.root)
-            UPDATE usage u SET ticket_id = x.ticket_id, wasted = x.wasted FROM target x
+            UPDATE usage u SET ticket_id = x.ticket_id, wasted = x.wasted, reported_ticket_id = x.reported_ticket_id
+            FROM target x
             WHERE u.client_id = x.client_id AND u.usage_id = x.usage_id
               AND (u.ticket_id IS DISTINCT FROM x.ticket_id OR u.wasted IS DISTINCT FROM x.wasted)""",
-        {"client": client_id, "sessions": list(session_ids), "from": from_ticket_id}).rowcount
+        {"client": client_id, "sessions": list(session_ids), "from": from_ticket_id,
+         "corrected": corrected_only}).rowcount
 
 
 def lock_client_corrections(conn: psycopg.Connection, client_id) -> None:
@@ -1044,7 +1058,7 @@ def correct_slice(conn: psycopg.Connection, client_id, session_id: str, from_tic
                      {TREE.format(roots="roots")}
                 SELECT COUNT(*) AS n, bool_or(u.ticket_id = %(current)s) AS current
                 FROM tree t JOIN usage u ON u.client_id = t.client_id AND u.session_id = t.session_id
-                WHERE u.reported_ticket_id = %(from)s""", params).fetchone()
+                WHERE {REPORTED} = %(from)s""", params).fetchone()
         if not found["n"] or (current_ticket_id is not None and not found["current"]):
             return "unknown"
         if root is None or not root["repo_remote"]:
@@ -1085,11 +1099,11 @@ def correct_slice(conn: psycopg.Connection, client_id, session_id: str, from_tic
 # One row per slice of the usage rows picked by `{where}` (over usage u) and their effective ticket.
 SLICES = f"""WITH RECURSIVE picked AS (SELECT u.* FROM usage u WHERE {{where}}),
   {ROOTS.format(starts="picked")},
-  sl AS (SELECT u.client_id, r.root AS session_id, u.reported_ticket_id, u.ticket_id, MIN(u.agent) AS agent,
-                MIN(u.recorded_at) AS started, {SUMS}
+  sl AS (SELECT u.client_id, r.root AS session_id, {REPORTED} AS reported_ticket_id, u.ticket_id,
+                MIN(u.agent) AS agent, MIN(u.recorded_at) AS started, {SUMS}
          FROM picked u JOIN roots r ON r.client_id = u.client_id AND r.session_id = u.session_id
-         GROUP BY u.client_id, r.root, u.reported_ticket_id, u.ticket_id)
-SELECT sl.*, rt.ticket AS reported_ticket, et.ticket AS ticket, cl.user_name, cl.host,
+         GROUP BY u.client_id, r.root, {REPORTED}, u.ticket_id)
+SELECT sl.*, rt.ticket AS reported_ticket, et.ticket AS ticket, cl.user_name, cl.host, COUNT(*) OVER () AS total,
        COALESCE(sc.wasted, false) AS wasted,
        COALESCE(sl.reported_ticket_id <> sl.ticket_id, false) AS moved,
        (sl.reported_ticket_id IS NOT NULL AND s.parent_id IS NULL AND COALESCE(s.repo_remote, '') <> '')
@@ -1101,23 +1115,26 @@ LEFT JOIN tickets rt ON rt.ticket_id = sl.reported_ticket_id
 LEFT JOIN tickets et ON et.ticket_id = sl.ticket_id
 LEFT JOIN slice_corrections sc ON sc.client_id = sl.client_id AND sc.session_id = sl.session_id
                               AND sc.from_ticket_id = sl.reported_ticket_id
-ORDER BY sl.started DESC, sl.client_id, sl.session_id, sl.reported_ticket_id"""
+ORDER BY sl.started DESC, sl.client_id, sl.session_id, sl.reported_ticket_id
+LIMIT %(limit)s"""
 
 
-def slices(conn: psycopg.Connection, ticket_id: int) -> list[dict]:
-    """The slices whose effective ticket is this one, over all time, newest first: the key (client_id, session_id =
-       the root session, reported_ticket_id; reported_ticket = its name), ticket_id/ticket (this one), user_name,
-       host, agent, started (first usage), the `SUMS` columns, wasted, moved (reassigned here from its reported
-       ticket) and correctable (the root session row is synced, with a git remote; else "waiting for git remote").
-       Usage synced without a reported ticket is listed but never correctable."""
-    return conn.execute(SLICES.format(where="u.ticket_id = %(ticket)s"), {"ticket": ticket_id}).fetchall()
+def slices(conn: psycopg.Connection, ticket_id: int) -> tuple[list[dict], int]:
+    """The newest `SLICES_SHOWN` slices whose effective ticket is this one (over all time, newest first), and how many
+       there are in all. Each: the key (client_id, session_id = the root session, reported_ticket_id (`REPORTED`);
+       reported_ticket = its name), ticket_id/ticket (this one), user_name, host, agent, started (first usage), the
+       `SUMS` columns, wasted, moved (reassigned here from its reported ticket) and correctable (the root session
+       row is synced, with a git remote; else "waiting for git remote")."""
+    rows = conn.execute(SLICES.format(where="u.ticket_id = %(ticket)s"),
+                        {"ticket": ticket_id, "limit": SLICES_SHOWN}).fetchall()
+    return rows, rows[0]["total"] if rows else 0
 
 
 def moved_away(conn: psycopg.Connection, ticket_id: int) -> list[dict]:
-    """The slices reported under this ticket whose effective ticket is another one (ticket_id/ticket: where they
-       went), in the shape of `slices()`."""
+    """All the slices reported under this ticket whose effective ticket is another one (ticket_id/ticket: where they
+       went), in the shape of `slices()`. A moved row always has its reported_ticket_id stored (apply_corrections)."""
     return conn.execute(SLICES.format(where="u.reported_ticket_id = %(ticket)s AND u.ticket_id <> %(ticket)s"),
-                        {"ticket": ticket_id}).fetchall()
+                        {"ticket": ticket_id, "limit": None}).fetchall()
 
 
 API_KEY_COLUMNS = "k.key_id, k.name, k.created_at, k.created_by, k.revoked_at"

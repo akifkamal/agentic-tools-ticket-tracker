@@ -196,14 +196,16 @@ def ingest(conn: psycopg.Connection, req: SyncRequest, key: tuple[str, str], env
                        cost_source = EXCLUDED.cost_source, is_subagent = EXCLUDED.is_subagent,
                        recorded_at = EXCLUDED.recorded_at""",
                 usage_rows)
-        # Admin corrections of this client's slices (queries.apply_corrections) are re-applied to the trees of
-        # the request's sessions, so resent and new rows (and subagents whose parent link just arrived) follow
-        # them. It only updates this client's usage rows, so it adds no shared lock to the key order above.
+        # Admin corrections of this client's slices (queries.apply_corrections) are re-applied to the request's
+        # sessions' trees whose root is corrected, so resent and new rows (and subagents whose parent link just
+        # arrived) follow them; the other trees' rows are as reported after the upsert. It only updates this
+        # client's usage rows, so it adds no shared lock to the key order above.
         # Statements run under READ COMMITTED, so this sees a correction committed while we waited for the lock.
         if conn.execute("SELECT EXISTS (SELECT 1 FROM slice_corrections WHERE client_id = %s) AS any",
                         (client_id,)).fetchone()["any"]:
             queries.apply_corrections(conn, client_id, sorted({s.session_id for s in sessions}
-                                                              | {u.session_id for u in usages}))
+                                                              | {u.session_id for u in usages}),
+                                      corrected_only=True)
 
         set_by = "@".join(part for part in (req.client.user, req.client.host) if part) or str(client_id)[:8]
         budget_rows = []

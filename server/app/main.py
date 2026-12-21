@@ -773,10 +773,11 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         ticket_id = ticket["ticket_id"]
         budget = queries.ticket_budget(conn, ticket_id)
         lifetime = queries.ticket_lifetime(conn, ticket_id)
+        slices, slices_total = queries.slices(conn, ticket_id)
         return {"f": f, "ticket": ticket, "est": views.ticket_estimate(conn, settings, ticket_id),
                 "budget": budget, "lifetime": lifetime, "meters": budget_meters(budget["in_force"], lifetime),
                 "budget_history": queries.budget_history(conn, ticket_id),
-                "slices": queries.slices(conn, ticket_id), "moved_away": queries.moved_away(conn, ticket_id),
+                "slices": slices, "slices_total": slices_total, "moved_away": queries.moved_away(conn, ticket_id),
                 **queries.ticket_breakdown(conn, ticket_id, f)}
 
     def ticket_view(request: Request, context: dict, message: str | None = None, error: str | None = None,
@@ -854,6 +855,9 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
            with its provider's normalization, and created if missing; `change`: correct_slice's fields) and
            redirects to the ticket page with `done` on success, or with the reason nothing changed."""
         client_id, session_id, from_ticket_id, current = key
+        # Before ensure_ticket locks the target row: a sync takes this lock first and then upserts tickets, so the
+        # other order could deadlock with it (correct_slice takes it again; it's re-entrant).
+        queries.lock_client_corrections(conn, client_id)
         reported = queries.ticket(conn, from_ticket_id)
         status = "unknown"
         if reported:

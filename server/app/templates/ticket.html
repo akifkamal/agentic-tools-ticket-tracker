@@ -100,11 +100,12 @@
 {% macro slice_cells(s) %}<td>{{ s.user_name }}@{{ s.host }}</td><td>{{ s.agent }}</td><td>{{ when(s.started) }}</td>
     <td class="num">{{ s.tokens | tokens }}</td><td class="num">{{ s.cost | usd }}</td>{% endmacro %}
 {% macro waiting() %}<span class="muted">waiting for git remote</span>{% endmacro %}
+{% set capped = slices_total > slices | length %}
 <section id="sessions">
 <h2>sessions</h2>
 <div class="panel table-wrap">
 <table>
-  <caption class="sr-only">Sessions on {{ ticket.ticket }}, all time</caption>
+  <caption class="sr-only">Sessions on {{ ticket.ticket }}, all time{% if capped %}, newest {{ slices | length }} of {{ slices_total }}{% endif %}</caption>
   <thead><tr><th>User</th><th>Agent</th><th>Started</th><th class="num">Tokens</th><th class="num">Est. cost</th>
     <th>Notes</th>{% if can_edit %}<th>Actions</th>{% endif %}</tr></thead>
   <tbody>
@@ -129,6 +130,7 @@
   </tbody>
 </table>
 </div>
+{% if capped %}<p class="comment">newest {{ slices | length }} of {{ slices_total }} sessions</p>{% endif %}
 <p class="comment">a session's subagents count with it; wasted tokens still count everywhere except model training</p>
 </section>
 
