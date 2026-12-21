@@ -68,6 +68,17 @@ def parse_positive(name: str, raw: str) -> float:
     return value
 
 
+def parse_share(name: str, raw: str) -> float:
+    """A share greater than 0 and at most 1, or ValueError naming the variable."""
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not 0 < value <= 1:
+        raise ValueError(f"{name} must be a number greater than 0 and at most 1, got {raw!r}")
+    return value
+
+
 DEFAULT_TOKEN_BUCKETS = "200K,1M,3M,10M"
 
 
@@ -102,6 +113,10 @@ class Settings:
     train_min_tickets: int = 50
     train_every: int = 20
     train_check_seconds: int = 3600
+    # Shadow check (stage 6): a scope's classifier is shown once it beat the baseline estimate over the last
+    # `shadow_window` finished tickets (lower median error, closer on at least `shadow_win_share` of them).
+    shadow_window: int = 10
+    shadow_win_share: float = 0.6
     # Celery broker (docs/prd/worker-jobs.md): set, the background passes run in workers instead of the API process.
     broker_url: str | None = None
 
@@ -136,5 +151,7 @@ class Settings:
             train_min_tickets=int(env.get("TRAIN_MIN_TICKETS") or 50),
             train_every=int(env.get("TRAIN_EVERY") or 20),
             train_check_seconds=int(env.get("TRAIN_CHECK_SECONDS") or 3600),
+            shadow_window=max(int(env.get("SHADOW_WINDOW") or 10), 1),
+            shadow_win_share=parse_share("SHADOW_WIN_SHARE", env.get("SHADOW_WIN_SHARE") or "0.6"),
             broker_url=env.get("CELERY_BROKER_URL") or None,
         )

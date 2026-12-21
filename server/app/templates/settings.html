@@ -25,5 +25,5 @@
 <p class="comment">no projects yet; they appear as clients sync</p>
 {% endif %}
 
-{% with title = "all-projects classifier models", note = "learnt from every project's finished tickets; used for projects without an active model of their own" %}{% include "_models.html" %}{% endwith %}
+{% with title = "all-projects classifier models", note = "learnt from every project's finished tickets; once live, shown for repos whose own repo × model scope isn't live" %}{% include "_models.html" %}{% endwith %}
 {% endblock %}

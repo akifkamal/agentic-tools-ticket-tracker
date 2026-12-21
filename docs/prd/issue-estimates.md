@@ -1,7 +1,7 @@
 # PRD: Issue complexity and cost estimates
 
 Status: stages 1-2 shipped (plans in `docs/archive/`). Stages 3-5 (stage 5 = admin budgets) are planned in
-`docs/archive/plan-stage-3.md` (2026-11-23).
+`docs/archive/plan-stage-3.md` (2026-11-23). Stage 6 (shadow classifiers) is planned in `docs/plan.md` (2026-12-20).
 
 ## Problem
 
@@ -78,8 +78,8 @@ files for one Django file), so they carry no signal.
 
 ## Token estimate precedence
 
-1. Repo classifier, once trained and better than the next option on held-out tickets (pooled cross-repo model
-   for repos below the threshold).
+1. Classifier, once its scope is live (stage 6): the repo × main-agent-model classifier, else the pooled one.
+   (Stage 3's rule, promotion on held-out tickets, is replaced by stage 6's shadow check.)
 2. History: median and p25-p75 of finished tickets in the same `agent_tier`, per repo, across repos when the repo
    has fewer than 5.
 3. Decider guess: probability-weighted midpoint of the `agent_tokens` buckets; range = smallest bucket span
@@ -211,20 +211,27 @@ Definitions:
   pooled model: the pooled active model; else history with the ticket left out, else decider guess; review: the
   active review model, else the decider's expected review hours) on the same tickets, and promoted only when its
   error is lower. An active model may have seen those tickets in training (it was refitted on all of them). A promoted candidate is refitted on all tickets before it is stored as active.
+  *Superseded by stage 6:* the held-out comparison (now against the baseline estimate) is stored for information
+  only; every successful training becomes the current version, and the shadow check decides what is shown.
 - **Finished at**: the ticket's last usage `recorded_at`.
 
 Criteria:
 - [ ] Per repo, training starts at `TRAIN_MIN_TICKETS` (50) finished, labelled tickets with a current-version
       baseline and repeats every `TRAIN_EVERY` (20) new ones; a pooled model is trained the same way across repos.
       A training check runs every `TRAIN_CHECK_SECONDS` (default 3600, 0 = off) and does not need the decider.
+      *Superseded by stage 6:* per repo × agent model instead of per repo.
 - [ ] Precedence of the token estimate: repo model → pooled model (repos without a promoted repo model) → history →
       decider guess. Every estimate names the version that made it.
+      *Superseded by stage 6:* only live scopes are shown (repo × main model, then pooled).
 - [ ] A new model is promoted only if it beats the current predictor on held-out tickets; every trained model
       version (promoted or not) is stored with its training size, held-out size and both errors, and listed on the
       project settings page (pooled: on `/settings`).
+      *Superseded by stage 6:* every successful training becomes current; going live is the shadow check's job.
+      Versions are still stored with both sizes and errors and listed per scope.
 - [ ] A review-effort classifier trains only on finished tickets with hand-entered review hours, same thresholds;
       labels are the review-hour buckets; it is compared with the decider's expected review hours and, when
       promoted, replaces them (source shown).
+      *Superseded by stage 6:* "promoted" now means its scope is live.
 - [ ] A "retrain now" action exists on the project settings page and `/settings` (pooled), `editor`-protected. It
       trains regardless of `TRAIN_EVERY` (still needs `TRAIN_MIN_TICKETS`) and reports the outcome. One scope
       trains in one place at a time: while it is being trained (by the training check or another "retrain now"),
@@ -288,8 +295,68 @@ The dashboard login is the admin (one login, as in stage 2).
 - [ ] An admin budget takes effect on a client at its next sync (Stop / SessionEnd / OpenCode turn, throttled by
       `sync_interval_seconds`); the panel says so.
 
+### Stage 6: shadow classifiers per repo and agent model
+
+Decided (2026-12-20, replaces stage 3's scopes and promotion rule): estimates start from the decider and history;
+classifiers train per repo × agent model and across everything, record their predictions in the background, and
+are only shown once they have beaten the non-classifier estimate on tickets that finished after the prediction was
+recorded.
+
+Definitions:
+- **Agent model** (of a ticket): the normalized `usage.model` with the most tokens among the ticket's usage
+  (subagents included). Normalized = lowercased, a `provider/` prefix dropped, a trailing `-YYYYMMDD` date dropped.
+  Usage without a model is ignored; a ticket with no modelled usage has no agent model.
+- **Main model** (of a repo): the normalized model with the most tokens in the repo's usage of the last 90 days.
+  Open issues are predicted for it.
+- **Scopes**: one per (repo, agent model) and one pooled scope across all repos and models. Stage 3's per-repo
+  scope is retired: its models stay listed but are no longer used.
+- **Baseline estimate**: what the estimate is without a classifier: history, else the decider guess (review: the
+  decider's expected review hours).
+- **Recorded prediction**: a row stored while an issue's latest good, non-late score has no usage yet. Each pass
+  records the decider guess, the history estimate and the current version of every applicable classifier
+  (pooled; the repo × main-model scope) for that score, once per score and model version. A finished ticket's
+  predictions are those of its baseline score recorded before its first usage, the latest per source.
+- **Shadow check** (per scope and kind): the last `SHADOW_WINDOW` (10) finished tickets, by finish time, that have
+  both a recorded prediction from any version of the scope and a recorded baseline estimate; for a repo × model
+  scope only tickets of that repo whose agent model is that model. The scope is **live** when the window is full,
+  the classifier's median |log(predicted ÷ actual)| is lower than the baseline estimate's, and the classifier is
+  strictly closer (a tie is not a win) on at least `SHADOW_WIN_SHARE` (60 %) of the window's tickets. The check
+  runs on every training check; a live scope that stops passing goes back to shadow.
+
+Criteria:
+- [x] Token estimate precedence: the repo × main-model classifier when its scope is live → the pooled classifier
+      when live → history → decider guess. Source labels name the scope (`classifier v3 (project · claude-opus-4-5)`,
+      `classifier v2 (pooled)`). *As built:* pages show them as "(this repo · …)" and "(all projects)"; the JSON
+      keeps the stored strings.
+- [x] A scope trains at `TRAIN_MIN_TICKETS` (50) finished tickets of that scope with a current-version baseline,
+      then every `TRAIN_EVERY` (20) new ones. Every successful training becomes the scope's current version
+      (recorded from then on); its held-out errors against the baseline estimate are stored for information only
+      and no longer decide anything.
+- [x] Predictions are recorded for every open issue with a predictable score, by the scoring pass and the training
+      check, without the decider being called again. Recording is idempotent per score, source and model version.
+      *As built:* only positive values are recorded, and a history row only when history gives the estimate.
+- [x] The shadow check is stored per scope and kind (window size, both errors, win share, live, live since) and
+      shown with the scope's versions on the project settings page (pooled: `/settings`): "recording, k of 10
+      finished tickets", "live since …" or "recording, not ahead of history/AI estimate (errors …)". Going live and
+      going back are logged.
+      *As built:* one block per scope (the repo's main model first), a status line per kind with a current
+      version; the window is `SHADOW_WINDOW` ("k of N"); "recording, no finished tickets yet" before any finished
+      ticket counts; "live since …" and "not ahead" add both errors and the win share; review says "not ahead of
+      the AI estimate". Held-out columns are labelled "held-out vs baseline, for information". Stage 3's per-repo
+      models are listed under a collapsed "earlier per-repo models (no longer used)".
+- [x] The review classifier follows the same rule against the decider's expected review hours, on tickets with
+      hand-entered review hours.
+- [x] "Retrain now" on a project retrains every repo × model scope of that project that has reached the minimum.
+      *As built:* it runs the shadow check of the scopes it trained, but doesn't record predictions; the next training check or scoring pass does.
+- [x] The Estimates view, the ticket page, `GET /api/v1/estimates` and the sync `estimates` keep using one engine,
+      so they agree.
+
 ## Risks
 
+- Stage 6 goes live slowly by design: a ticket counts only if a classifier predicted it before work started and it
+  then finished (closed, 7 days idle), so the first live scope comes weeks after the first training. Repo × model
+  scopes need 50 finished tickets of one model in one repo; most repos will rely on the pooled scope.
+- A new model release (a new normalized id) starts a new repo × model scope from zero.
 - Decision models can be steered by crafted input; on public repos an issue author could bias a tier. Low impact
   while estimates are advisory, higher with `auto_budget_from_estimate`.
 - Admin budgets reach a client only when it syncs; an offline client keeps working under its own budget until then.

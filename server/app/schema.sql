@@ -166,8 +166,55 @@ CREATE TABLE IF NOT EXISTS ticket_models (
     meta             jsonb,           -- edges, medians, feature names
     error            text
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ticket_models_version ON ticket_models (kind, coalesce(project_id, 0), version);
-CREATE UNIQUE INDEX IF NOT EXISTS ticket_models_active ON ticket_models (kind, coalesce(project_id, 0)) WHERE active;
+-- Stage 6: a scope is (project_id, agent_model): NULL agent_model with a project_id is a retired stage 3 per-repo
+-- model (kept for the list, never active again); both NULL = pooled. The stage 3 indexes (scope = project_id only)
+-- are replaced by ones that include the agent model.
+ALTER TABLE ticket_models ADD COLUMN IF NOT EXISTS agent_model text;
+DROP INDEX IF EXISTS ticket_models_version;
+DROP INDEX IF EXISTS ticket_models_active;
+CREATE UNIQUE INDEX IF NOT EXISTS ticket_models_scope_version
+    ON ticket_models (kind, coalesce(project_id, 0), coalesce(agent_model, ''), version);
+CREATE UNIQUE INDEX IF NOT EXISTS ticket_models_scope_active
+    ON ticket_models (kind, coalesce(project_id, 0), coalesce(agent_model, '')) WHERE active;
+-- Retire the stage 3 per-repo models. Runs on every start-up: it only matches rows no stage 6 scope can activate.
+UPDATE ticket_models SET active = false WHERE project_id IS NOT NULL AND agent_model IS NULL AND active;
+
+-- Recorded predictions (stage 6): what each estimate source said for an issue's score while the issue had no usage
+-- yet, so the shadow check compares against what history said at the time. model_id: the classifier version
+-- (source 'classifier'), NULL for the decider guess and history. value: tokens, or review hours (kind 'review').
+-- Once per score, kind, source and model version.
+CREATE TABLE IF NOT EXISTS ticket_predictions (
+    prediction_id  serial PRIMARY KEY,
+    ticket_id      integer NOT NULL REFERENCES tickets,
+    score_id       integer NOT NULL REFERENCES ticket_scores,
+    kind           text NOT NULL CHECK (kind IN ('tokens', 'review')),
+    source         text NOT NULL CHECK (source IN ('decider', 'history', 'classifier')),
+    model_id       integer REFERENCES ticket_models,
+    value          double precision NOT NULL,
+    recorded_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ticket_predictions_once
+    ON ticket_predictions (score_id, kind, source, coalesce(model_id, 0));
+CREATE INDEX IF NOT EXISTS ticket_predictions_ticket ON ticket_predictions (ticket_id);
+
+-- The latest shadow check per scope and kind (stage 6; project_id and agent_model NULL = pooled): over the last n
+-- finished tickets with recorded predictions, the classifier's and the baseline estimate's median
+-- |log(predicted / actual)| and the share the classifier was closer on. live: shown in estimates; live_since kept
+-- while it stays live.
+CREATE TABLE IF NOT EXISTS model_scopes (
+    kind              text NOT NULL CHECK (kind IN ('tokens', 'review')),
+    project_id        integer REFERENCES projects,
+    agent_model       text,
+    n                 integer NOT NULL DEFAULT 0,
+    error_classifier  double precision,
+    error_baseline    double precision,
+    win_share         double precision,
+    live              boolean NOT NULL DEFAULT false,
+    live_since        timestamptz,
+    checked_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS model_scopes_scope
+    ON model_scopes (kind, coalesce(project_id, 0), coalesce(agent_model, ''));
 
 -- Budgets (stage 5 of docs/prd/issue-estimates.md). budget_events is the append-only history of a ticket's budgets:
 -- clients' own changes (user, default, auto; keyed by client + the client's event id, so a resend is harmless) and

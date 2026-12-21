@@ -7,11 +7,12 @@ from datetime import date, datetime, time, timedelta, timezone
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import auth, estimates
+from . import agent_models, auth, estimates
 from .config import key_hash, key_id
 from .activity import ACTIVITY_BUCKETS
 
 TOKENS = "u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens"
+AGENT_MODEL = agent_models.sql("u.model")   # the normalized model id of a usage row u (NULL = none)
 
 
 PG_INT_MAX = 2**31 - 1  # projects.project_id is a Postgres integer
@@ -248,7 +249,7 @@ FINISHED = f"""SELECT {{columns}}
                   FROM usage u JOIN tickets ct ON ct.ticket_id = u.ticket_id AND ct.state = 'closed'
                   WHERE (%(project)s::integer IS NULL OR ct.project_id = %(project)s)
                   GROUP BY u.ticket_id) u USING (ticket_id)
-            JOIN LATERAL (SELECT s.answers, s.features, s.scorer_version FROM ticket_scores s
+            JOIN LATERAL (SELECT s.score_id, s.answers, s.features, s.scorer_version FROM ticket_scores s
                           WHERE s.ticket_id = t.ticket_id AND s.error IS NULL AND NOT s.late
                             AND s.scored_at < u.first_used
                           ORDER BY s.scored_at DESC, s.score_id DESC LIMIT 1) b ON true
@@ -343,28 +344,178 @@ def history_by_tier(conn: psycopg.Connection, project_id: int) -> tuple[dict[str
     return project, everywhere
 
 
+def dominant_model(ticket: str) -> str:
+    """A scalar subquery: the agent model of the ticket whose id is the SQL expression `ticket`, i.e. the normalized
+    model with the most tokens in its usage (subagents included, usage without a model ignored, ties by name)."""
+    return f"""(SELECT {AGENT_MODEL} FROM usage u
+               WHERE u.ticket_id = {ticket} AND {AGENT_MODEL} IS NOT NULL
+               GROUP BY 1 ORDER BY SUM({TOKENS}) DESC, 1 LIMIT 1)"""
+
+
+def ticket_agent_models(conn: psycopg.Connection, ticket_ids) -> dict[int, str]:
+    """{ticket_id: agent model} (`dominant_model`); tickets without modelled usage are left out."""
+    ids = list(ticket_ids)
+    if not ids:
+        return {}
+    rows = conn.execute(f"""SELECT t.ticket_id, {dominant_model("t.ticket_id")} AS model
+                            FROM unnest(%s::integer[]) AS t(ticket_id)""", (ids,)).fetchall()
+    return {r["ticket_id"]: r["model"] for r in rows if r["model"] is not None}
+
+
+def main_model(conn: psycopg.Connection, project_id: int, days: int = 90) -> str | None:
+    """A repo's main model: the normalized model with the most tokens in its usage of the last `days` days (ties by
+    name), or None."""
+    row = conn.execute(
+        f"""SELECT {AGENT_MODEL} AS model FROM usage u
+            WHERE u.project_id = %(project)s AND u.recorded_at >= now() - make_interval(days => %(days)s)
+              AND {AGENT_MODEL} IS NOT NULL
+            GROUP BY 1 ORDER BY SUM({TOKENS}) DESC, 1 LIMIT 1""", {"project": project_id, "days": days}).fetchone()
+    return row["model"] if row else None
+
+
 def training_rows(conn: psycopg.Connection, project_id: int | None, kind: str,
-                  scorer_version: str | None) -> list[dict]:
-    """The classifier's training rows (shape in `classifier`'s docstring, plus ticket_id and project_id): the
-    finished tickets of a project (None = every project, the pooled model) whose baseline score, as
-    `finished_tickets` picks it, has `scorer_version`. Kind "review" keeps only tickets with hand-entered review
-    hours above 0. Oldest finish first."""
+                  scorer_version: str | None, agent_model: str | None = None) -> list[dict]:
+    """The classifier's training rows (shape in `classifier`'s docstring, plus ticket_id, project_id and
+    agent_model): the finished tickets of a project (None = every project, the pooled model) whose baseline score, as
+    `finished_tickets` picks it, has `scorer_version`; with `agent_model`, only the tickets of that agent model.
+    Kind "review" keeps only tickets with hand-entered review hours above 0. Oldest finish first."""
     if scorer_version is None:
         return []
-    columns = """t.ticket_id, t.project_id, b.answers, b.features, b.scorer_version, u.tokens,
-                 u.last_used AS finished_at,
-                 (SELECT e.review_hours FROM ticket_effort e WHERE e.ticket_id = t.ticket_id) AS review_hours"""
+    columns = f"""t.ticket_id, t.project_id, b.answers, b.features, b.scorer_version, u.tokens,
+                  u.last_used AS finished_at,
+                  (SELECT e.review_hours FROM ticket_effort e WHERE e.ticket_id = t.ticket_id) AS review_hours,
+                  {dominant_model("t.ticket_id")} AS agent_model"""
     review = (" AND EXISTS (SELECT 1 FROM ticket_effort e WHERE e.ticket_id = t.ticket_id AND e.review_hours > 0)"
               if kind == "review" else "")
-    return conn.execute(FINISHED.format(columns=columns) + " AND b.scorer_version = %(version)s" + review
-                        + " ORDER BY u.last_used, t.ticket_id",
-                        _finished_params(project_id, version=scorer_version)).fetchall()
+    query = FINISHED.format(columns=columns) + " AND b.scorer_version = %(version)s" + review
+    if agent_model is not None:
+        query = f"SELECT * FROM ({query}) r WHERE r.agent_model = %(agent_model)s"
+    return conn.execute(query + " ORDER BY finished_at, ticket_id",
+                        _finished_params(project_id, version=scorer_version, agent_model=agent_model)).fetchall()
 
 
 def projects_with_finished(conn: psycopg.Connection) -> list[int]:
     """Projects that have at least one finished ticket (any baseline version)."""
     return [r["project_id"] for r in conn.execute(
         FINISHED.format(columns="DISTINCT t.project_id") + " ORDER BY t.project_id", _finished_params(None))]
+
+
+def model_scopes_with_finished(conn: psycopg.Connection) -> list[tuple[int, str]]:
+    """(project_id, agent model) of every repo × model scope with at least one finished ticket (any baseline
+    version); tickets without an agent model belong to none."""
+    query = FINISHED.format(columns=f"t.project_id, {dominant_model('t.ticket_id')} AS agent_model")
+    return [(r["project_id"], r["agent_model"]) for r in conn.execute(
+        f"""SELECT DISTINCT project_id, agent_model FROM ({query}) r
+            WHERE agent_model IS NOT NULL ORDER BY 1, 2""", _finished_params(None))]
+
+
+def predictable_scores(conn: psycopg.Connection) -> list[dict]:
+    """The scores predictions are recorded for (stage 6): of every open ticket without usage in a project with
+    estimates enabled, its latest successful score, unless that one is late (project_id, ticket_id, score_id, answers,
+    features, scorer_version). By project, then ticket."""
+    return conn.execute(
+        """SELECT t.project_id, t.ticket_id, s.score_id, s.answers, s.features, s.scorer_version
+           FROM tickets t
+           JOIN projects p USING (project_id)
+           JOIN LATERAL (SELECT s.score_id, s.answers, s.features, s.scorer_version, s.late FROM ticket_scores s
+                         WHERE s.ticket_id = t.ticket_id AND s.error IS NULL
+                         ORDER BY s.scored_at DESC, s.score_id DESC LIMIT 1) s ON true
+           WHERE t.state = 'open' AND p.estimates_enabled AND NOT s.late
+             AND NOT EXISTS (SELECT 1 FROM usage u WHERE u.ticket_id = t.ticket_id)
+           ORDER BY t.project_id, t.ticket_id""").fetchall()
+
+
+def record_prediction(conn: psycopg.Connection, ticket_id: int, score_id: int, kind: str, source: str,
+                      value: float, model_id: int | None = None) -> bool:
+    """Store one recorded prediction, once per score, kind, source and model; True when it was new."""
+    return conn.execute(
+        """INSERT INTO ticket_predictions (ticket_id, score_id, kind, source, model_id, value)
+           VALUES (%s, %s, %s, %s, %s, %s)
+           ON CONFLICT (score_id, kind, source, coalesce(model_id, 0)) DO NOTHING""",
+        (ticket_id, score_id, kind, source, model_id, value)).rowcount == 1
+
+
+def _prediction(source: str, scope: bool = False) -> str:
+    """A scalar subquery: the latest `source` prediction of kind %(kind)s of a finished row `f`'s baseline score
+    recorded before the ticket's first usage; with `scope`, only one made by a model of the scope (any version)."""
+    models = ("""AND p.model_id IN (SELECT m.model_id FROM ticket_models m
+                                    WHERE m.kind = %(kind)s AND m.project_id IS NOT DISTINCT FROM %(project)s
+                                      AND m.agent_model IS NOT DISTINCT FROM %(agent_model)s::text)"""
+              if scope else "")
+    return f"""(SELECT p.value FROM ticket_predictions p
+                WHERE p.score_id = f.score_id AND p.kind = %(kind)s AND p.source = '{source}'
+                  AND p.recorded_at < f.first_used {models}
+                ORDER BY p.recorded_at DESC, p.prediction_id DESC LIMIT 1)"""
+
+
+def shadow_rows(conn: psycopg.Connection, kind: str, project_id: int | None, agent_model: str | None,
+                window: int) -> list[dict]:
+    """The rows of a scope's shadow check (stage 6; project_id and agent_model None = pooled): finished tickets (as
+    `finished_tickets` defines them; kind "review": with hand-entered review hours above 0) of the scope (repo × model:
+    that project's tickets whose agent model is `agent_model`; pooled: all) whose baseline score has, recorded before
+    the ticket's first usage, a prediction from a model of the scope (any version) and a baseline estimate (history,
+    else the decider guess; review: the decider). Each row: ticket_id, finished_at, `classifier` and `baseline` (the
+    latest of each) and `actual` (tokens, or review hours). The newest `window` by finish time, oldest first."""
+    columns = f"""t.ticket_id, b.score_id, u.first_used, u.last_used AS finished_at, u.tokens,
+                  (SELECT e.review_hours FROM ticket_effort e WHERE e.ticket_id = t.ticket_id) AS review_hours,
+                  {dominant_model("t.ticket_id")} AS agent_model"""
+    actual = "f.review_hours" if kind == "review" else "f.tokens"
+    model = "" if agent_model is None else "AND f.agent_model = %(agent_model)s"
+    if kind == "review":
+        baseline = _prediction("decider")
+    else:
+        baseline = f"COALESCE({_prediction('history')}, {_prediction('decider')})"
+    rows = conn.execute(
+        f"""SELECT * FROM (
+                SELECT f.ticket_id, f.finished_at, {actual}::double precision AS actual,
+                       {_prediction("classifier", scope=True)} AS classifier, {baseline} AS baseline
+                FROM ({FINISHED.format(columns=columns)}) f
+                WHERE {actual} > 0 {model}) r
+            WHERE classifier IS NOT NULL AND baseline IS NOT NULL
+            ORDER BY finished_at DESC, ticket_id DESC LIMIT %(window)s""",
+        _finished_params(project_id, kind=kind, agent_model=agent_model, window=window)).fetchall()
+    return rows[::-1]
+
+
+MODEL_SCOPE_COLUMNS = ("kind, project_id, agent_model, n, error_classifier, error_baseline, win_share, live, "
+                       "live_since, checked_at")
+
+
+def model_scope(conn: psycopg.Connection, kind: str, project_id: int | None,
+                agent_model: str | None = None) -> dict | None:
+    """A scope's stored shadow check of `kind` (project_id and agent_model None = pooled); None before its first."""
+    return conn.execute(f"SELECT {MODEL_SCOPE_COLUMNS} FROM model_scopes WHERE {SCOPE}",
+                        {"kind": kind, "project": project_id, "agent_model": agent_model}).fetchone()
+
+
+def save_model_scope(conn: psycopg.Connection, kind: str, project_id: int | None, agent_model: str | None, *,
+                     n: int, error_classifier: float | None, error_baseline: float | None, win_share: float | None,
+                     live: bool) -> dict:
+    """Store a scope's shadow check (checked now); `live_since` is set when it turns live, kept while it stays live
+    and cleared when it goes back. Returns the stored row."""
+    return conn.execute(
+        f"""INSERT INTO model_scopes AS ms (kind, project_id, agent_model, n, error_classifier, error_baseline,
+                                            win_share, live, live_since, checked_at)
+            VALUES (%(kind)s, %(project)s, %(agent_model)s, %(n)s, %(error_classifier)s, %(error_baseline)s,
+                    %(win_share)s, %(live)s, CASE WHEN %(live)s THEN now() END, now())
+            ON CONFLICT (kind, coalesce(project_id, 0), coalesce(agent_model, '')) DO UPDATE
+               SET n = EXCLUDED.n, error_classifier = EXCLUDED.error_classifier,
+                   error_baseline = EXCLUDED.error_baseline, win_share = EXCLUDED.win_share, live = EXCLUDED.live,
+                   live_since = CASE WHEN EXCLUDED.live THEN COALESCE(ms.live_since, now()) END,
+                   checked_at = EXCLUDED.checked_at
+            RETURNING {MODEL_SCOPE_COLUMNS}""",
+        {"kind": kind, "project": project_id, "agent_model": agent_model, "n": n,
+         "error_classifier": error_classifier, "error_baseline": error_baseline, "win_share": win_share,
+         "live": live}).fetchone()
+
+
+def scopes_with_models(conn: psycopg.Connection) -> list[tuple[int | None, str | None]]:
+    """(project_id, agent_model) of every stage 6 scope (repo × model, or pooled: both None) with a model row of
+    either kind, failed ones included; retired per-repo rows don't count."""
+    return [(r["project_id"], r["agent_model"]) for r in conn.execute(
+        """SELECT DISTINCT project_id, agent_model FROM ticket_models
+           WHERE (project_id IS NULL) = (agent_model IS NULL)
+           ORDER BY project_id NULLS LAST, agent_model""")]
 
 
 def latest_scorer_version(conn: psycopg.Connection) -> str | None:
@@ -374,24 +525,31 @@ def latest_scorer_version(conn: psycopg.Connection) -> str | None:
     return row["scorer_version"] if row else None
 
 
-MODEL_COLUMNS = """model_id, kind, project_id, version, scorer_version, trained_at, n_rows, n_train, n_holdout,
-                   error_candidate, error_current, current_source, promoted, active, sklearn_version, meta, error"""
-SCOPE = "kind = %(kind)s AND project_id IS NOT DISTINCT FROM %(project)s"
+MODEL_COLUMNS = """model_id, kind, project_id, agent_model, version, scorer_version, trained_at, n_rows, n_train,
+                   n_holdout, error_candidate, error_current, current_source, promoted, active, sklearn_version, meta,
+                   error"""
+# A model scope: (project_id, agent_model); both None = pooled, a project with agent_model None = a retired stage 3
+# per-repo scope.
+SCOPE_ROWS = "project_id IS NOT DISTINCT FROM %(project)s AND agent_model IS NOT DISTINCT FROM %(agent_model)s::text"
+SCOPE = f"kind = %(kind)s AND {SCOPE_ROWS}"
 
 
-def active_model(conn: psycopg.Connection, kind: str, project_id: int | None) -> dict | None:
-    """The active model of a kind and scope (project_id None = pooled), with its blob; None without one."""
+def active_model(conn: psycopg.Connection, kind: str, project_id: int | None, *,
+                 agent_model: str | None = None) -> dict | None:
+    """The active model of a kind and scope (project_id and agent_model None = pooled), with its blob; None
+    without one."""
     return conn.execute(f"SELECT {MODEL_COLUMNS}, blob FROM ticket_models WHERE {SCOPE} AND active",
-                        {"kind": kind, "project": project_id}).fetchone()
+                        {"kind": kind, "project": project_id, "agent_model": agent_model}).fetchone()
 
 
-def last_model(conn: psycopg.Connection, kind: str, project_id: int | None, scorer_version: str) -> dict | None:
+def last_model(conn: psycopg.Connection, kind: str, project_id: int | None, scorer_version: str, *,
+               agent_model: str | None = None) -> dict | None:
     """The newest model row (failed trainings included) of a kind and scope for `scorer_version`, without its
     blob: its `n_rows` is what the next training is counted from."""
     return conn.execute(
         f"""SELECT {MODEL_COLUMNS} FROM ticket_models WHERE {SCOPE} AND scorer_version = %(version)s
             ORDER BY version DESC LIMIT 1""",
-        {"kind": kind, "project": project_id, "version": scorer_version}).fetchone()
+        {"kind": kind, "project": project_id, "agent_model": agent_model, "version": scorer_version}).fetchone()
 
 
 def save_retrain_outcome(conn: psycopg.Connection, project_id: int | None, message: str | None,
@@ -500,32 +658,53 @@ def clear_login_failures(conn: psycopg.Connection, ip: str) -> None:
     conn.execute("DELETE FROM login_failures WHERE ip = %s", (ip,))
 
 
-def models_for(conn: psycopg.Connection, project_id: int | None) -> list[dict]:
-    """Every model row of one scope (project_id None = the pooled models), without blobs: by kind, newest first."""
+def models_for(conn: psycopg.Connection, project_id: int | None, *, agent_model: str | None = None) -> list[dict]:
+    """Every model row of one scope (project_id and agent_model None = the pooled models), without blobs: by kind,
+    newest first."""
+    return conn.execute(
+        f"""SELECT {MODEL_COLUMNS} FROM ticket_models WHERE {SCOPE_ROWS}
+            ORDER BY kind DESC, version DESC""", {"project": project_id, "agent_model": agent_model}).fetchall()
+
+
+def project_models(conn: psycopg.Connection, project_id: int | None) -> list[dict]:
+    """Every model row of a project's scopes (its repo × model scopes and retired per-repo rows, agent_model None
+    first), or with project_id None the pooled ones, without blobs: by agent model, kind, newest first."""
     return conn.execute(
         f"""SELECT {MODEL_COLUMNS} FROM ticket_models WHERE project_id IS NOT DISTINCT FROM %(project)s
-            ORDER BY kind DESC, version DESC""", {"project": project_id}).fetchall()
+              AND (%(project)s::integer IS NOT NULL OR agent_model IS NULL)
+            ORDER BY agent_model NULLS FIRST, kind DESC, version DESC""", {"project": project_id}).fetchall()
+
+
+def project_model_scopes(conn: psycopg.Connection, project_id: int | None) -> list[dict]:
+    """The stored shadow checks of a project's scopes (project_id None: the pooled scope's), every kind."""
+    return conn.execute(
+        f"""SELECT {MODEL_SCOPE_COLUMNS} FROM model_scopes WHERE project_id IS NOT DISTINCT FROM %(project)s
+              AND (%(project)s::integer IS NOT NULL OR agent_model IS NULL)
+            ORDER BY agent_model NULLS FIRST, kind DESC""", {"project": project_id}).fetchall()
 
 
 def save_model(conn: psycopg.Connection, *, kind: str, project_id: int | None, scorer_version: str, n_rows: int,
-               sklearn_version: str, n_train: int | None = None, n_holdout: int | None = None,
-               error_candidate: float | None = None, error_current: float | None = None,
+               sklearn_version: str, agent_model: str | None = None, n_train: int | None = None,
+               n_holdout: int | None = None, error_candidate: float | None = None, error_current: float | None = None,
                current_source: str | None = None, promoted: bool = False, blob: bytes | None = None,
                meta: dict | None = None, error: str | None = None) -> dict:
-    """Store a model row as the next version of its kind and scope; returns its model_id and version. A promoted
+    """Store a model row as the next version of its kind and scope (project_id, agent_model; both None = pooled);
+    returns its model_id and version. A promoted
     model becomes the active one: the previous active model of that kind and scope is deactivated in the same
     transaction (an advisory lock per kind and scope serialises concurrent saves)."""
-    scope = {"kind": kind, "project": project_id}
+    scope = {"kind": kind, "project": project_id, "agent_model": agent_model}
     with conn.transaction():
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext('ticket_models:' || %(kind)s), coalesce(%(project)s::integer, 0))",
-                     scope)
+        conn.execute("""SELECT pg_advisory_xact_lock(
+                            hashtext('ticket_models:' || %(kind)s || ':' || coalesce(%(agent_model)s::text, '')),
+                            coalesce(%(project)s::integer, 0))""", scope)
         if promoted:
             conn.execute(f"UPDATE ticket_models SET active = false WHERE {SCOPE} AND active", scope)
         return conn.execute(
-            f"""INSERT INTO ticket_models (kind, project_id, version, scorer_version, n_rows, n_train, n_holdout,
-                    error_candidate, error_current, current_source, promoted, active, sklearn_version, blob, meta,
-                    error)
-                SELECT %(kind)s, %(project)s::integer, COALESCE(MAX(version), 0) + 1, %(scorer_version)s,
+            f"""INSERT INTO ticket_models (kind, project_id, agent_model, version, scorer_version, n_rows, n_train,
+                    n_holdout, error_candidate, error_current, current_source, promoted, active, sklearn_version,
+                    blob, meta, error)
+                SELECT %(kind)s, %(project)s::integer, %(agent_model)s::text, COALESCE(MAX(version), 0) + 1,
+                       %(scorer_version)s,
                        %(n_rows)s::integer, %(n_train)s::integer, %(n_holdout)s::integer,
                        %(error_candidate)s::double precision, %(error_current)s::double precision,
                        %(current_source)s::text, %(promoted)s::boolean, %(promoted)s::boolean,

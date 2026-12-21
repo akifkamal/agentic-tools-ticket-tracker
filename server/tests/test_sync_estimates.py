@@ -136,6 +136,19 @@ class SyncEstimatesCacheTest(EstimatesCase):
                  "active) VALUES ('tokens', NULL, 1, 'v1', 50, 'x', true)")
         self.assertEqual(self.run_counted()[1], 1)
 
+    def test_a_scope_going_live_or_back_invalidates(self):
+        self.run_counted()
+        for project_id, agent_model in ((self.gh, "claude-opus-4-5"), (None, None)):
+            for live in (True, False):
+                with self.app.state.pool.connection() as conn:
+                    queries.save_model_scope(conn, "tokens", project_id, agent_model, n=10, error_classifier=0.2,
+                                             error_baseline=0.5, win_share=0.8, live=live)
+                self.assertEqual(self.run_counted()[1], 1)
+        with self.app.state.pool.connection() as conn:                  # another project's scope: no rebuild
+            queries.save_model_scope(conn, "tokens", self.other, "gpt-5", n=10, error_classifier=0.2,
+                                     error_baseline=0.5, win_share=0.8, live=True)
+        self.assertEqual(self.run_counted()[1], 0)
+
     def test_a_budgeting_change_invalidates(self):
         self.assertEqual(self.run_counted()[0][0]["rate"], 3.0)
         self.sql("UPDATE projects SET usd_per_mtok = 5 WHERE project_id = %s", self.gh)

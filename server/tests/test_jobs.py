@@ -206,17 +206,24 @@ class PeriodicJobsTest(JobsCase):
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
 class RetrainTest(JobsCase):
     def test_retrain_stores_the_outcome_lines(self):
-        def fake(conn, settings, kind, project_id, force=False):
+        def fake(conn, settings, kind, project_id, agent_model=None, force=False):
             self.assertTrue(force)
-            return trainer.Outcome(trainer.ERROR if kind == "review" else trainer.PROMOTED, f"{kind} done", 3)
+            return trainer.Outcome(trainer.ERROR if kind == "review" else trainer.TRAINED, f"{kind} done", 3)
 
-        with mock.patch("app.trainer.train_due", fake):
+        with mock.patch("app.trainer.train_due", fake), self.scopes("gpt-5", "o3"):
             outcomes = jobs.retrain(self.pool, Settings(), self.project)
-        self.assertEqual(set(outcomes), {"tokens", "review"})
+        self.assertEqual(set(outcomes), {(kind, self.project, m) for kind in ("tokens", "review")
+                                         for m in ("gpt-5", "o3")})
         outcome = queries.retrain_outcome(self.conn, self.project)
+        p = f"project {self.project}"
         self.assertEqual((outcome["message"], outcome["error"]),
-                         ("tokens model: tokens done.", "review model: review done."))
+                         (f"{p} · gpt-5 tokens model: tokens done. {p} · o3 tokens model: tokens done.",
+                          f"{p} · gpt-5 review model: review done. {p} · o3 review model: review done."))
         self.assertIsNone(queries.retrain_outcome(self.conn, None))
+
+    def scopes(self, *models):
+        return mock.patch("app.queries.model_scopes_with_finished",
+                          return_value=[(self.project, m) for m in models])
 
     def test_retrain_below_threshold(self):
         jobs.retrain(self.pool, Settings(), None)
@@ -225,8 +232,15 @@ class RetrainTest(JobsCase):
         self.assertIsNone(outcome["error"])
         self.assertIsNotNone(outcome["at"])
 
+    def test_a_project_without_scopes_says_so(self):
+        jobs.retrain(self.pool, Settings(), self.project)
+        outcome = queries.retrain_outcome(self.conn, self.project)
+        self.assertIn(f"project {self.project} tokens model: 0 of 50 finished tickets", outcome["message"])
+        self.assertIn("agent model", outcome["message"])
+        self.assertIsNone(outcome["error"])
+
     def test_busy_scope_stores_the_already_running_error(self):
-        with trainer.scope_lock(self.second_conn(), self.project) as got, \
+        with trainer.scope_lock(self.second_conn(), self.project, "gpt-5") as got, self.scopes("gpt-5"), \
                 mock.patch("app.trainer.train_due") as train_due:
             self.assertTrue(got)
             self.assertIsNone(jobs.retrain(self.pool, Settings(), self.project))

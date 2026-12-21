@@ -98,7 +98,7 @@ class SchemaTest(unittest.TestCase):
             self.assertEqual(self.columns(conn, "ticket_models"),
                              {"model_id", "kind", "project_id", "version", "scorer_version", "trained_at", "n_rows",
                               "n_train", "n_holdout", "error_candidate", "error_current", "current_source",
-                              "promoted", "active", "sklearn_version", "blob", "meta", "error"})
+                              "promoted", "active", "sklearn_version", "blob", "meta", "error", "agent_model"})
             conn.execute("INSERT INTO projects (provider, repo) VALUES ('github', 'acme/widgets')")
             insert = ("INSERT INTO ticket_models (kind, project_id, version, scorer_version, n_rows, sklearn_version) "
                       "VALUES (%s, %s, %s, 'v', 50, '1.5')")
@@ -114,6 +114,82 @@ class SchemaTest(unittest.TestCase):
                 conn.execute(insert, ("tokens", None, 1))
             with self.assertRaises(psycopg.errors.CheckViolation):
                 conn.execute(insert, ("hours", None, 2))
+
+    def test_stage_6_scopes_predictions_and_model_scopes(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(SCHEMA)
+            # A stage 3 database: its unique indexes don't know agent models; they are replaced.
+            conn.execute("DROP INDEX ticket_models_scope_version, ticket_models_scope_active")
+            conn.execute("CREATE UNIQUE INDEX ticket_models_version ON ticket_models "
+                         "(kind, coalesce(project_id, 0), version)")
+            conn.execute("CREATE UNIQUE INDEX ticket_models_active ON ticket_models "
+                         "(kind, coalesce(project_id, 0)) WHERE active")
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            indexes = {r[0] for r in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                                                  (self.schema,))}
+            self.assertLessEqual({"ticket_models_scope_version", "ticket_models_scope_active",
+                                  "ticket_predictions_ticket"}, indexes)
+            self.assertFalse({"ticket_models_version", "ticket_models_active"} & indexes)
+            self.assertIn("agent_model", self.columns(conn, "ticket_models"))
+            self.assertEqual(self.columns(conn, "ticket_predictions"),
+                             {"prediction_id", "ticket_id", "score_id", "kind", "source", "model_id", "value",
+                              "recorded_at"})
+            self.assertEqual(self.columns(conn, "model_scopes"),
+                             {"kind", "project_id", "agent_model", "n", "error_classifier", "error_baseline",
+                              "win_share", "live", "live_since", "checked_at"})
+            conn.execute("INSERT INTO projects (provider, repo) VALUES ('github', 'acme/widgets')")
+            project = conn.execute("SELECT project_id FROM projects").fetchone()[0]
+            insert = ("INSERT INTO ticket_models (kind, project_id, agent_model, version, scorer_version, n_rows, "
+                      "sklearn_version, promoted, active) VALUES (%s, %s, %s, %s, 'v', 50, '1.5', %s, %s) "
+                      "RETURNING model_id")
+            retired = conn.execute(insert, ("tokens", project, None, 1, True, True)).fetchone()[0]
+            pooled = conn.execute(insert, ("tokens", None, None, 1, True, True)).fetchone()[0]
+            opus = conn.execute(insert, ("tokens", project, "claude-opus-4-5", 1, True, True)).fetchone()[0]
+            conn.execute(insert, ("tokens", project, "gpt-5", 1, True, True))    # its own scope: version 1 again
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                conn.execute(insert, ("tokens", project, "gpt-5", 1, False, False))
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                conn.execute(insert, ("tokens", project, "gpt-5", 2, True, True))
+            # Applying the schema again retires the stage 3 per-repo model (still listed), nothing else.
+            conn.execute(SCHEMA)
+            active = dict(conn.execute("SELECT model_id, active FROM ticket_models").fetchall())
+            self.assertEqual(len(active), 4)
+            self.assertFalse(active[retired])
+            self.assertTrue(active[pooled] and active[opus])
+
+            conn.execute("INSERT INTO tickets (project_id, ticket) SELECT project_id, '#1' FROM projects")
+            ticket = conn.execute("SELECT ticket_id FROM tickets").fetchone()[0]
+            score = conn.execute("INSERT INTO ticket_scores (ticket_id, scorer_version) VALUES (%s, 'v') "
+                                 "RETURNING score_id", (ticket,)).fetchone()[0]
+            predict = ("INSERT INTO ticket_predictions (ticket_id, score_id, kind, source, model_id, value) "
+                       "VALUES (%s, %s, %s, %s, %s, %s)")
+            conn.execute(predict, (ticket, score, "tokens", "decider", None, 1000))
+            conn.execute(predict, (ticket, score, "tokens", "history", None, 2000))
+            conn.execute(predict, (ticket, score, "tokens", "classifier", opus, 3000))
+            conn.execute(predict, (ticket, score, "tokens", "classifier", pooled, 4000))
+            conn.execute(predict, (ticket, score, "review", "decider", None, 1.5))
+            conn.execute(SCHEMA)
+            self.assertIsNotNone(conn.execute("SELECT recorded_at FROM ticket_predictions LIMIT 1").fetchone()[0])
+            with self.assertRaises(psycopg.errors.UniqueViolation):     # once per score, kind, source and model
+                conn.execute(predict, (ticket, score, "tokens", "decider", None, 1))
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                conn.execute(predict, (ticket, score, "tokens", "classifier", opus, 1))
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                conn.execute(predict, (ticket, score, "tokens", "guess", None, 1))
+            with self.assertRaises(psycopg.errors.NotNullViolation):
+                conn.execute(predict, (ticket, score, "review", "history", None, None))
+
+            scope = "INSERT INTO model_scopes (kind, project_id, agent_model, n, live) VALUES (%s, %s, %s, 3, false)"
+            conn.execute(scope, ("tokens", None, None))
+            conn.execute(scope, ("tokens", project, "gpt-5"))
+            conn.execute(scope, ("review", project, "gpt-5"))
+            conn.execute(SCHEMA)
+            self.assertIsNotNone(conn.execute("SELECT checked_at FROM model_scopes LIMIT 1").fetchone()[0])
+            with self.assertRaises(psycopg.errors.UniqueViolation):     # pooled: NULLs count as one scope
+                conn.execute(scope, ("tokens", None, None))
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                conn.execute(scope, ("tokens", project, "gpt-5"))
 
     def test_stage_5_budget_tables(self):
         with psycopg.connect(self.url, autocommit=True) as conn:

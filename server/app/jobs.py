@@ -118,13 +118,16 @@ async def validate_pass(pool: ConnectionPool, registry: Registry, http: httpx.As
 
 async def score_pass(pool: ConnectionPool, registry: Registry, settings: Settings, decider: Decider,
                      http: httpx.AsyncClient) -> dict | None:
-    """One `score_due` under the `score` job lock. Returns its summary (`retry`: the decider isn't ready), or None
-       when skipped or failed (logged)."""
+    """One `score_due` under the `score` job lock, then `trainer.record` (predictions of the predictable scores; a
+       failure there is logged on the scorer's logger and doesn't fail the pass). Returns the summary (`retry`: the
+       decider isn't ready), or None when skipped or failed (logged)."""
     try:
         async with _pass_lock_async(pool, SCORE) as got:
             if not got:
                 return None
             summary = await scorer.score_due(pool, registry, decider, settings, http)
+            # Its scores are committed: record their predictions (in a transaction of its own, never raises).
+            await asyncio.to_thread(trainer.record, pool, settings, scorer.log)
     except Exception:
         scorer.log.exception("issue scoring pass failed")
         return None
@@ -149,7 +152,7 @@ def score(pool: ConnectionPool, registry: Registry, settings: Settings) -> dict 
 
 
 def train(pool: ConnectionPool, settings: Settings,
-          stop: threading.Event | None = None) -> dict[tuple[str, int | None], trainer.Outcome] | None:
+          stop: threading.Event | None = None) -> dict[trainer.ScopeKey, trainer.Outcome] | None:
     """One `train_pass` under the `train` job lock, its outcome counts logged. Returns the outcomes, or None when
        skipped or failed (logged). Blocking; `stop` as in `train_pass`."""
     try:
@@ -168,10 +171,11 @@ def train(pool: ConnectionPool, settings: Settings,
 
 
 def retrain(pool: ConnectionPool, settings: Settings,
-            project_id: int | None) -> dict[str, trainer.Outcome] | None:
-    """"Retrain now" for one scope (None = pooled): both kinds, forced (the minimum still applies), under the scope's
-       training lock (`trainer.train_scope`). Stores the outcome lines for the settings page, or `BUSY_TEXT` as the
-       error when the scope is being trained elsewhere, and returns the outcomes (None: busy or failed). Never
+            project_id: int | None) -> dict[trainer.ScopeKey, trainer.Outcome] | None:
+    """"Retrain now" for a project's repo × model scopes (None = the pooled scope): both kinds, forced (the minimum
+       still applies), each under its scope's training lock (`trainer.train_scope`). Stores the outcome lines
+       (`trainer.outcome_line`; failed and busy scopes as the error) for the settings page, or `BUSY_TEXT` as the
+       error when every scope is being trained elsewhere, and returns the outcomes (None: busy or failed). Never
        raises: an unexpected failure is logged and stored as the outcome's error, in both modes, so the page doesn't
        say "queued" after it (when the database itself fails, that is only logged)."""
     try:
@@ -181,8 +185,9 @@ def retrain(pool: ConnectionPool, settings: Settings,
                 queries.save_retrain_outcome(conn, project_id, None, BUSY_TEXT)
             else:
                 lines, failed = [], []
-                for kind, outcome in outcomes.items():
-                    (failed if outcome.status == trainer.ERROR else lines).append(f"{kind} model: {outcome.message}.")
+                for key, outcome in outcomes.items():
+                    (failed if outcome.status in (trainer.ERROR, trainer.BUSY) else lines).append(
+                        trainer.outcome_line(key, outcome))
                 queries.save_retrain_outcome(conn, project_id, " ".join(lines) or None, " ".join(failed) or None)
             conn.commit()
             return outcomes

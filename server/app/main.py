@@ -78,15 +78,59 @@ SOURCE_TERMS = re.compile(r"\bdecider(?: guess)?\b")
 
 def source_label(source: str | None) -> str | None:
     """An estimate source as the pages show it: "decider guess"/"decider" -> "AI estimate", "(pooled)" ->
-       "(all projects)". Display only; the JSON API keeps the stored strings."""
+       "(all projects)", "(project · <model>)" -> "(this repo · <model>)". Display only; the JSON API keeps the
+       stored strings."""
     if not source:
         return source
-    return SOURCE_TERMS.sub("AI estimate", source).replace("(pooled)", "(all projects)")
+    return (SOURCE_TERMS.sub("AI estimate", source).replace("(pooled)", "(all projects)")
+            .replace("(project · ", "(this repo · "))
 
 
 def error_pct(error: float) -> str:
     """A model error (median |log(expected / actual)|) as the typical miss: 0.25 -> "±28 %"."""
     return f"±{round((math.exp(error) - 1) * 100)} %"
+
+
+# What a scope's classifier has to beat, per kind (the baseline estimate), as the settings pages name it.
+SHADOW_BASELINE = {"tokens": "history/AI estimate", "review": "the AI estimate"}
+
+
+def shadow_status(check: dict | None, window: int, kind: str) -> str:
+    """A scope's stored shadow check of one kind (a `model_scopes` row, None before its first) as the settings pages
+       say it; `window` is the current SHADOW_WINDOW."""
+    if not check or not check["n"]:
+        return "recording, no finished tickets yet"
+    errors = (f"errors {error_pct(check['error_classifier'])} vs {error_pct(check['error_baseline'])}, "
+              f"closer on {round(check['win_share'] * 100)} %")
+    if check["live"]:
+        return f"live since {check['live_since'].strftime('%Y-%m-%d %H:%M UTC')} ({errors})"
+    if check["n"] < window:
+        return f"recording, {check['n']} of {window} finished tickets"
+    return f"recording, not ahead of {SHADOW_BASELINE.get(kind, SHADOW_BASELINE['tokens'])} ({errors})"
+
+
+def model_groups(rows: list[dict], checks: list[dict], window: int, main_model: str | None = None,
+                 pooled: bool = False) -> dict:
+    """The settings pages' model list: `groups`, one per scope (a project's repo × model scopes by model name, or
+       the pooled scope; the main model first), each with `agent_model`, `main` (the repo's main model), `status` ([(kind, text)] for the
+       kinds with a current version) and `models` (its rows, newest first per kind); and `retired`: a project's
+       stage 3 per-repo rows (agent_model None), no longer used."""
+    by_scope: dict[str | None, list[dict]] = {}
+    retired = []
+    for row in rows:
+        if row["agent_model"] is None and not pooled:
+            retired.append(row)
+        else:
+            by_scope.setdefault(row["agent_model"], []).append(row)
+    stored = {(c["agent_model"], c["kind"]): c for c in checks}
+    groups = []
+    for agent_model in sorted(by_scope, key=lambda m: (m != main_model, m or "")):  # the main model first
+        models = by_scope[agent_model]
+        kinds = [k for k in ("tokens", "review") if any(m["kind"] == k and m["active"] for m in models)]
+        groups.append({"agent_model": agent_model, "main": agent_model is not None and agent_model == main_model,
+                       "status": [(k, shadow_status(stored.get((agent_model, k)), window, k)) for k in kinds],
+                       "models": models})
+    return {"groups": groups, "retired": retired}
 
 
 # What each token check covers, as the settings page names it.
@@ -798,19 +842,26 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
                     "usd_per_mtok": f"{rate:.2f} ({rate_source})",
                     "hourly_rate": f"{fmt_number(hourly)} ({hourly_source})" if hourly is not None else "not set"}}
 
+    def models_view(conn, project_id: int | None) -> dict:
+        """The model list of a project's settings page (its repo × model scopes and retired rows), or of /settings
+           (project_id None: the pooled scope), as `model_groups`."""
+        main_model = queries.main_model(conn, project_id) if project_id is not None else None
+        return model_groups(queries.project_models(conn, project_id), queries.project_model_scopes(conn, project_id),
+                            settings.shadow_window, main_model, pooled=project_id is None)
+
     def global_view(conn) -> dict:
         """What /settings shows besides its flash, for the GET and a 400 alike: the budgeting form, the pooled
            models and every project."""
-        return {"budget": global_budget(conn), "models": queries.models_for(conn, None),
+        return {"budget": global_budget(conn), "models": models_view(conn, None),
                 "retrain_outcome": queries.retrain_outcome(conn, None), "projects": project_links(conn)}
 
     def project_view(conn, project_id: int) -> dict:
         """What a project's settings page shows besides the project and its flash, for the GET and a 400 alike."""
-        return {"budget": project_budget(conn, project_id), "models": queries.models_for(conn, project_id),
+        return {"budget": project_budget(conn, project_id), "models": models_view(conn, project_id),
                 "retrain_outcome": queries.retrain_outcome(conn, project_id)}
 
     def global_page(request: Request, budget: dict, message: str | None = None, error: str | None = None,
-                    status: int = 200, models: list | None = None, invalid: str | None = None,
+                    status: int = 200, models: dict | None = None, invalid: str | None = None,
                     invalid_field: str | None = None, projects: list | None = None,
                     retrain_outcome: dict | None = None):
         """`invalid`: the form a 400 is about (its inputs get aria-invalid), `invalid_field` narrows it to one.
@@ -954,7 +1005,7 @@ def create_app(settings: Settings | None = None, registry: Registry | None = Non
         return RedirectResponse("/settings?msg=budget-saved", status_code=303)
 
     def settings_page(request: Request, project: dict, budget: dict, message: str | None = None,
-                      error: str | None = None, status: int = 200, models: list | None = None,
+                      error: str | None = None, status: int = 200, models: dict | None = None,
                       invalid: str | None = None, invalid_field: str | None = None,
                       retrain_outcome: dict | None = None):
         """`invalid` / `invalid_field` as in `global_page`; `retrain_outcome`: the project's

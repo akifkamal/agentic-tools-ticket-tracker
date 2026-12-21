@@ -82,6 +82,20 @@ class SettingsTest(unittest.TestCase):
             s = Settings.from_env()
         self.assertEqual((s.train_min_tickets, s.train_every, s.train_check_seconds), (30, 5, 0))
 
+    def test_shadow_settings(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            s = Settings.from_env()
+        self.assertEqual((s.shadow_window, s.shadow_win_share), (10, 0.6))
+        with mock.patch.dict(os.environ, {"SHADOW_WINDOW": "20", "SHADOW_WIN_SHARE": "0.75"}, clear=True):
+            s = Settings.from_env()
+        self.assertEqual((s.shadow_window, s.shadow_win_share), (20, 0.75))
+        with mock.patch.dict(os.environ, {"SHADOW_WINDOW": "0", "SHADOW_WIN_SHARE": "1"}, clear=True):
+            self.assertEqual(Settings.from_env().shadow_window, 1)
+        for bad in ("0", "1.5", "-0.1", "abc"):
+            with mock.patch.dict(os.environ, {"SHADOW_WIN_SHARE": bad}, clear=True):
+                with self.assertRaises(ValueError, msg=bad):
+                    Settings.from_env()
+
     def test_token_buckets_must_increase(self):
         self.assertEqual(parse_token_buckets("500,2k"), [500, 2000])
         for bad in ("1M,200K", "1M,1M", "abc", ","):

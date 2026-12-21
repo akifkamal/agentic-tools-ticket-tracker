@@ -1,23 +1,18 @@
 {# The classifier model list and "retrain now", shared by /settings (pooled) and the project settings page. `models`
-   comes from queries.models_for (None: not loaded, the section is left out), `retrain_action` from main.py,
-   `retrain_outcome` (the scope's last "retrain now": queued or stale, and its last outcome) from
-   queries.retrain_outcome. #}
-{% if models is not none %}
-<section id="models">
-<h2>{{ title }}</h2>
-{% if note %}<p class="comment">{{ note }}</p>{% endif %}
-<p class="comment">a version becomes active only when it beats the current predictor on held-out tickets; the active one gives the estimates of current-version scores</p>
-<div class="panel table-wrap">
-  {% if models %}
+   comes from main.model_groups (None: not loaded, the section is left out): `groups`, one per scope with its shadow
+   status per kind and its versions, and `retired` (a project's stage 3 per-repo rows, no longer used).
+   `retrain_action` from main.py, `retrain_outcome` (the scope's last "retrain now": queued or stale, and its last
+   outcome) from queries.retrain_outcome. #}
+{% macro model_table(rows, caption, retired=false) %}
+<div class="table-wrap">
   <table>
-    <caption class="sr-only">{{ title | capitalize }}: every trained version</caption>
+    <caption class="sr-only">{{ caption }}</caption>
     <thead><tr>
       <th>Kind</th><th class="num">Version</th><th>Trained</th><th class="num">Train / held out</th>
-      <th class="num">Error</th>
-      <th class="num">Current error</th><th>Compared with</th><th>Status</th>
+      <th class="num">Held-out error</th><th class="num">Baseline error</th><th>Compared with</th><th>Status</th>
     </tr></thead>
     <tbody>
-    {% for m in models %}
+    {% for m in rows %}
       <tr data-model="{{ m.model_id }}">
         <td>{{ m.kind }}</td>
         <td class="num">v{{ m.version }}</td>
@@ -26,16 +21,42 @@
         <td class="num">{% if m.error_candidate is none %}<span class="muted">—</span>{% else %}{{ m.error_candidate | error_pct }}{% endif %}</td>
         <td class="num">{% if m.error_current is none %}<span class="muted">—</span>{% else %}{{ m.error_current | error_pct }}{% endif %}</td>
         <td class="muted">{{ m.current_source | source_label or "—" }}</td>
-        <td class="title">{% if m.error %}<span class="bad">failed: {{ m.error }}</span>{% elif m.active %}<span class="badge valid">active</span>{% elif m.promoted %}<span class="badge none">replaced</span>{% else %}<span class="badge none">not promoted</span>{% endif %}</td>
+        <td class="title">{% if m.error %}<span class="bad">failed: {{ m.error }}</span>{% elif retired %}<span class="badge none">retired</span>{% elif m.active %}<span class="badge valid">current</span>{% elif m.promoted %}<span class="badge none">replaced</span>{% else %}<span class="badge none">not promoted</span>{% endif %}</td>
       </tr>
     {% endfor %}
     </tbody>
   </table>
+</div>
+{% endmacro %}
+{% if models is not none %}
+<section id="models">
+<h2>{{ title }}</h2>
+{% if note %}<p class="comment">{{ note }}</p>{% endif %}
+<p class="comment">every successful training becomes the current version and records its predictions; estimates show it only while its scope is live (ahead of history or the AI estimate on tickets that finished after the prediction); held-out vs baseline, for information</p>
+<div class="panel">
+  {% for g in models.groups %}
+  {% set name = g.agent_model if g.agent_model is not none else "all projects" %}
+  <div class="scope" data-scope="{{ g.agent_model if g.agent_model is not none else 'pooled' }}">
+    <h3>{{ name }}{% if g.main %} <span class="muted">· main model</span>{% endif %}</h3>
+    {% if g.status %}
+    <ul class="scope-status">
+      {% for kind, text in g.status %}<li>{{ kind }}: {{ text }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {{ model_table(g.models, (title | capitalize) ~ ", " ~ name ~ ": every trained version") }}
+  </div>
+  <!-- /scope -->
   {% else %}
-  <p class="comment" style="margin:0">no models trained yet</p>
+  <p class="comment flush">no models trained yet</p>
+  {% endfor %}
+  {% if models.retired %}
+  <details class="retired">
+    <summary>earlier per-repo models (no longer used)</summary>
+    {{ model_table(models.retired, (title | capitalize) ~ ": earlier per-repo models, no longer used", retired=true) }}
+  </details>
   {% endif %}
   {% if can_edit %}
-  <form method="post" action="{{ retrain_action }}" data-busy style="margin-top:10px">
+  <form method="post" action="{{ retrain_action }}" data-busy class="retrain">
     <button type="submit">retrain now</button>
   </form>
   {% endif %}
@@ -51,9 +72,10 @@
   {% if r.error %}<p class="notice err">error: {{ r.error }} (retrain at {{ at }})</p>{% endif %}
   {% endif %}
 </div>
-{% if models %}
-{% set raw = models | rejectattr("error_candidate", "none") | list %}
-<p class="comment">error = median |log(expected ÷ actual)| on the held-out tickets, shown as the typical miss ±(e<sup>error</sup> − 1){% if raw %}; raw values (error / current error): {% for m in raw %}{{ m.kind }} v{{ m.version }} {{ "%.3f" % m.error_candidate }} / {% if m.error_current is none %}—{% else %}{{ "%.3f" % m.error_current }}{% endif %}{{ ", " if not loop.last }}{% endfor %}{% endif %}</p>
+{% set all = models.groups | map(attribute="models") | sum(start=[]) %}
+{% set raw = (all + models.retired) | rejectattr("error_candidate", "none") | list %}
+{% if raw %}
+<p class="comment">error = median |log(expected ÷ actual)| on the held-out tickets (held-out error: the version, trained on the rest; baseline error: what it was compared with), shown as the typical miss ±(e<sup>error</sup> − 1); raw values (held-out / baseline): {% for m in raw %}{{ m.kind }} v{{ m.version }}{% if m.agent_model %} ({{ m.agent_model }}){% endif %} {{ "%.3f" % m.error_candidate }} / {% if m.error_current is none %}—{% else %}{{ "%.3f" % m.error_current }}{% endif %}{{ ", " if not loop.last }}{% endfor %}</p>
 {% endif %}
 </section>
 {% endif %}

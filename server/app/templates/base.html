@@ -207,9 +207,15 @@
   .flow-tip-row { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); }
   .flow-tip-row b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right;
                     overflow-wrap: anywhere; }
-  details.flow-table { margin-top: 12px; }
-  details.flow-table summary { cursor: pointer; color: var(--link); }
-  details.flow-table .table-wrap { margin-top: 8px; }
+  details.flow-table, details.retired { margin-top: 12px; }
+  details.flow-table summary, details.retired summary { cursor: pointer; color: var(--link); }
+  details.flow-table .table-wrap, details.retired .table-wrap { margin-top: 8px; }
+  /* The settings pages' classifier list: one block per scope, its shadow status above its versions. */
+  .scope + .scope { margin-top: 18px; }
+  .scope h3 { font-size: 13px; font-weight: 600; margin: 0 0 4px; overflow-wrap: anywhere; }
+  .scope-status { list-style: none; margin: 0 0 8px; padding: 0; color: var(--muted); }
+  form.retrain { margin-top: 10px; }
+  .flush { margin: 0; }
   .ext { color: var(--muted); margin-left: 2px; }
   /* The estimates table's "more": the rest of a row's estimate as a small two-column list. */
   details.more { display: inline-block; vertical-align: top; }

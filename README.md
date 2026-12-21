@@ -326,6 +326,8 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `TRAIN_MIN_TICKETS` | finished tickets a scope needs before its first classifier (default `50`) |
 | `TRAIN_EVERY` | new finished tickets before the next training (default `20`) |
 | `TRAIN_CHECK_SECONDS` | seconds between training checks (default `3600`; `0` turns training off) |
+| `SHADOW_WINDOW` | finished tickets a scope's classifier is judged on before it is shown (default `10`) |
+| `SHADOW_WIN_SHARE` | share of those tickets the classifier must be closer on than history or the AI estimate, besides a lower median error (default `0.6`) |
 
 <a id="background-jobs"></a>**Background jobs.** Ticket validation and PR signals, issue scoring, the classifier's training check, "Retrain
 now" and the deletion of a project's clone are background jobs. They run in one of two ways:
@@ -437,8 +439,9 @@ page and through an API (below).
   - Hours are the probability-weighted midpoints of the hour buckets (`<1h` 0.5, `1-4h` 2.5, `4h-1d` 6, `1-3d`
     16, `>3d` 32). Human cost = implement hours × hourly rate, review cost = review hours × hourly rate, agent
     cost = tokens × rate, net saving = human − agent − review cost.
-  - Tokens come from the first of: the project's active classifier, the pooled classifier (`classifier v3
-    (project)`, `classifier v2 (pooled)`; see below), history, then the decider guess. History applies once at
+  - Tokens come from the first of: the classifier for the project and its main agent model, then the pooled
+    classifier, each only while its scope is live (`classifier v3 (this repo · claude-opus-4-5)`, `classifier v2
+    (all projects)`; see below), history, then the decider guess. History applies once at
     least 5 finished tickets share the issue's most probable agent tier: the median and p25-p75 of their actual
     tokens, from the project if it has 5, else from all projects (`history n=12 (project)`). Otherwise it's the
     `decider guess`: probability-weighted geometric midpoints of the token buckets, with the smallest run of
@@ -446,22 +449,35 @@ page and through an API (below).
   - Every estimate has a **suggested budget** in tokens, naming its percentile: the p75 of the history, the p75
     of the decider's bucket distribution, or the classifier's p90 (bucket percentiles are interpolated
     logarithmically within the bucket).
-- **Classifier.** Once a project has `TRAIN_MIN_TICKETS` (50) finished tickets whose baseline has the current
-  question set, the server trains a logistic regression (scikit-learn) from the baseline's answers and features
-  to the actual tokens, bucketed by the training set's quartiles, and trains again every `TRAIN_EVERY` (20) new
-  ones. A pooled model is trained the same way across all projects and serves projects without a model of their
-  own. A review-hours model trains only on tickets with hand-entered review hours and, once active, replaces the
-  decider's review hours (the source is shown next to them). A new version is trained on all but the newest 20 %
-  (at least 10) and promoted only if its median error on those beats what the estimates would show otherwise;
-  it is then refitted on all of them. The check runs every `TRAIN_CHECK_SECONDS` (hourly; the first one a minute after
-  the API starts in-process, or after beat starts with a worker) and doesn't need the decider. Each settings page (pooled: `/settings`) lists every
-  version with its sizes, both errors and status, and has a "Retrain now" button that trains regardless of
-  `TRAIN_EVERY` (the minimum still applies). It queues the training and returns at once: the page says "retrain
-  queued" until the outcome is stored, then shows the outcome with its time (reload to see it); the previous
-  outcome stays shown meanwhile. A retrain that hasn't reported back after 30 minutes (lost with the queue, a
-  killed worker) is shown as such, so you can click again. A scope trains in
-  one place at a time: a retrain that finds it training reports that as its outcome, and the hourly check skips it. A failed training is listed with its error and never stops
-  the loop.
+- **Classifier.** A ticket's agent model is the model (lowercased, without a `provider/` prefix or a trailing
+  date) with the most tokens on it; a project's main model is the one with the most tokens in its last 90 days.
+  Classifiers train per scope: one per project × agent model, plus one pooled scope across everything. Once a
+  scope has `TRAIN_MIN_TICKETS` (50) finished tickets (of that model, in that project) whose baseline has the
+  current question set, the server trains a logistic regression (scikit-learn) from the baseline's answers and
+  features to the actual tokens, bucketed by the training set's quartiles, and trains again every `TRAIN_EVERY`
+  (20) new ones. Every successful training becomes the scope's current version; its held-out error against
+  history or the AI estimate is stored for information only. A review-hours model trains the same way on tickets
+  with hand-entered review hours and, once live, replaces the decider's review hours (the source is shown next to
+  them).
+  - **Shadow mode.** A current version is not shown at first. The scoring pass and the training check record
+    each open, not yet worked issue's predictions (the AI estimate, history, and each applicable classifier: the
+    pooled one and the project × main-model one). When those tickets finish, the training check compares them:
+    a scope goes **live** once, over its last `SHADOW_WINDOW` (10) finished tickets with recorded predictions,
+    its classifier's median error is lower than history's (else the AI estimate's) and it was closer on at least
+    `SHADOW_WIN_SHARE` (60 %) of them (a tie isn't a win). A live scope that stops passing goes back to shadow.
+    Expect this to take weeks: a ticket counts only if it was predicted before work started and then finished.
+  - The check runs every `TRAIN_CHECK_SECONDS` (hourly; the first one a minute after the API starts in-process,
+    or after beat starts with a worker) and doesn't need the decider. Each project's settings page lists its
+    project × model scopes (`/settings`: the pooled one), each with its shadow status per kind ("recording, 3 of
+    10 finished tickets", "live since …", or "recording, not ahead of history/AI estimate" with both errors) and
+    its versions; models from before per-model scopes are listed under "earlier per-repo models (no longer
+    used)". "Retrain now" trains every scope of the page regardless of `TRAIN_EVERY` (the minimum still
+    applies) and runs their shadow check; it doesn't record predictions, the next training check does. It queues
+    the training and returns at once: the page says "retrain queued" until the outcome is stored, then shows the
+    outcome with its time (reload to see it); the previous outcome stays shown meanwhile. A retrain that hasn't
+    reported back after 30 minutes (lost with the queue, a killed worker) is shown as such, so you can click
+    again. A scope trains in one place at a time: a retrain that finds it training reports that as its outcome,
+    and the hourly check skips it. A failed training is listed with its error and never stops the loop.
 - **Ticket page panels.** Every ticket page shows its current estimate. A finished ticket also shows its baseline
   prediction against actual tokens and cost, predicted against measured review hours, and its merged PRs. When
   some of the ticket's calls had no price, the actual cost is marked "partly unpriced" (a lower bound).

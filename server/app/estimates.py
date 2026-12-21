@@ -183,7 +183,7 @@ class ModelTokens:
     high: float | None
     suggested: float | None
     suggested_pct: int | None
-    source: str                        # "classifier vN (project)" / "classifier vN (pooled)"
+    source: str                        # "classifier vN (project · <model>)" / "classifier vN (pooled)"
 
 
 def _times(a: float | None, b: float | None) -> float | None:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from app.main import (TEMPLATE_FILTERS, duration, error_pct, flow_summary, flow_view, source_label,
+from app.main import (TEMPLATE_FILTERS, duration, error_pct, flow_summary, flow_view, shadow_status, source_label,
                       trend_chart)
 from app import queries
 from app.config import Settings
@@ -177,6 +177,9 @@ class MarkupTest(unittest.TestCase):
         self.assertEqual(source_label("history or decider guess"), "history or AI estimate")
         self.assertEqual(source_label("classifier v2 (pooled)"), "classifier v2 (all projects)")
         self.assertEqual(source_label("classifier v1 (project)"), "classifier v1 (project)")
+        self.assertEqual(source_label("classifier v3 (project · claude-opus-4-5)"),
+                         "classifier v3 (this repo · claude-opus-4-5)")
+        self.assertEqual(source_label("history n=5 (project)"), "history n=5 (project)")
         self.assertEqual(source_label("history (12 tickets)"), "history (12 tickets)")
         self.assertIsNone(source_label(None))
 
@@ -184,6 +187,24 @@ class MarkupTest(unittest.TestCase):
         self.assertEqual(error_pct(0.25), "±28 %")
         self.assertEqual(error_pct(0.75), "±112 %")
         self.assertEqual(error_pct(0.0), "±0 %")
+
+    def test_shadow_status(self):
+        # Stage 6: a scope's stored shadow check of one kind, as the settings pages say it.
+        from datetime import datetime, timezone
+        check = {"n": 10, "error_classifier": 0.2, "error_baseline": 0.5, "win_share": 0.3, "live": False,
+                 "live_since": None}
+        self.assertEqual(shadow_status(None, 10, "tokens"), "recording, no finished tickets yet")
+        self.assertEqual(shadow_status({**check, "n": 0, "error_classifier": None, "error_baseline": None,
+                                        "win_share": None}, 10, "tokens"), "recording, no finished tickets yet")
+        self.assertEqual(shadow_status({**check, "n": 3}, 10, "tokens"), "recording, 3 of 10 finished tickets")
+        self.assertEqual(shadow_status(check, 10, "tokens"),
+                         "recording, not ahead of history/AI estimate (errors ±22 % vs ±65 %, closer on 30 %)")
+        self.assertEqual(shadow_status(check, 10, "review"),
+                         "recording, not ahead of the AI estimate (errors ±22 % vs ±65 %, closer on 30 %)")
+        since = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
+        self.assertEqual(shadow_status({**check, "win_share": 0.8, "live": True, "live_since": since}, 10, "tokens"),
+                         "live since 2026-12-01 09:30 UTC (errors ±22 % vs ±65 %, closer on 80 %)")
+        self.assertEqual(shadow_status({**check, "n": 10}, 20, "tokens"), "recording, 10 of 20 finished tickets")
 
     def test_duration(self):
         # T3: session time as hours and minutes.
@@ -859,7 +880,7 @@ class TrendsPageTest(SettingsCase):
 @unittest.skipUnless(TEST_DB, "set TEST_DATABASE_URL to run the database tests")
 class ModelsTableTest(ModelCase):
     def test_errors_show_as_percent_with_footnote(self):
-        # E1, A4
+        # E1, A4 (a repo × model scope's row)
         self.save()
         page = self.client.get(f"/projects/{self.gh}/settings", auth=("u", "p")).text
         models = re.search(r'<section id="models">.*?</section>', page, re.S).group(0)

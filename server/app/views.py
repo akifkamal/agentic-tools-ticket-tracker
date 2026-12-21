@@ -74,49 +74,73 @@ def current_scorer_version(conn: psycopg.Connection, settings: Settings) -> str 
     return queries.latest_scorer_version(conn)
 
 
-MODEL_SCOPES = ("project", "pooled")
-
-
 @dataclass
 class ActiveModel:
     trained: classifier.Trained
     version: int
-    scope: str                     # "project" or "pooled"
+    scope: str                     # "project" (a repo × agent model) or "pooled"
+    agent_model: str | None = None
+    model_id: int | None = None
 
     @property
     def label(self) -> str:
-        return f"classifier v{self.version} ({self.scope})"
+        """`classifier vN (project · <model>)` or `classifier vN (pooled)`."""
+        scope = f"project · {self.agent_model}" if self.scope == "project" else self.scope
+        return f"classifier v{self.version} ({scope})"
 
 
-def load_active(conn: psycopg.Connection, kind: str, project_id: int | None, version: str | None,
-                scopes: Sequence[str] = MODEL_SCOPES) -> ActiveModel | None:
-    """The classifier that applies to a project's estimates of `kind`: its own active model, else the pooled one
-       (only the scopes in `scopes`), when it was trained for the current scorer `version` and loads under this
-       scikit-learn; None otherwise (history or the decider guess apply)."""
+def loaded(row: Mapping | None, kind: str, version: str | None) -> ActiveModel | None:
+    """A `ticket_models` row (with its blob) as a usable model: trained for the scorer `version`, loadable under this
+       scikit-learn and of `kind`; None otherwise. The one rule for "usable" (views and trainer alike)."""
+    if row is None or version is None or row["scorer_version"] != version or row["blob"] is None:
+        return None
+    trained = classifier.load(bytes(row["blob"]), row["sklearn_version"])
+    if trained is None or trained.kind != kind:
+        return None
+    return ActiveModel(trained, row["version"], "pooled" if row["project_id"] is None else "project",
+                       row["agent_model"], row["model_id"])
+
+
+def load_current(conn: psycopg.Connection, kind: str, project_id: int | None, agent_model: str | None,
+                 version: str | None) -> ActiveModel | None:
+    """A scope's current (active) model of `kind` when usable (`loaded`), live or not: the repo × `agent_model`
+       scope, or pooled (both None). A project without an agent model (a retired stage 3 scope) has none."""
+    if version is None or (project_id is None) != (agent_model is None):
+        return None
+    return loaded(queries.active_model(conn, kind, project_id, agent_model=agent_model), kind, version)
+
+
+def load_live(conn: psycopg.Connection, kind: str, project_id: int, main_model: str | None,
+              version: str | None) -> ActiveModel | None:
+    """The classifier a project's estimates of `kind` show (stage 6): the current model of the repo × `main_model`
+       scope when that scope is live, else the pooled one when pooled is live (`model_scopes`, per kind); each only
+       when usable for the current scorer `version`. None: history or the decider guess apply. A model whose scope
+       is in shadow is never shown."""
     if version is None:
         return None
-    for scope in scopes:
-        row = queries.active_model(conn, kind, project_id if scope == "project" else None)
-        if row is None or row["scorer_version"] != version or row["blob"] is None:
+    scopes = ([(project_id, main_model)] if main_model else []) + [(None, None)]
+    for scope_project, agent_model in scopes:
+        scope = queries.model_scope(conn, kind, scope_project, agent_model)
+        if not (scope and scope["live"]):
             continue
-        trained = classifier.load(bytes(row["blob"]), row["sklearn_version"])
-        if trained is not None and trained.kind == kind:
-            return ActiveModel(trained, row["version"], scope)
+        model = load_current(conn, kind, scope_project, agent_model, version)
+        if model is not None:
+            return model
     return None
 
 
 class Engine:
     """The estimate engine set up for one project: the rate and hourly rate in use (with their sources), the
        project's finished tickets, the token history (project and all projects) by most probable agent tier, the
-       current scorer version and the classifiers that apply (tokens and review, `load_active`).
+       current scorer version, the repo's main agent model and the classifiers shown (tokens and review,
+       `load_live`).
 
-       Token precedence for a score: the project's model, the pooled model, history, the decider guess; a model
-       only applies to a score with the current `scorer_version`. A review model replaces the decider's expected
-       review hours. `scopes` limits the models considered (the trainer's pooled comparison: only the pooled one).
-       This is the one path for the Estimates view, the ticket page, the API and the trainer's current predictor."""
+       Token precedence for a score: the live repo × main-model classifier, the live pooled classifier, history,
+       the decider guess; a classifier only applies to a score with the current `scorer_version`. A live review
+       classifier replaces the decider's expected review hours. This is the one path for the Estimates view, the
+       ticket page, the API, the sync estimates and the trainer's baseline comparison (`baseline_estimate`)."""
 
-    def __init__(self, conn: psycopg.Connection, settings: Settings, project_id: int,
-                 scopes: Sequence[str] = MODEL_SCOPES):
+    def __init__(self, conn: psycopg.Connection, settings: Settings, project_id: int):
         self.bounds = settings.agent_token_buckets
         self._rates = rates_for(conn, settings, project_id)
         self.rate, self.rate_source = self._rates["rate"], self._rates["rate_source"]
@@ -124,7 +148,8 @@ class Engine:
         self.finished = queries.finished_tickets(conn, project_id)
         self.history_project, self.history_global = queries.history_by_tier(conn, project_id)
         self.scorer_version = current_scorer_version(conn, settings)
-        self.models = {kind: load_active(conn, kind, project_id, self.scorer_version, scopes)
+        self.main_model = queries.main_model(conn, project_id)
+        self.models = {kind: load_live(conn, kind, project_id, self.main_model, self.scorer_version)
                        for kind in classifier.KINDS}
 
     def run(self, score: Mapping) -> estimates.Estimate:
@@ -133,15 +158,34 @@ class Engine:
 
     def baseline(self, row: Mapping) -> estimates.Estimate:
         """What a finished ticket's baseline (answers, features, scorer_version; actual tokens) gives, with the
-           ticket itself left out of the history. Models are not refitted without it: an active model may have
-           seen this ticket in training, so its figure here is in-sample (and flatters the accuracy figures)."""
+           ticket itself left out of the history, and the classifiers shown (live). Models are not refitted
+           without it: a live model may have seen this ticket in training, so its figure here is in-sample (and
+           flatters the accuracy figures)."""
+        return self._left_out(row, True)
+
+    def baseline_estimate(self, row: Mapping) -> estimates.Estimate:
+        """`baseline` with the classifiers off (stage 6's baseline estimate): tokens from history with the ticket
+           left out, else the decider guess; review hours from the decider. What a classifier is compared with."""
+        return self._left_out(row, False)
+
+    def unmodelled(self, score: Mapping) -> estimates.Estimate:
+        """A score's estimate with the classifiers off and the full history: an open issue's baseline estimate, as
+           the trainer records it (`tokens_source` says whether history or the decider guess gave the tokens)."""
+        return self._run(score, False, self.history_project, self.history_global, False)
+
+    def decider_estimate(self, score: Mapping) -> estimates.Estimate:
+        """A score's estimate from the decider alone (no classifiers, no history): the decider guess the trainer
+           records."""
+        return self._run(score, False, {}, {}, False)
+
+    def _left_out(self, row: Mapping, models: bool) -> estimates.Estimate:
         answers = row["answers"] or {}
         tier, _ = estimates.most_probable(answers.get("agent_tier"), estimates.options_for("agent_tier"))
         return self._run(row, False, _without(self.history_project, tier, row["tokens"]),
-                         _without(self.history_global, tier, row["tokens"]))
+                         _without(self.history_global, tier, row["tokens"]), models)
 
     def model_label(self, kind: str) -> str | None:
-        """The label of the classifier that applies to current-version scores of `kind`; None without one."""
+        """The label of the classifier shown (live) for current-version scores of `kind`; None without one."""
         model = self.models.get(kind)
         return model.label if model else None
 
@@ -152,14 +196,15 @@ class Engine:
         prediction = classifier.predict(model.trained, score.get("answers"), score.get("features"))
         return None if prediction.expected is None else (model, prediction)
 
-    def _run(self, score: Mapping, late: bool, history_project, history_global) -> estimates.Estimate:
+    def _run(self, score: Mapping, late: bool, history_project, history_global,
+             models: bool = True) -> estimates.Estimate:
         model_tokens = model_review = None
-        found = self._predict("tokens", score)
+        found = self._predict("tokens", score) if models else None
         if found:
             model, p = found
             model_tokens = estimates.ModelTokens(p.expected, p.low, p.high, p.suggested, p.suggested_pct,
                                                  model.label)
-        found = self._predict("review", score)
+        found = self._predict("review", score) if models else None
         if found:
             model, p = found
             model_review = (p.expected, model.label)
@@ -265,14 +310,17 @@ _SYNC_CACHE: OrderedDict[tuple, tuple[float, tuple, Settings, list[dict]]] = Ord
 _SYNC_CACHE_LOCK = threading.Lock()   # sync requests run in a threadpool
 
 # Everything that changes the estimates at once: any new or removed score (the current scorer version can come from
-# another project's), the active models of the project and the pooled scope, the project's and the global budgeting
-# settings, and the project's tickets (opened, closed or added). The where (database, schema) is part of it, so one
-# process serving several schemas (the tests) can't mix them up. What drifts slowly is left to the TTL: finished
-# tickets and the token history, and the observed rate (both follow usage, which every sync adds to).
+# another project's), the active models of the project's scopes and the pooled scope, which of those scopes are live
+# (`model_scopes`), the project's and the global budgeting settings, and the project's tickets (opened, closed or
+# added). The where (database, schema) is part of it, so one process serving several schemas (the tests) can't mix
+# them up. What drifts slowly is left to the TTL: finished tickets and the token history, the observed rate and the
+# repo's main model (all follow usage, which every sync adds to).
 FINGERPRINT = """SELECT current_database() AS db, current_schema() AS schema,
     (SELECT row(max(score_id), count(*))::text FROM ticket_scores) AS scores,
     (SELECT array_agg(model_id ORDER BY model_id)::text FROM ticket_models
       WHERE active AND (project_id = %(project)s OR project_id IS NULL)) AS models,
+    (SELECT array_agg(row(kind, project_id, agent_model, live) ORDER BY kind, project_id, agent_model)::text
+       FROM model_scopes WHERE project_id = %(project)s OR project_id IS NULL) AS scopes,
     (SELECT row(budget_model, usd_per_mtok, hourly_rate)::text FROM projects WHERE project_id = %(project)s) AS own,
     (SELECT string_agg(key || '=' || coalesce(value, ''), ',' ORDER BY key) FROM app_settings) AS glob,
     (SELECT row(count(*) FILTER (WHERE state = 'open'), max(ticket_id))::text FROM tickets
