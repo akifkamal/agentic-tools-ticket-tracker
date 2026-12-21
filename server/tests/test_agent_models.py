@@ -116,6 +116,8 @@ class AgentModelQueriesTest(TrainerCase):
         self.done(1, model=None)                                        # no agent model: no scope
         self.assertEqual(queries.model_scopes_with_finished(self.conn),
                          [(self.project, "claude-opus-4-5"), (self.project, "gpt-5"), (other, "gpt-5")])
+        self.assertEqual(queries.model_scopes_with_finished(self.conn, other), [(other, "gpt-5")])
+        self.assertEqual(queries.model_scopes_with_finished(self.conn, self.project_named("acme/empty")), [])
 
 
 if __name__ == "__main__":

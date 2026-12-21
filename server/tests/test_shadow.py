@@ -2,6 +2,7 @@
 predictions, the rows a scope's check is judged on and the stored `model_scopes` state.
 The DB tests need a Postgres at TEST_DATABASE_URL; each works in its own schema, dropped afterwards."""
 import math
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -10,7 +11,7 @@ import sklearn
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
-from app import jobs, queries, shadow, trainer
+from app import jobs, queries, shadow, trainer, views
 from app.db import make_pool
 from app.providers import Registry
 from tests.test_queries import CLIENT
@@ -212,17 +213,60 @@ class RecordTest(ShadowCase):
         self.assertEqual(sorted((r["kind"], r["source"]) for r in self.predictions(score)),
                          [("review", "decider"), ("tokens", "decider")])
 
-    def test_a_model_of_another_scorer_version_or_agent_model_does_not_apply(self):
+    def test_a_model_of_another_scorer_version_does_not_apply(self):
         self.trained()
         _, old = self.open_issue(version="old")
         trainer.record_predictions(self.conn, settings())
         self.assertEqual({r["source"] for r in self.predictions(old)}, {"decider", "history"})
-        # The repo's main model moves to gpt-5: the opus scope no longer applies, the pooled one still does.
-        self.conn.execute("UPDATE usage SET model = %s", (GPT,))
-        _, score = self.open_issue()
+
+    def test_a_second_pass_burns_no_sequence_values(self):
+        self.trained()
+        self.open_issue()
+        self.assertEqual(trainer.record_predictions(self.conn, settings()), 7)
+        sequence = self.conn.execute(
+            "SELECT pg_get_serial_sequence('ticket_predictions', 'prediction_id') AS name").fetchone()["name"]
+        before = self.conn.execute(f"SELECT last_value FROM {sequence}").fetchone()["last_value"]
+        self.assertEqual(trainer.record_predictions(self.conn, settings()), 0)
+        self.assertEqual(self.conn.execute(f"SELECT last_value FROM {sequence}").fetchone()["last_value"], before)
+
+    def test_every_repo_model_scope_records_and_a_non_main_one_can_go_live(self):
+        self.done(20, model=OPUS)
+        self.done(20, model=GPT)
+        self.conn.execute(      # recent usage on no ticket: opus is the repo's main model
+            "INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, recorded_at, input_tokens, "
+            "model) VALUES (%s, 'main', 's', 'claude', %s, now() - interval '1 day', 100000000, %s)",
+            (CLIENT, self.project, OPUS))
+        for kind in ("tokens", "review"):
+            for project_id, agent_model in ((self.project, OPUS), (self.project, GPT), (None, None)):
+                self.assertEqual(self.train(kind=kind, project_id=project_id, agent_model=agent_model).status,
+                                 trainer.TRAINED)
+        ticket, score = self.open_issue()
         trainer.record_predictions(self.conn, settings())
-        pooled = {queries.active_model(self.conn, k, None)["model_id"] for k in ("tokens", "review")}
-        self.assertEqual({r["model_id"] for r in self.predictions(score) if r["model_id"]}, pooled)
+        models = {k: {(p, m): queries.active_model(self.conn, k, p, agent_model=m)["model_id"]
+                      for p, m in ((self.project, OPUS), (self.project, GPT), (None, None))}
+                  for k in ("tokens", "review")}
+        found = self.predictions(score)
+        for kind in ("tokens", "review"):
+            self.assertEqual({r["model_id"] for r in found if r["kind"] == kind and r["model_id"]},
+                             set(models[kind].values()))
+        # The issue is then done with gpt-5 at exactly what the gpt-5 scope predicted: that scope is judged on it.
+        gpt = next(r["value"] for r in found if r["model_id"] == models["tokens"][(self.project, GPT)])
+        self.conn.execute("UPDATE tickets SET state = 'closed' WHERE ticket_id = %s", (ticket,))
+        self.conn.execute("UPDATE ticket_scores SET scored_at = now() - interval '25 days' WHERE score_id = %s",
+                          (score,))
+        self.conn.execute("UPDATE ticket_predictions SET recorded_at = now() - interval '20 days' "
+                          "WHERE score_id = %s", (score,))
+        self.conn.execute(
+            "INSERT INTO usage (client_id, usage_id, session_id, agent, project_id, ticket_id, recorded_at, "
+            "input_tokens, model) VALUES (%s, 'gpt-done', 's', 'claude', %s, %s, now() - interval '10 days', %s, %s)",
+            (CLIENT, self.project, ticket, round(gpt), GPT))
+        result = trainer.shadow_check(self.conn, settings(shadow_window=1, shadow_win_share=1.0), "tokens",
+                                      self.project, GPT)
+        self.assertEqual((result.n, result.live), (1, True))
+        # Shown estimates still only use the repo × main-model scope (or pooled): opus isn't live, pooled isn't.
+        engine = views.Engine(self.conn, settings(), self.project)
+        self.assertEqual(engine.main_model, OPUS)
+        self.assertIsNone(engine.models["tokens"])
 
     def test_a_new_model_version_adds_rows_for_recorded_scores(self):
         self.trained()
@@ -253,6 +297,20 @@ class RecordTest(ShadowCase):
                          [("review", self.project, OPUS), ("review", None, None),
                           ("tokens", self.project, OPUS), ("tokens", None, None)])
         self.assertTrue(all(r["n"] == 0 and not r["live"] for r in scopes))
+
+    def test_a_stop_during_the_pass_skips_checks_and_recording(self):
+        self.done(20)
+        self.open_issue()
+        stop = threading.Event()
+
+        def scopes(conn):
+            stop.set()      # shutdown arrives once training is over
+            return [(self.project, OPUS)]
+        with mock.patch("app.queries.scopes_with_models", side_effect=scopes), \
+                mock.patch("app.trainer.shadow_check") as check, mock.patch("app.trainer.record") as record:
+            trainer.train_pass(self.pool(), settings(), stop)
+        check.assert_not_called()
+        record.assert_not_called()
 
     def test_the_scoring_pass_records_and_survives_a_recording_failure(self):
         _, score = self.open_issue()

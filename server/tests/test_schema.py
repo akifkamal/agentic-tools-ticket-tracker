@@ -135,6 +135,19 @@ class SchemaTest(unittest.TestCase):
             self.assertEqual(self.columns(conn, "ticket_predictions"),
                              {"prediction_id", "ticket_id", "score_id", "kind", "source", "model_id", "value",
                               "recorded_at"})
+            # A database from before bigint ids: the id and its sequence are widened.
+            conn.execute("ALTER TABLE ticket_predictions ALTER COLUMN prediction_id TYPE integer")
+            conn.execute("ALTER SEQUENCE ticket_predictions_prediction_id_seq AS integer")
+            conn.execute(SCHEMA)
+            conn.execute(SCHEMA)
+            self.assertEqual(conn.execute(
+                "SELECT data_type FROM information_schema.columns WHERE table_schema = %s "
+                "AND table_name = 'ticket_predictions' AND column_name = 'prediction_id'", (self.schema,)
+            ).fetchone()[0], "bigint")
+            self.assertEqual(conn.execute(
+                "SELECT data_type::text, max_value FROM pg_sequences WHERE schemaname = %s "
+                "AND sequencename = 'ticket_predictions_prediction_id_seq'", (self.schema,)).fetchone(),
+                ("bigint", 2 ** 63 - 1))
             self.assertEqual(self.columns(conn, "model_scopes"),
                              {"kind", "project_id", "agent_model", "n", "error_classifier", "error_baseline",
                               "win_share", "live", "live_since", "checked_at"})

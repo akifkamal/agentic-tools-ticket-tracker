@@ -79,6 +79,17 @@ def parse_share(name: str, raw: str) -> float:
     return value
 
 
+def parse_count(name: str, raw: str) -> int:
+    """A whole number of at least 1, or ValueError naming the variable."""
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise ValueError(f"{name} must be a whole number of at least 1, got {raw!r}")
+    return value
+
+
 DEFAULT_TOKEN_BUCKETS = "200K,1M,3M,10M"
 
 
@@ -151,7 +162,7 @@ class Settings:
             train_min_tickets=int(env.get("TRAIN_MIN_TICKETS") or 50),
             train_every=int(env.get("TRAIN_EVERY") or 20),
             train_check_seconds=int(env.get("TRAIN_CHECK_SECONDS") or 3600),
-            shadow_window=max(int(env.get("SHADOW_WINDOW") or 10), 1),
+            shadow_window=parse_count("SHADOW_WINDOW", env.get("SHADOW_WINDOW") or "10"),
             shadow_win_share=parse_share("SHADOW_WIN_SHARE", env.get("SHADOW_WIN_SHARE") or "0.6"),
             broker_url=env.get("CELERY_BROKER_URL") or None,
         )

@@ -184,7 +184,7 @@ UPDATE ticket_models SET active = false WHERE project_id IS NOT NULL AND agent_m
 -- (source 'classifier'), NULL for the decider guess and history. value: tokens, or review hours (kind 'review').
 -- Once per score, kind, source and model version.
 CREATE TABLE IF NOT EXISTS ticket_predictions (
-    prediction_id  serial PRIMARY KEY,
+    prediction_id  bigserial PRIMARY KEY,
     ticket_id      integer NOT NULL REFERENCES tickets,
     score_id       integer NOT NULL REFERENCES ticket_scores,
     kind           text NOT NULL CHECK (kind IN ('tokens', 'review')),
@@ -193,6 +193,18 @@ CREATE TABLE IF NOT EXISTS ticket_predictions (
     value          double precision NOT NULL,
     recorded_at    timestamptz NOT NULL DEFAULT now()
 );
+-- Databases created with an integer id get a bigint one (and sequence), once; a no-op afterwards.
+DO $$
+BEGIN
+    IF (SELECT atttypid = 'integer'::regtype FROM pg_attribute
+        WHERE attrelid = 'ticket_predictions'::regclass AND attname = 'prediction_id') THEN
+        ALTER TABLE ticket_predictions ALTER COLUMN prediction_id TYPE bigint;
+    END IF;
+    IF (SELECT seqtypid = 'integer'::regtype FROM pg_sequence
+        WHERE seqrelid = pg_get_serial_sequence('ticket_predictions', 'prediction_id')::regclass) THEN
+        EXECUTE format('ALTER SEQUENCE %s AS bigint', pg_get_serial_sequence('ticket_predictions', 'prediction_id'));
+    END IF;
+END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS ticket_predictions_once
     ON ticket_predictions (score_id, kind, source, coalesce(model_id, 0));
 CREATE INDEX IF NOT EXISTS ticket_predictions_ticket ON ticket_predictions (ticket_id);

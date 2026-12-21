@@ -326,7 +326,7 @@ The dashboard is at `/`, with one page per ticket, and `GET /api/v1/summary` ret
 | `TRAIN_MIN_TICKETS` | finished tickets a scope needs before its first classifier (default `50`) |
 | `TRAIN_EVERY` | new finished tickets before the next training (default `20`) |
 | `TRAIN_CHECK_SECONDS` | seconds between training checks (default `3600`; `0` turns training off) |
-| `SHADOW_WINDOW` | finished tickets a scope's classifier is judged on before it is shown (default `10`) |
+| `SHADOW_WINDOW` | finished tickets a scope's classifier is judged on before it is shown (a whole number, at least 1; default `10`) |
 | `SHADOW_WIN_SHARE` | share of those tickets the classifier must be closer on than history or the AI estimate, besides a lower median error (default `0.6`) |
 
 <a id="background-jobs"></a>**Background jobs.** Ticket validation and PR signals, issue scoring, the classifier's training check, "Retrain
@@ -461,7 +461,7 @@ page and through an API (below).
   them).
   - **Shadow mode.** A current version is not shown at first. The scoring pass and the training check record
     each open, not yet worked issue's predictions (the AI estimate, history, and each applicable classifier: the
-    pooled one and the project × main-model one). When those tickets finish, the training check compares them:
+    pooled one and every project × model one of the issue's project; only the main model's is ever shown). When those tickets finish, the training check compares them:
     a scope goes **live** once, over its last `SHADOW_WINDOW` (10) finished tickets with recorded predictions,
     its classifier's median error is lower than history's (else the AI estimate's) and it was closer on at least
     `SHADOW_WIN_SHARE` (60 %) of them (a tie isn't a win). A live scope that stops passing goes back to shadow.

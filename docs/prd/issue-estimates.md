@@ -314,7 +314,8 @@ Definitions:
   decider's expected review hours).
 - **Recorded prediction**: a row stored while an issue's latest good, non-late score has no usage yet. Each pass
   records the decider guess, the history estimate and the current version of every applicable classifier
-  (pooled; the repo × main-model scope) for that score, once per score and model version. A finished ticket's
+  (pooled, and every repo × model scope of the issue's repo, not only its main model's: each scope needs
+  predictions of its own for its shadow check) for that score, once per score and model version. A finished ticket's
   predictions are those of its baseline score recorded before its first usage, the latest per source.
 - **Shadow check** (per scope and kind): the last `SHADOW_WINDOW` (10) finished tickets, by finish time, that have
   both a recorded prediction from any version of the scope and a recorded baseline estimate; for a repo × model
@@ -335,6 +336,10 @@ Criteria:
 - [x] Predictions are recorded for every open issue with a predictable score, by the scoring pass and the training
       check, without the decider being called again. Recording is idempotent per score, source and model version.
       *As built:* only positive values are recorded, and a history row only when history gives the estimate.
+      Every repo × model scope of the issue's repo records (not just the main model's), so a scope whose model
+      isn't the repo's main one can still fill its window; precedence still shows only the main model's scope.
+      Existing rows are skipped before inserting, so a pass with nothing new draws no ids (`prediction_id` is a
+      `bigint`).
 - [x] The shadow check is stored per scope and kind (window size, both errors, win share, live, live since) and
       shown with the scope's versions on the project settings page (pooled: `/settings`): "recording, k of 10
       finished tickets", "live since …" or "recording, not ahead of history/AI estimate (errors …)". Going live and

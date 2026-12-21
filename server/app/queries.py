@@ -344,12 +344,22 @@ def history_by_tier(conn: psycopg.Connection, project_id: int) -> tuple[dict[str
     return project, everywhere
 
 
+def _top_model(where: str) -> str:
+    """A query for the normalized model with the most tokens in the usage rows u matching `where` (usage without a
+    model ignored, ties by name). Tokens are summed per raw model first, so only the few distinct ids get
+    normalized, not every row."""
+    model = agent_models.sql("x.model")
+    return f"""SELECT {model} AS model
+               FROM (SELECT u.model, SUM({TOKENS}) AS tokens FROM usage u
+                     WHERE {where} AND u.model IS NOT NULL GROUP BY u.model) x
+               WHERE {model} IS NOT NULL
+               GROUP BY 1 ORDER BY SUM(x.tokens) DESC, 1 LIMIT 1"""
+
+
 def dominant_model(ticket: str) -> str:
     """A scalar subquery: the agent model of the ticket whose id is the SQL expression `ticket`, i.e. the normalized
     model with the most tokens in its usage (subagents included, usage without a model ignored, ties by name)."""
-    return f"""(SELECT {AGENT_MODEL} FROM usage u
-               WHERE u.ticket_id = {ticket} AND {AGENT_MODEL} IS NOT NULL
-               GROUP BY 1 ORDER BY SUM({TOKENS}) DESC, 1 LIMIT 1)"""
+    return f"({_top_model(f'u.ticket_id = {ticket}')})"
 
 
 def ticket_agent_models(conn: psycopg.Connection, ticket_ids) -> dict[int, str]:
@@ -366,10 +376,8 @@ def main_model(conn: psycopg.Connection, project_id: int, days: int = 90) -> str
     """A repo's main model: the normalized model with the most tokens in its usage of the last `days` days (ties by
     name), or None."""
     row = conn.execute(
-        f"""SELECT {AGENT_MODEL} AS model FROM usage u
-            WHERE u.project_id = %(project)s AND u.recorded_at >= now() - make_interval(days => %(days)s)
-              AND {AGENT_MODEL} IS NOT NULL
-            GROUP BY 1 ORDER BY SUM({TOKENS}) DESC, 1 LIMIT 1""", {"project": project_id, "days": days}).fetchone()
+        _top_model("u.project_id = %(project)s AND u.recorded_at >= now() - make_interval(days => %(days)s)"),
+        {"project": project_id, "days": days}).fetchone()
     return row["model"] if row else None
 
 
@@ -394,19 +402,13 @@ def training_rows(conn: psycopg.Connection, project_id: int | None, kind: str,
                         _finished_params(project_id, version=scorer_version, agent_model=agent_model)).fetchall()
 
 
-def projects_with_finished(conn: psycopg.Connection) -> list[int]:
-    """Projects that have at least one finished ticket (any baseline version)."""
-    return [r["project_id"] for r in conn.execute(
-        FINISHED.format(columns="DISTINCT t.project_id") + " ORDER BY t.project_id", _finished_params(None))]
-
-
-def model_scopes_with_finished(conn: psycopg.Connection) -> list[tuple[int, str]]:
-    """(project_id, agent model) of every repo × model scope with at least one finished ticket (any baseline
-    version); tickets without an agent model belong to none."""
+def model_scopes_with_finished(conn: psycopg.Connection, project_id: int | None = None) -> list[tuple[int, str]]:
+    """(project_id, agent model) of every repo × model scope (with `project_id`, of that project only) with at least
+    one finished ticket (any baseline version); tickets without an agent model belong to none."""
     query = FINISHED.format(columns=f"t.project_id, {dominant_model('t.ticket_id')} AS agent_model")
     return [(r["project_id"], r["agent_model"]) for r in conn.execute(
         f"""SELECT DISTINCT project_id, agent_model FROM ({query}) r
-            WHERE agent_model IS NOT NULL ORDER BY 1, 2""", _finished_params(None))]
+            WHERE agent_model IS NOT NULL ORDER BY 1, 2""", _finished_params(project_id))]
 
 
 def predictable_scores(conn: psycopg.Connection) -> list[dict]:
@@ -427,12 +429,18 @@ def predictable_scores(conn: psycopg.Connection) -> list[dict]:
 
 def record_prediction(conn: psycopg.Connection, ticket_id: int, score_id: int, kind: str, source: str,
                       value: float, model_id: int | None = None) -> bool:
-    """Store one recorded prediction, once per score, kind, source and model; True when it was new."""
+    """Store one recorded prediction, once per score, kind, source and model; True when it was new. An existing one
+    is skipped before the insert, so passes that find nothing new draw no ids from the sequence (ON CONFLICT alone
+    would draw one per attempt); ON CONFLICT still covers a concurrent insert."""
     return conn.execute(
         """INSERT INTO ticket_predictions (ticket_id, score_id, kind, source, model_id, value)
-           VALUES (%s, %s, %s, %s, %s, %s)
+           SELECT %(ticket)s, %(score)s, %(kind)s, %(source)s, %(model)s, %(value)s
+           WHERE NOT EXISTS (SELECT 1 FROM ticket_predictions
+                             WHERE score_id = %(score)s AND kind = %(kind)s AND source = %(source)s
+                               AND coalesce(model_id, 0) = coalesce(%(model)s::integer, 0))
            ON CONFLICT (score_id, kind, source, coalesce(model_id, 0)) DO NOTHING""",
-        (ticket_id, score_id, kind, source, model_id, value)).rowcount == 1
+        {"ticket": ticket_id, "score": score_id, "kind": kind, "source": source, "model": model_id,
+         "value": value}).rowcount == 1
 
 
 def _prediction(source: str, scope: bool = False) -> str:
@@ -444,6 +452,8 @@ def _prediction(source: str, scope: bool = False) -> str:
               if scope else "")
     return f"""(SELECT p.value FROM ticket_predictions p
                 WHERE p.score_id = f.score_id AND p.kind = %(kind)s AND p.source = '{source}'
+                  -- the server's recorded_at against the client's usage time; predictable_scores already made
+                  -- sure no usage of the ticket was on the server when the prediction was recorded
                   AND p.recorded_at < f.first_used {models}
                 ORDER BY p.recorded_at DESC, p.prediction_id DESC LIMIT 1)"""
 

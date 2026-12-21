@@ -26,9 +26,10 @@ session-level advisory lock (`scope_lock`) and skip the scope (`BUSY`) when some
 Stage 6 also lives here: after training, every scope with a model row (and the pooled scope) gets its shadow check
 (`shadow_check`: `queries.shadow_rows` judged by `shadow.check`, stored in `model_scopes`), then predictions are
 recorded for every open issue whose latest good score is predictable (`record_predictions`: the decider guess, the
-history estimate when history gives one, and the current version of each applicable classifier: pooled, and the
-repo × main-model scope). The scoring pass records too (`record`, after its scores are committed). Recording never
-calls the decider and is idempotent per score, kind, source and model version."""
+history estimate when history gives one, and the current version of each applicable classifier: pooled, and every
+repo × model scope of the issue's project, whichever model is the repo's main one). The scoring pass records too
+(`record`, after its scores are committed). Recording never calls the decider and is idempotent per score, kind,
+source and model version."""
 from __future__ import annotations
 
 import asyncio
@@ -191,7 +192,7 @@ def train_scope(conn: psycopg.Connection, settings: Settings, project_id: int | 
     if project_id is None:
         scopes: list[tuple[int | None, str | None]] = [(None, None)]
     else:
-        scopes = [s for s in queries.model_scopes_with_finished(conn) if s[0] == project_id]
+        scopes = queries.model_scopes_with_finished(conn, project_id)
         if not scopes:
             n = settings.train_min_tickets
             return {(kind, project_id, None): Outcome(
@@ -239,11 +240,13 @@ def shadow_check(conn: psycopg.Connection, settings: Settings, kind: str, projec
     return result
 
 
-def check_scopes(conn: psycopg.Connection, settings: Settings,
-                 scopes: Iterable[tuple[int | None, str | None]]) -> None:
+def check_scopes(conn: psycopg.Connection, settings: Settings, scopes: Iterable[tuple[int | None, str | None]],
+                 stop: threading.Event | None = None) -> None:
     """`shadow_check` for both kinds of each scope, each committed on its own; a failing one is logged and the others
-       go on."""
+       go on. `stop` (set at shutdown) ends it before the next scope."""
     for project_id, agent_model in scopes:
+        if stop is not None and stop.is_set():
+            break
         for kind in classifier.KINDS:
             try:
                 with conn.transaction():
@@ -257,18 +260,23 @@ def check_scopes(conn: psycopg.Connection, settings: Settings,
 def record_predictions(conn: psycopg.Connection, settings: Settings) -> int:
     """Record the predictions of every predictable score (`queries.predictable_scores`), per project with one
        `Engine`: the decider guess (tokens and review hours), the history estimate (tokens, only when history gives
-       one) and, for a score of the current `scorer_version`, the current version of each applicable classifier of
-       both kinds (pooled; the repo × main-model scope; live or in shadow, `views.load_current`) that loads and was
-       trained for that version. Only positive
-       values are stored; existing rows are kept (once per score, kind, source and model). Returns the rows added.
-       Doesn't commit."""
+       one) and, for a score of the current `scorer_version`, the current version of each classifier of both kinds
+       that applies (pooled, and every repo × model scope of the score's project, not only its main model's, so each
+       scope builds up the rows of its shadow check; live or in shadow, `views.load_current`) and loads and was
+       trained for that version. Each scope's model is loaded once per pass. Only positive values are stored;
+       existing rows are kept (once per score, kind, source and model). Returns the rows added. Doesn't commit."""
     version = current_scorer_version(conn, settings)
     pooled = {kind: load_current(conn, kind, None, None, version) for kind in classifier.KINDS}
+    scopes: dict[int, list[str]] = {}
+    for project_id, agent_model in queries.scopes_with_models(conn):
+        if project_id is not None:
+            scopes.setdefault(project_id, []).append(agent_model)
 
     added = 0
     for project_id, scores in itertools.groupby(queries.predictable_scores(conn), key=lambda r: r["project_id"]):
         engine = Engine(conn, settings, project_id)
-        models = {kind: [m for m in (pooled[kind], load_current(conn, kind, project_id, engine.main_model, version))
+        models = {kind: [m for m in (pooled[kind], *(load_current(conn, kind, project_id, agent_model, version)
+                                                      for agent_model in scopes.get(project_id, [])))
                          if m is not None] for kind in classifier.KINDS}
         for score in scores:
             decider = engine.decider_estimate(score)
@@ -308,7 +316,8 @@ def train_pass(pool: ConnectionPool, settings: Settings,
     """One training check: every repo × model scope with finished tickets, then the pooled scope, both kinds. A
        scope being trained elsewhere is skipped (`BUSY`); one scope's failure doesn't stop the others; `stop` (set
        at shutdown) ends the pass before its next scope. Then (unless stopped) the shadow check of every scope with
-       a model row and of the pooled scope, and recording predictions (`record`); neither ever fails the pass.
+       a model row and of the pooled scope, and recording predictions (`record`), each also cut short by `stop`;
+       neither ever fails the pass.
        Blocking; the loop runs it in a thread."""
     with pool.connection() as conn:
         scopes: list[tuple[int | None, str | None]] = [*queries.model_scopes_with_finished(conn), (None, None)]
@@ -346,10 +355,11 @@ def train_pass(pool: ConnectionPool, settings: Settings,
             checked = queries.scopes_with_models(conn)
             if (None, None) not in checked:
                 checked.append((None, None))
-            check_scopes(conn, settings, checked)
+            check_scopes(conn, settings, checked, stop)
     except Exception:   # e.g. the database went away; the next check retries
         log.exception("shadow checks failed")
-    record(pool, settings, log)
+    if stop is None or not stop.is_set():
+        record(pool, settings, log)
     return outcomes
 
 

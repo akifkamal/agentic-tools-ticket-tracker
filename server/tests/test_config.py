@@ -89,8 +89,12 @@ class SettingsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SHADOW_WINDOW": "20", "SHADOW_WIN_SHARE": "0.75"}, clear=True):
             s = Settings.from_env()
         self.assertEqual((s.shadow_window, s.shadow_win_share), (20, 0.75))
-        with mock.patch.dict(os.environ, {"SHADOW_WINDOW": "0", "SHADOW_WIN_SHARE": "1"}, clear=True):
+        with mock.patch.dict(os.environ, {"SHADOW_WINDOW": "1", "SHADOW_WIN_SHARE": "1"}, clear=True):
             self.assertEqual(Settings.from_env().shadow_window, 1)
+        for bad in ("0", "-3", "2.5", "abc"):
+            with mock.patch.dict(os.environ, {"SHADOW_WINDOW": bad}, clear=True):
+                with self.assertRaisesRegex(ValueError, "SHADOW_WINDOW", msg=bad):
+                    Settings.from_env()
         for bad in ("0", "1.5", "-0.1", "abc"):
             with mock.patch.dict(os.environ, {"SHADOW_WIN_SHARE": bad}, clear=True):
                 with self.assertRaises(ValueError, msg=bad):
